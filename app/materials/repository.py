@@ -111,6 +111,7 @@ class ArtifactAcquireResult:
     existing_notes_html: str | None
     existing_questions: list[dict[str, object]]
     existing_coverage_warnings: list[str]
+    existing_notes_checkpoint: dict[str, object] | None = None
 
 
 _VALID_OUTPUTS: tuple[OutputKind, ...] = ("notes", "quiz", "graph")
@@ -141,11 +142,39 @@ def _read_artifact_coverage(raw: object) -> tuple[list[str], ArtifactCoverage | 
     data = json.loads(str(raw)) if raw else []
     if isinstance(data, list):
         return data, None
-    return data["warnings"], ArtifactCoverage.model_validate(data["input"])
+    if isinstance(data, dict):
+        warnings = list(data.get("warnings") or [])
+        raw_input = data.get("input")
+        coverage = ArtifactCoverage.model_validate(raw_input) if raw_input else None
+        return warnings, coverage
+    return [], None
 
 
-def _write_artifact_coverage(warnings: list[str], coverage: ArtifactCoverage | None) -> str:
-    data = {"warnings": warnings, "input": coverage.model_dump()} if coverage else warnings
+def _read_notes_checkpoint(raw: object) -> dict[str, object] | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(str(raw))
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("notes_checkpoint"), dict):
+        return dict(data["notes_checkpoint"])
+    return None
+
+
+def _write_artifact_coverage(
+    warnings: list[str],
+    coverage: ArtifactCoverage | None,
+    *,
+    notes_checkpoint: dict[str, object] | None = None,
+) -> str:
+    if coverage is None and notes_checkpoint is None:
+        return json.dumps(warnings, ensure_ascii=False)
+    data: dict[str, object] = {"warnings": warnings}
+    if coverage is not None:
+        data["input"] = coverage.model_dump()
+    if notes_checkpoint is not None:
+        data["notes_checkpoint"] = notes_checkpoint
     return json.dumps(data, ensure_ascii=False)
 
 
@@ -224,7 +253,20 @@ class MaterialRepository:
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
-    def create_material(
+    def find_active_material_by_sha256(self, file_sha256: str) -> MaterialRecord | None:
+        with self._read() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM personal_materials
+                WHERE owner_id = ? AND file_sha256 = ? AND status = 'active'
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+                """,
+                (self._owner_id, file_sha256),
+            ).fetchone()
+            return self._row_to_material(row) if row is not None else None
+
+    def create_or_reuse_material(
         self,
         *,
         material_id: str,
@@ -234,9 +276,22 @@ class MaterialRepository:
         size_bytes: int,
         page_count: int,
         max_per_user: int,
-    ) -> MaterialRecord:
+    ) -> tuple[MaterialRecord, bool]:
+        """按（当前账号 + PDF 内容 SHA-256）在写事务内去重；命中复用原 ID，未命中创建新记录。"""
         now = _now()
         with self._write() as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM personal_materials
+                WHERE owner_id = ? AND file_sha256 = ? AND status = 'active'
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+                """,
+                (self._owner_id, file_sha256),
+            ).fetchone()
+            if existing is not None:
+                return self._row_to_material(existing), False
+
             count_row = conn.execute(
                 "SELECT COUNT(*) FROM personal_materials WHERE owner_id = ? AND status = 'active'",
                 (self._owner_id,),
@@ -270,7 +325,29 @@ class MaterialRepository:
                 (material_id,),
             ).fetchone()
             assert row is not None
-            return self._row_to_material(row)
+            return self._row_to_material(row), True
+
+    def create_material(
+        self,
+        *,
+        material_id: str,
+        display_name: str,
+        stored_name: str,
+        file_sha256: str,
+        size_bytes: int,
+        page_count: int,
+        max_per_user: int,
+    ) -> MaterialRecord:
+        record, _ = self.create_or_reuse_material(
+            material_id=material_id,
+            display_name=display_name,
+            stored_name=stored_name,
+            file_sha256=file_sha256,
+            size_bytes=size_bytes,
+            page_count=page_count,
+            max_per_user=max_per_user,
+        )
+        return record
 
     def list_materials(self) -> list[MaterialSummary]:
         with self._read() as conn:
@@ -1110,8 +1187,8 @@ class MaterialRepository:
         conversation_id: str,
         material_id: str,
         now: str,
-    ) -> None:
-        conn.execute(
+    ) -> bool:
+        cur = conn.execute(
             """
             INSERT OR IGNORE INTO conversation_materials (
                 id, owner_id, conversation_id, material_id, created_at
@@ -1119,6 +1196,7 @@ class MaterialRepository:
             """,
             (str(uuid.uuid4()), self._owner_id, conversation_id, material_id, now),
         )
+        return cur.rowcount > 0
 
     def _ensure_dedicated_conversation(
         self,
@@ -1758,17 +1836,6 @@ class MaterialRepository:
                     conn, conversation_id=conversation_id, material_id=material_id, now=now
                 )
 
-            active_same_material = conn.execute(
-                """
-                SELECT id FROM material_artifacts
-                WHERE owner_id = ? AND material_id = ? AND status = 'generating'
-                LIMIT 1
-                """,
-                (self._owner_id, material_id),
-            ).fetchone()
-            if active_same_material is not None:
-                raise MaterialConflictError("该资料已有正在生成的复习任务，请稍候完成后再试。")
-
             existing = conn.execute(
                 """
                 SELECT id, status, current_step, conversation_id,
@@ -1788,6 +1855,155 @@ class MaterialRepository:
                     normalized_hint,
                 ),
             ).fetchone()
+
+            # 1. 先检查当前记录是否已满足全部请求的已完成成果（例如正在生成测试时请求已有笔记，直接返回笔记）
+            if existing is not None:
+                cur_status_check: dict[OutputKind, OutputStatus] = {
+                    "notes": str(existing["notes_status"]),  # type: ignore[dict-item]
+                    "quiz": str(existing["quiz_status"]),  # type: ignore[dict-item]
+                    "graph": str(existing["graph_status"]),  # type: ignore[dict-item]
+                }
+                if all(cur_status_check[o] == "ready" for o in target_outputs):
+                    return ArtifactAcquireResult(
+                        artifact_id=str(existing["id"]),
+                        status="ready",
+                        reused=True,
+                        generation_token=None,
+                        conversation_id=conversation_id
+                        or (str(existing["conversation_id"]) if existing["conversation_id"] else None),
+                        current_step="completed",
+                        requested_outputs=tuple(_parse_requested_outputs(existing["requested_outputs_json"])),
+                        notes_status=cur_status_check["notes"],
+                        quiz_status=cur_status_check["quiz"],
+                        graph_status=cur_status_check["graph"],
+                        existing_skeleton=None,
+                        existing_graph_tree=None,
+                        existing_notes_html=None,
+                        existing_questions=[],
+                        existing_coverage_warnings=[],
+                    )
+
+            # 2. 再检查同账号、同 file_sha256 的其他历史有效资料是否已满足全部请求的已完成成果（零模型调用）
+            hist_rows = conn.execute(
+                """
+                SELECT a.id, a.material_id, a.status, a.current_step, a.conversation_id,
+                       a.requested_outputs_json, a.notes_status, a.quiz_status, a.graph_status
+                FROM material_artifacts a
+                JOIN personal_materials m ON m.id = a.material_id AND m.owner_id = a.owner_id
+                WHERE a.owner_id = ? AND a.file_sha256 = ? AND a.material_id != ? AND m.status = 'active'
+                  AND a.start_page = ? AND a.end_page = ?
+                  AND a.rule_version = ? AND a.course_hint = ?
+                ORDER BY a.updated_at DESC
+                """,
+                (
+                    self._owner_id,
+                    file_sha256,
+                    material_id,
+                    start_page,
+                    end_page,
+                    rule_version,
+                    normalized_hint,
+                ),
+            ).fetchall()
+            for hr in hist_rows:
+                hist_status: dict[OutputKind, OutputStatus] = {
+                    "notes": str(hr["notes_status"]),  # type: ignore[dict-item]
+                    "quiz": str(hr["quiz_status"]),  # type: ignore[dict-item]
+                    "graph": str(hr["graph_status"]),  # type: ignore[dict-item]
+                }
+                if all(hist_status[o] == "ready" for o in target_outputs):
+                    if conversation_id is not None:
+                        self._link_conversation_material(
+                            conn,
+                            conversation_id=conversation_id,
+                            material_id=str(hr["material_id"]),
+                            now=now,
+                        )
+                    return ArtifactAcquireResult(
+                        artifact_id=str(hr["id"]),
+                        status="ready",
+                        reused=True,
+                        generation_token=None,
+                        conversation_id=conversation_id
+                        or (str(hr["conversation_id"]) if hr["conversation_id"] else None),
+                        current_step="completed",
+                        requested_outputs=tuple(
+                            _parse_requested_outputs(hr["requested_outputs_json"])
+                        ),
+                        notes_status=hist_status["notes"],
+                        quiz_status=hist_status["quiz"],
+                        graph_status=hist_status["graph"],
+                        existing_skeleton=None,
+                        existing_graph_tree=None,
+                        existing_notes_html=None,
+                        existing_questions=[],
+                        existing_coverage_warnings=[],
+                    )
+
+            # 3. 请求的成果尚未全部就绪时，再检查运行中的任务：
+            #    仅当页段、输入版本、课程提示一致且覆盖用户请求的成果类型时，返回该运行中任务供查看进度
+            active_rows = conn.execute(
+                """
+                SELECT a.id, a.material_id, a.start_page, a.end_page,
+                       a.rule_version, a.course_hint, a.conversation_id,
+                       a.current_step, a.requested_outputs_json,
+                       a.notes_status, a.quiz_status, a.graph_status
+                FROM material_artifacts a
+                WHERE a.owner_id = ? AND (a.material_id = ? OR a.file_sha256 = ?) AND a.status = 'generating'
+                ORDER BY a.updated_at DESC
+                """,
+                (self._owner_id, material_id, file_sha256),
+            ).fetchall()
+            if active_rows:
+                def _covers_requested(ar: sqlite3.Row) -> bool:
+                    st_map = {
+                        "notes": str(ar["notes_status"]),
+                        "quiz": str(ar["quiz_status"]),
+                        "graph": str(ar["graph_status"]),
+                    }
+                    return all(st_map[o] in ("generating", "ready") for o in target_outputs)
+
+                same_active = next(
+                    (
+                        ar
+                        for ar in active_rows
+                        if int(ar["start_page"]) == start_page
+                        and int(ar["end_page"]) == end_page
+                        and str(ar["rule_version"]) == rule_version
+                        and str(ar["course_hint"] or "") == normalized_hint
+                        and _covers_requested(ar)
+                    ),
+                    None,
+                )
+                if same_active is not None:
+                    if conversation_id is not None:
+                        self._link_conversation_material(
+                            conn,
+                            conversation_id=conversation_id,
+                            material_id=str(same_active["material_id"]),
+                            now=now,
+                        )
+                    return ArtifactAcquireResult(
+                        artifact_id=str(same_active["id"]),
+                        status="generating",
+                        reused=True,
+                        generation_token=None,
+                        conversation_id=conversation_id
+                        or (str(same_active["conversation_id"]) if same_active["conversation_id"] else None),
+                        current_step=str(same_active["current_step"] or "skeleton"),
+                        requested_outputs=tuple(
+                            _parse_requested_outputs(same_active["requested_outputs_json"])
+                        ),
+                        notes_status=str(same_active["notes_status"]),  # type: ignore[arg-type]
+                        quiz_status=str(same_active["quiz_status"]),  # type: ignore[arg-type]
+                        graph_status=str(same_active["graph_status"]),  # type: ignore[arg-type]
+                        existing_skeleton=None,
+                        existing_graph_tree=None,
+                        existing_notes_html=None,
+                        existing_questions=[],
+                        existing_coverage_warnings=[],
+                    )
+                raise MaterialConflictError("该资料已有正在生成的复习任务，请稍候完成后再试。")
 
             if existing is not None:
                 st = str(existing["status"])
@@ -1823,6 +2039,9 @@ class MaterialRepository:
                 graph_tree = json.loads(str(existing["graph_tree_json"])) if existing["graph_tree_json"] else None
                 notes_html = str(existing["notes_html"]) if existing["notes_html"] else None
                 existing_warnings, _ = _read_artifact_coverage(existing["coverage_warnings_json"])
+                existing_notes_checkpoint = _read_notes_checkpoint(
+                    existing["coverage_warnings_json"]
+                )
                 q_rows = conn.execute(
                     "SELECT * FROM material_quiz_questions WHERE artifact_id = ? ORDER BY sort_order ASC",
                     (art_id,),
@@ -1937,6 +2156,7 @@ class MaterialRepository:
                     existing_notes_html=notes_html,
                     existing_questions=existing_questions,
                     existing_coverage_warnings=existing_warnings,
+                    existing_notes_checkpoint=existing_notes_checkpoint,
                 )
 
             if conversation_id is not None:
@@ -2078,6 +2298,134 @@ class MaterialRepository:
                         artifact_id,
                     ),
                 )
+            return True
+
+    def save_artifact_notes_batch(
+        self,
+        *,
+        artifact_id: str,
+        generation_token: str,
+        input_version: str,
+        skeleton_hash: str,
+        batch_index: int,
+        batch_html: str,
+        total_batches: int,
+    ) -> bool:
+        """按输入版本和批次持久化已审校通过的笔记片段，支持超时或取消后断点续跑。"""
+        now = _now()
+        with self._write() as conn:
+            if not self._is_active_artifact_token(
+                conn, artifact_id=artifact_id, generation_token=generation_token
+            ):
+                return False
+            row = conn.execute(
+                "SELECT coverage_warnings_json FROM material_artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            assert row is not None
+            warnings, coverage = _read_artifact_coverage(row["coverage_warnings_json"])
+            prev = _read_notes_checkpoint(row["coverage_warnings_json"])
+            completed_parts: dict[str, str] = {}
+            completed_subparts: dict[str, str] = {}
+            if (
+                prev is not None
+                and prev.get("input_version") == input_version
+                and prev.get("skeleton_hash") == skeleton_hash
+            ):
+                if isinstance(prev.get("completed_parts"), dict):
+                    completed_parts = {
+                        str(k): str(v) for k, v in prev["completed_parts"].items()
+                    }
+                if isinstance(prev.get("completed_subparts"), dict):
+                    completed_subparts = {
+                        str(k): str(v) for k, v in prev["completed_subparts"].items()
+                    }
+            completed_parts[str(batch_index)] = batch_html
+            checkpoint: dict[str, object] = {
+                "input_version": input_version,
+                "skeleton_hash": skeleton_hash,
+                "total_batches": total_batches,
+                "completed_parts": completed_parts,
+                "completed_subparts": completed_subparts,
+            }
+            conn.execute(
+                """
+                UPDATE material_artifacts
+                SET coverage_warnings_json = ?, current_step = 'notes', updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    _write_artifact_coverage(
+                        warnings, coverage, notes_checkpoint=checkpoint
+                    ),
+                    now,
+                    artifact_id,
+                ),
+            )
+            return True
+
+    def save_artifact_notes_subpart(
+        self,
+        *,
+        artifact_id: str,
+        generation_token: str,
+        input_version: str,
+        skeleton_hash: str,
+        subpart_key: str,
+        subpart_html: str,
+        total_batches: int,
+    ) -> bool:
+        """截断拆批后，每完成一个已审校子批次即落库保存断点，避免重试重做已审校的一半。"""
+        now = _now()
+        with self._write() as conn:
+            if not self._is_active_artifact_token(
+                conn, artifact_id=artifact_id, generation_token=generation_token
+            ):
+                return False
+            row = conn.execute(
+                "SELECT coverage_warnings_json FROM material_artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            assert row is not None
+            warnings, coverage = _read_artifact_coverage(row["coverage_warnings_json"])
+            prev = _read_notes_checkpoint(row["coverage_warnings_json"])
+            completed_parts: dict[str, str] = {}
+            completed_subparts: dict[str, str] = {}
+            if (
+                prev is not None
+                and prev.get("input_version") == input_version
+                and prev.get("skeleton_hash") == skeleton_hash
+            ):
+                if isinstance(prev.get("completed_parts"), dict):
+                    completed_parts = {
+                        str(k): str(v) for k, v in prev["completed_parts"].items()
+                    }
+                if isinstance(prev.get("completed_subparts"), dict):
+                    completed_subparts = {
+                        str(k): str(v) for k, v in prev["completed_subparts"].items()
+                    }
+            completed_subparts[subpart_key] = subpart_html
+            checkpoint: dict[str, object] = {
+                "input_version": input_version,
+                "skeleton_hash": skeleton_hash,
+                "total_batches": total_batches,
+                "completed_parts": completed_parts,
+                "completed_subparts": completed_subparts,
+            }
+            conn.execute(
+                """
+                UPDATE material_artifacts
+                SET coverage_warnings_json = ?, current_step = 'notes', updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    _write_artifact_coverage(
+                        warnings, coverage, notes_checkpoint=checkpoint
+                    ),
+                    now,
+                    artifact_id,
+                ),
+            )
             return True
 
     def save_artifact_step_notes(
@@ -2418,9 +2766,9 @@ class MaterialRepository:
                 conn, material_id=material_id, page_count=int(mat["page_count"])
             )
 
-    def attach_material_to_conversation(
+    def attach_material_to_conversation_status(
         self, *, conversation_id: str, material_id: str
-    ) -> ConversationMaterialItem:
+    ) -> tuple[ConversationMaterialItem, bool]:
         now = _now()
         with self._write() as conn:
             conv = conn.execute(
@@ -2435,13 +2783,21 @@ class MaterialRepository:
             ).fetchone()
             if mat is None:
                 raise MaterialNotFoundError("个人资料不存在。")
-            self._link_conversation_material(
+            newly_attached = self._link_conversation_material(
                 conn, conversation_id=conversation_id, material_id=material_id, now=now
             )
         items = self.list_conversation_materials(conversation_id)
         found = next((item for item in items if item.material.id == material_id), None)
         assert found is not None
-        return found
+        return found, newly_attached
+
+    def attach_material_to_conversation(
+        self, *, conversation_id: str, material_id: str
+    ) -> ConversationMaterialItem:
+        item, _ = self.attach_material_to_conversation_status(
+            conversation_id=conversation_id, material_id=material_id
+        )
+        return item
 
     def detach_material_from_conversation(
         self, *, conversation_id: str, material_id: str
@@ -2621,7 +2977,70 @@ class MaterialRepository:
                         conversation_ids=[str(cr["conversation_id"]) for cr in conv_rows],
                     )
                 )
-            return out
+            # 历史重复上传的同内容资料按 file_sha256 归组，旧成果和引用仍按各自原 ID 读取
+            grouped: dict[str, list[MaterialLibraryItem]] = {}
+            order: list[str] = []
+            for entry in out:
+                key = entry.material.file_sha256 or entry.material.id
+                if key not in grouped:
+                    grouped[key] = []
+                    order.append(key)
+                grouped[key].append(entry)
+
+            merged: list[MaterialLibraryItem] = []
+            for key in order:
+                bucket = grouped[key]
+                if len(bucket) == 1:
+                    merged.append(bucket[0])
+                    continue
+                # 优先以拥有成果/清单最多的记录作为主展示项，其次取最早创建记录（稳定复用原 ID）
+                primary = max(
+                    bucket,
+                    key=lambda item: (
+                        len(item.artifacts),
+                        len(item.guides),
+                        len(item.conversation_ids),
+                        -item.material.created_at.timestamp(),
+                    ),
+                )
+                seen_art: set[str] = set()
+                all_arts: list[ArtifactSummary] = []
+                seen_guide: set[str] = set()
+                all_guides: list[GuideSummary] = []
+                seen_conv: set[str] = set()
+                all_convs: list[str] = []
+                dup_ids: list[str] = []
+                readability = primary.readability
+                for item in bucket:
+                    if item.material.id != primary.material.id:
+                        dup_ids.append(item.material.id)
+                    if readability is None and item.readability is not None:
+                        readability = item.readability
+                    for art in item.artifacts:
+                        if art.id not in seen_art:
+                            seen_art.add(art.id)
+                            all_arts.append(art)
+                    for guide in item.guides:
+                        if guide.id not in seen_guide:
+                            seen_guide.add(guide.id)
+                            all_guides.append(guide)
+                    for cid in item.conversation_ids:
+                        if cid not in seen_conv:
+                            seen_conv.add(cid)
+                            all_convs.append(cid)
+                all_arts.sort(key=lambda a: a.updated_at, reverse=True)
+                all_guides.sort(key=lambda g: g.created_at, reverse=True)
+                merged.append(
+                    MaterialLibraryItem(
+                        material=primary.material,
+                        readability=readability,
+                        guides=all_guides,
+                        artifacts=all_arts,
+                        conversation_ids=all_convs,
+                        duplicate_material_ids=dup_ids,
+                    )
+                )
+            return merged
 
     def get_conversation_delete_impact(
         self, conversation_id: str

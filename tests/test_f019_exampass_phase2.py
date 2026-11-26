@@ -267,9 +267,10 @@ def _mock_exampass_transport(
     )
     notes_html = (
         "<h2>一、矩阵与秩 <span data-slides=\"1\"></span></h2>"
-        "<h3>1.1 矩阵的秩 <span data-slides=\"1\"></span></h3>"
+        "<h3 data-kc=\"kc1.1\">1.1 矩阵的秩 <span data-slides=\"1\"></span></h3>"
         "<div class=\"tldr\"><strong>核心结论：</strong>行阶梯形非零行数即为秩。</div>"
         "<script>alert(1)</script>"
+        "<h3 data-kc=\"kc1.2\">1.2 初等行变换 <span data-slides=\"2\"></span></h3>"
         "<div class=\"checkpoint\">自测：零矩阵的秩是多少？"
         "<details class=\"cp-answer\"><summary>参考答案</summary>0</details></div>"
     )
@@ -313,17 +314,39 @@ def _mock_exampass_transport(
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        sys_msg = body["messages"][0]["content"]
+        messages = body["messages"]
+        sys_msg = messages[0]["content"]
         if "知识架构师" in sys_msg:
             step = "skeleton"
             content = skeleton_json
+        elif "讲解设计师" in sys_msg and len(messages) == 4:
+            step = "notes_review"
+            assert messages[2]["role"] == "assistant"
+            assert messages[3]["role"] == "user"
+            assert "独立复习笔记审校员" in messages[3]["content"]
+            content = json.dumps(
+                {
+                    "revisions": [
+                        {
+                            "kc_id": "kc1.2",
+                            "html": (
+                                '<h3 data-kc="kc1.2">1.2 初等行变换 <span data-slides="2,99"></span></h3>'
+                                '<div class="checkpoint">自测：零矩阵的秩是多少？'
+                                '<details class="cp-answer"><summary>参考答案</summary>0</details></div>'
+                                "<p>笔记审校发布</p>"
+                            ),
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
         elif "讲解设计师" in sys_msg:
             step = "notes"
             content = notes_html
         elif "独立复习笔记审校员" in sys_msg:
             step = "notes_review"
-            assert "<untrusted_notes_draft>" in body["messages"][1]["content"]
-            assert "<script" not in body["messages"][1]["content"]
+            assert "<untrusted_notes_draft>" in messages[1]["content"]
+            assert "<script" not in messages[1]["content"]
             content = notes_html + "<p>笔记审校发布</p>"
         elif "命题专家" in sys_msg:
             step = "quiz"
@@ -331,7 +354,7 @@ def _mock_exampass_transport(
         else:
             step = "review"
             assert "课程命题审校专家" in sys_msg
-            review_input = body["messages"][1]["content"]
+            review_input = messages[1]["content"]
             assert "笔记摘要" not in review_input
             assert "笔记审校发布" not in review_input
             content = review_json
@@ -464,19 +487,44 @@ def test_notes_splits_only_truncated_batch_in_original_order(truncated_stage: st
         {"label": "后续模块", "kcs": [{"id": "kc.5", "source_refs": ["1"]}]},
     ]
     calls = []
+    stage_prefixes: dict[str, list[str]] = {"draft": [], "review": []}
+    last_draft_messages: list[dict[str, str]] = []
+    last_draft_reply = ""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        prompt = json.loads(request.content)["messages"][1]["content"]
-        stage = "review" if prompt.startswith("本批知识骨架：") else "draft"
-        batch = json.loads(prompt.split("\n", 1)[1].split("\n\n", 1)[0])
+        nonlocal last_draft_messages, last_draft_reply
+        messages = json.loads(request.content)["messages"]
+        prompt = messages[1]["content"]
+        marker = "\n\n请只为下方知识骨架切片中的章节与知识组件生成笔记 HTML 片段（跳过未列出的其他知识点）：\n"
+        if len(messages) == 4:
+            stage = "review"
+            assert messages[:2] == last_draft_messages
+            assert messages[2] == {"role": "assistant", "content": last_draft_reply}
+            assert messages[3]["role"] == "user"
+            assert "独立复习笔记审校员" in messages[3]["content"]
+            prefix, batch_json = prompt.split(marker, 1)
+            batch = json.loads(batch_json)
+        else:
+            stage = "draft"
+            assert marker in prompt
+            prefix, batch_json = prompt.split(marker, 1)
+            batch = json.loads(batch_json)
+            last_draft_messages = messages
+        assert prefix.startswith("资料名称：")
+        stage_prefixes[stage].append(prefix)
         ids = [entry["id"] for entry in batch["chapters"][0]["kcs"]]
         calls.append((stage, ids))
         finish_reason = "length" if stage == truncated_stage and len(ids) > 2 else "stop"
         html = "".join(f'<h3 data-kc="{kc_id}">{kc_id}</h3><p>正文</p>' for kc_id in ids)
+        if stage == "draft":
+            last_draft_reply = html
+            reply_content = html
+        else:
+            reply_content = json.dumps({"revisions": []}, ensure_ascii=False)
         return httpx.Response(200, json={
             "id": "notes-test",
             "object": "chat.completion",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": html},
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_content},
                          "finish_reason": finish_reason}],
         })
 
@@ -498,10 +546,479 @@ def test_notes_splits_only_truncated_batch_in_original_order(truncated_stage: st
         expected.append(("review", first))
     expected.extend((stage, ids) for ids in [first[:2], first[2:], ["kc.5"]] for stage in ["draft", "review"])
     assert calls == expected
+    # R003-6：引用同一组原页的不同批次在写笔记与审校阶段均共享完全相同的原文前缀
+    assert len(stage_prefixes["draft"]) >= 2
+    assert len(set(stage_prefixes["draft"])) == 1
+    assert len(stage_prefixes["review"]) >= 2
+    assert len(set(stage_prefixes["review"])) == 1
+    assert stage_prefixes["draft"][0] == stage_prefixes["review"][0]
     assert html.count("data-kc=") == 5
     assert [html.index(f'data-kc="kc.{i}"') for i in range(1, 6)] == sorted(
         html.index(f'data-kc="kc.{i}"') for i in range(1, 6)
     )
+
+
+def test_notes_append_review_reuses_draft_messages_and_falls_back_on_missing_kc() -> None:
+    """R003-6 后续：同批笔记按知识点返回审校修订，完整复用写稿消息与原始草稿，
+    覆盖空修订、单节修订、多节修订、未修改小节保持原样、无效引用/危险标签清洗，
+    以及未知/重复 ID、data-kc 不匹配、异常 HTML、非法 JSON、草稿漏点时回退独立完整审校。"""
+    import asyncio
+    import json
+
+    import httpx
+
+    from app.config import DeepSeekSettings
+    from app.materials.exampass_llm import DeepSeekExamPassGenerator
+
+    skeleton = {
+        "title": "静电场复习",
+        "chapters": [
+            {
+                "id": "ch1",
+                "label": "高斯定理",
+                "kcs": [
+                    {"id": "kc.1", "label": "电场通量", "source_refs": ["1"]},
+                    {"id": "kc.2", "label": "补偿法", "source_refs": ["1"]},
+                    {"id": "kc.3", "label": "静电能量", "source_refs": ["1"]},
+                ],
+            }
+        ],
+    }
+    sec1_orig = '<h3 data-kc="kc.1">电场通量 <span data-slides="1,99"></span></h3><p>草稿1原样正文</p>'
+    sec2_orig = '<h3 data-kc="kc.2">补偿法 <span data-slides="1"></span></h3><p>草稿2待修正正文</p>'
+    sec3_orig = '<h3 data-kc="kc.3">静电能量 <span data-slides="1"></span></h3><p>草稿3原样正文</p>'
+    raw_draft_reply = (
+        "```html\n"
+        "<h2>一、高斯定理与能量</h2>\n"
+        f"{sec1_orig}<script>bad()</script>\n"
+        f"{sec2_orig}\n"
+        f"{sec3_orig}\n"
+        "```"
+    )
+
+    def _run_case(
+        *,
+        append_review_reply: str,
+        draft_override: str | None = None,
+        fallback_reply: str | None = None,
+    ) -> tuple[str, list[list[dict[str, str]]]]:
+        seen_messages: list[list[dict[str, str]]] = []
+        draft_to_send = draft_override if draft_override is not None else raw_draft_reply
+        fb_to_send = (
+            fallback_reply
+            if fallback_reply is not None
+            else (
+                "<h2>一、高斯定理与能量</h2>\n"
+                '<h3 data-kc="kc.1">电场通量 <span data-slides="1,88"></span></h3><p>独立审校1</p>\n'
+                '<h3 data-kc="kc.2">补偿法 <span data-slides="1"></span></h3><p>独立审校2</p>\n'
+                '<h3 data-kc="kc.3">静电能量 <span data-slides="1"></span></h3><p>独立审校3</p>'
+            )
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            messages = json.loads(request.content)["messages"]
+            seen_messages.append(messages)
+            if len(seen_messages) == 1:
+                content = draft_to_send
+            elif len(messages) == 4:
+                content = append_review_reply
+            else:
+                content = fb_to_send
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"notes-append-{len(seen_messages)}",
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+
+        async def _go() -> str:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                gen = DeepSeekExamPassGenerator(
+                    DeepSeekSettings("test-key", "https://mock.deepseek.local", "deepseek-chat"),
+                    http_async_client=client,
+                )
+                return await gen.generate_notes(
+                    display_name="大学物理讲义.pdf",
+                    start_page=1,
+                    end_page=1,
+                    skeleton=skeleton,
+                    pages=[_analyze_page_text(1, "静电场与高斯定理原文")],
+                )
+
+        return asyncio.run(_go()), seen_messages
+
+    # 1. 空修订 {"revisions": []}：精确复用首轮消息和原始草稿，未修改小节保持原样，越界页码与脚本已清洗
+    html_empty, msgs_empty = _run_case(append_review_reply='{"revisions": []}')
+    assert len(msgs_empty) == 2
+    assert msgs_empty[1][:2] == msgs_empty[0]
+    assert msgs_empty[1][2] == {"role": "assistant", "content": raw_draft_reply}
+    assert msgs_empty[1][3]["role"] == "user"
+    assert "revisions" in msgs_empty[1][3]["content"]
+    assert "<h2>一、高斯定理与能量</h2>" in html_empty
+    assert '<h3 data-kc="kc.1">电场通量 <span data-slides="1"></span></h3><p>草稿1原样正文</p>' in html_empty
+    assert sec2_orig in html_empty
+    assert sec3_orig in html_empty
+    assert "<script" not in html_empty
+    assert "99" not in html_empty
+
+    # 2. 单节修订（含无效页码钳位与危险标签清洗）：仅替换 kc.2，kc.1 / kc.3 与模块标题及顺序逐字符原样保留
+    html_single, msgs_single = _run_case(
+        append_review_reply=json.dumps(
+            {
+                "revisions": [
+                    {
+                        "kc_id": "kc.2",
+                        "html": (
+                            '<h3 data-kc="kc.2">补偿法 <span data-slides="1,77"></span></h3>'
+                            "<p>修订后的补偿法正文</p><script>evil()</script>"
+                        ),
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+    )
+    assert len(msgs_single) == 2
+    assert "<h2>一、高斯定理与能量</h2>" in html_single
+    assert '<h3 data-kc="kc.1">电场通量 <span data-slides="1"></span></h3><p>草稿1原样正文</p>' in html_single
+    assert '<h3 data-kc="kc.2">补偿法 <span data-slides="1"></span></h3><p>修订后的补偿法正文</p>' in html_single
+    assert "草稿2待修正正文" not in html_single
+    assert sec3_orig in html_single
+    assert "<script" not in html_single and "77" not in html_single
+    assert [html_single.index(f'data-kc="kc.{i}"') for i in (1, 2, 3)] == sorted(
+        html_single.index(f'data-kc="kc.{i}"') for i in (1, 2, 3)
+    )
+
+    # 3. 多节修订（逆序返回 kc.3 与 kc.1）：按原骨架顺序合并，kc.2 原样保留
+    html_multi, msgs_multi = _run_case(
+        append_review_reply=json.dumps(
+            {
+                "revisions": [
+                    {"kc_id": "kc.3", "html": '<h3 data-kc="kc.3">静电能量 <span data-slides="1"></span></h3><p>修订能量含长度 l</p>'},
+                    {"kc_id": "kc.1", "html": '<h3 data-kc="kc.1">电场通量 <span data-slides="1"></span></h3><p>修订通量点积</p>'},
+                ]
+            },
+            ensure_ascii=False,
+        )
+    )
+    assert len(msgs_multi) == 2
+    assert "修订通量点积" in html_multi
+    assert sec2_orig in html_multi
+    assert "修订能量含长度 l" in html_multi
+    assert html_multi.index('data-kc="kc.1"') < html_multi.index('data-kc="kc.2"') < html_multi.index('data-kc="kc.3"')
+
+    # 4. 异常场景均触发单次独立完整审校回退并校验通过：
+    #    未知 ID、重复 ID、data-kc 与 kc_id 不匹配、夹带 <h2>、缺少正文、非法 JSON、草稿本身漏小节无法唯一定位
+    bad_revision_cases = [
+        json.dumps({"revisions": [{"kc_id": "kc.999", "html": '<h3 data-kc="kc.999">未知</h3><p>正文</p>'}]}),
+        json.dumps(
+            {
+                "revisions": [
+                    {"kc_id": "kc.2", "html": '<h3 data-kc="kc.2">补偿法</h3><p>一</p>'},
+                    {"kc_id": "kc.2", "html": '<h3 data-kc="kc.2">补偿法</h3><p>二</p>'},
+                ]
+            }
+        ),
+        json.dumps({"revisions": [{"kc_id": "kc.2", "html": '<h3 data-kc="kc.1">错配</h3><p>正文</p>'}]}),
+        json.dumps({"revisions": [{"kc_id": "kc.2", "html": '<h2>越界模块</h2><h3 data-kc="kc.2">补偿法</h3><p>正文</p>'}]}),
+        json.dumps({"revisions": [{"kc_id": "kc.2", "html": '<h3 data-kc="kc.2">只有标题没正文</h3>'}]}),
+        "not-a-json-payload",
+    ]
+    for bad_reply in bad_revision_cases:
+        html_fb, msgs_fb = _run_case(append_review_reply=bad_reply)
+        assert len(msgs_fb) == 3, bad_reply
+        assert msgs_fb[1][:2] == msgs_fb[0]
+        assert "独立复习笔记审校员" in msgs_fb[2][0]["content"]
+        assert "<untrusted_notes_draft>" in msgs_fb[2][1]["content"]
+        assert "<script" not in msgs_fb[2][1]["content"]
+        assert "独立审校1" in html_fb and "独立审校2" in html_fb and "独立审校3" in html_fb
+        assert "88" not in html_fb
+
+    # 草稿漏掉 kc.3 无法定位全部小节时，即使返回空修订也必须回退独立完整审校补齐
+    html_draft_bad, msgs_draft_bad = _run_case(
+        append_review_reply='{"revisions": []}',
+        draft_override=f"<h2>一、高斯定理</h2>\n{sec1_orig}\n{sec2_orig}",
+    )
+    assert len(msgs_draft_bad) == 3
+    assert 'data-kc="kc.3"' in html_draft_bad
+
+
+@pytest.mark.parametrize("invalid_fallback", ["missing_kc", "empty_body"])
+def test_invalid_notes_fallback_never_saves_completed_checkpoint_and_resumes(
+    tmp_path: Path,
+    invalid_fallback: str,
+) -> None:
+    """完整审校仍漏点或缺正文时不保存该批次，重试时保留已经审校的批次。"""
+    import asyncio
+    import json
+
+    import httpx
+
+    from app.config import DeepSeekSettings, MaterialConfigState
+    from app.conversations import schema
+    from app.materials.exampass_llm import DeepSeekExamPassGenerator
+    from app.materials.repository import MaterialRepository
+    from app.materials.service import MaterialService
+
+    db_path = tmp_path / "study.sqlite3"
+    mat_root = tmp_path / "materials"
+    att_root = tmp_path / "attachments"
+    mat_root.mkdir(parents=True, exist_ok=True)
+    att_root.mkdir(parents=True, exist_ok=True)
+    schema.initialize_database(db_path)
+    conn = schema._open(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO users (id, username, username_normalized, password_hash, created_at) "
+            "VALUES ('u-miss', 'umiss', 'umiss', 'h', '2026-11-25T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, owner_id, title, created_at, updated_at) "
+            "VALUES ('conv-miss', 'u-miss', '测试会话', '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 2 个章节 -> 2 个批次（第 1 批正常完成，第 2 批首次两轮审校均漏掉 kc2.2）
+    skeleton = {
+        "title": "两批漏点拦截测试",
+        "chapters": [
+            {
+                "id": "ch1",
+                "label": "第一章",
+                "kcs": [
+                    {"id": "kc1.1", "label": "概念一", "importance": "key", "source_refs": ["1"], "deps": []},
+                ],
+            },
+            {
+                "id": "ch2",
+                "label": "第二章",
+                "kcs": [
+                    {"id": "kc2.1", "label": "概念二A", "importance": "key", "source_refs": ["1"], "deps": []},
+                    {"id": "kc2.2", "label": "概念二B", "importance": "key", "source_refs": ["1"], "deps": []},
+                ],
+            },
+        ],
+    }
+
+    drop_kc_both_rounds = True
+    batch_stage_calls: list[tuple[str, list[str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        sys_msg = messages[0]["content"]
+        user_msg = messages[1]["content"]
+        draft_marker = "\n\n请只为下方知识骨架切片中的章节与知识组件生成笔记 HTML 片段（跳过未列出的其他知识点）：\n"
+
+        if "知识架构师" in sys_msg:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sk",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(skeleton, ensure_ascii=False)}, "finish_reason": "stop"}],
+                },
+            )
+        if len(messages) == 4 and draft_marker in user_msg:
+            _, batch_json = user_msg.split(draft_marker, 1)
+            ids = [kc["id"] for kc in json.loads(batch_json)["chapters"][0]["kcs"]]
+            batch_stage_calls.append(("append_review", ids))
+            if ids == ["kc2.1", "kc2.2"] and drop_kc_both_rounds:
+                # 故意返回未知 ID 触发回退（且草稿本身也漏了 kc2.2）
+                content = json.dumps({"revisions": [{"kc_id": "unknown", "html": "<h3>x</h3>"}]})
+            else:
+                content = json.dumps({"revisions": []})
+        elif "独立复习笔记审校员" in sys_msg:
+            _, rest = user_msg.split("\n\n本批知识骨架：\n", 1)
+            batch_obj = json.loads(rest.split("\n\n<untrusted_notes_draft>\n", 1)[0])
+            ids = [kc["id"] for kc in batch_obj["chapters"][0]["kcs"]]
+            batch_stage_calls.append(("fallback_review", ids))
+            content = '<h3 data-kc="kc2.1">概念二A <span data-slides="1"></span></h3><p>仍漏掉 kc2.2</p>'
+            if invalid_fallback == "empty_body":
+                content += '<h3 data-kc="kc2.2">概念二B <span data-slides="1"></span></h3><p>&nbsp;</p>'
+        else:
+            _, batch_json = user_msg.split(draft_marker, 1)
+            ids = [kc["id"] for kc in json.loads(batch_json)["chapters"][0]["kcs"]]
+            batch_stage_calls.append(("draft", ids))
+            if ids == ["kc2.1", "kc2.2"] and drop_kc_both_rounds:
+                # 草稿故意漏掉 kc2.2
+                content = '<h3 data-kc="kc2.1">概念二A <span data-slides="1"></span></h3><p>草稿漏掉2.2</p>'
+            else:
+                content = "".join(f'<h3 data-kc="{k}">{k} <span data-slides="1"></span></h3><p>完整正文 {k}</p>' for k in ids)
+
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+            },
+        )
+
+    async def _run() -> None:
+        nonlocal drop_kc_both_rounds
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            gen = DeepSeekExamPassGenerator(
+                DeepSeekSettings("test-key", "https://mock.deepseek.local", "deepseek-chat"),
+                http_async_client=client,
+            )
+            svc = MaterialService(
+                MaterialRepository(db_path, owner_id="u-miss"),
+                config=MaterialConfigState(),
+                materials_root=mat_root,
+                attachments_root=att_root,
+                exampass_generator_factory=lambda: gen,
+            )
+            pdf_bytes = _make_simple_pdf(
+                [
+                    "Electrostatics Gauss Law and electric potential derivations with closed surface flux analysis. " * 4
+                ]
+            )
+            mat = await svc.upload_pdf(filename="漏点拦截.pdf", data=pdf_bytes)
+
+            # 首次生成只保存审核通过的第 1 批。
+            first_art = await svc.generate_or_get_artifact(
+                mat.id, start_page=1, end_page=1, outputs=["notes"], conversation_id="conv-miss"
+            )
+            assert first_art.notes_status == "failed"
+            assert batch_stage_calls == [
+                ("draft", ["kc1.1"]),
+                ("append_review", ["kc1.1"]),
+                ("draft", ["kc2.1", "kc2.2"]),
+                ("append_review", ["kc2.1", "kc2.2"]),
+                ("fallback_review", ["kc2.1", "kc2.2"]),
+            ]
+
+            # 核查数据库检查点：仅第 0 批已保存，第 1 批（kc2.1, kc2.2）绝不在完成检查点中
+            from app.materials.repository import _read_notes_checkpoint
+
+            check_conn = schema._open(db_path)
+            try:
+                raw_cov = check_conn.execute(
+                    "SELECT coverage_warnings_json FROM material_artifacts WHERE id = ?",
+                    (first_art.id,),
+                ).fetchone()[0]
+            finally:
+                check_conn.close()
+            raw_ckpt = _read_notes_checkpoint(raw_cov)
+            assert raw_ckpt is not None
+            assert set((raw_ckpt.get("completed_parts") or {}).keys()) == {"0"}
+
+            # 第 2 次重试：修复模型输出后，跳过已完成的第 1 批，直接从第 2 批重新生成并成功通过
+            batch_stage_calls.clear()
+            drop_kc_both_rounds = False
+            resumed_art = await svc.generate_or_get_artifact(
+                mat.id, start_page=1, end_page=1, outputs=["notes"], conversation_id="conv-miss"
+            )
+            assert resumed_art.id == first_art.id
+            assert resumed_art.notes_status == "ready"
+            assert batch_stage_calls == [
+                ("draft", ["kc2.1", "kc2.2"]),
+                ("append_review", ["kc2.1", "kc2.2"]),
+            ]
+            assert resumed_art.notes_html is not None
+            assert 'data-kc="kc1.1"' in resumed_art.notes_html
+            assert 'data-kc="kc2.1"' in resumed_art.notes_html
+            assert 'data-kc="kc2.2"' in resumed_art.notes_html
+
+    asyncio.run(_run())
+
+
+def test_quiz_batches_and_recovery_share_material_prefix() -> None:
+    """R003-6：出题多批次及补发重试引用相同原页时，共享相同的原文前缀以支持提示词缓存。"""
+    import asyncio
+    import json
+
+    import httpx
+
+    from app.config import DeepSeekSettings
+    from app.materials.exampass_llm import DeepSeekExamPassGenerator
+
+    # 8 个知识点均引用第 1 页，按 _QUIZ_BATCH_SIZE=6 分为 2 批
+    chapters = [
+        {
+            "label": "波动方程",
+            "kcs": [
+                {"id": f"kc.{i}", "label": f"知识点 {i}", "importance": "key", "source_refs": ["1"]}
+                for i in range(1, 9)
+            ],
+        }
+    ]
+    prefixes: list[str] = []
+    attempt_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempt_count
+        attempt_count += 1
+        prompt = json.loads(request.content)["messages"][1]["content"]
+        if "\n\n这是本批的补发请求。" in prompt:
+            prefix, rest = prompt.split("\n\n这是本批的补发请求。", 1)
+            _, batch_json = rest.split("至少为以下每个知识点出一题：\n", 1)
+        else:
+            prefix, batch_json = prompt.split("\n\n本批最多 ", 1)
+            _, batch_json = batch_json.split("至少为以下每个知识点出一题：\n", 1)
+        assert prefix.startswith("资料名称：")
+        prefixes.append(prefix)
+
+        if attempt_count == 1:
+            # 第一次返回非法 JSON，触发补发重试
+            return httpx.Response(200, json={
+                "id": "quiz-bad",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "not-json"}, "finish_reason": "stop"}],
+            })
+
+        batch = json.loads(batch_json)
+        questions = [
+            {
+                "kc_id": item["id"],
+                "type": "tf",
+                "question": f"判断 {item['id']} 正确。",
+                "options": None,
+                "answer": True,
+                "explanation": "符合第 1 页推导。",
+                "pitfall": "",
+                "cognitive": "understand",
+                "difficulty": "medium",
+                "points": 5,
+            }
+            for item in batch
+        ]
+        return httpx.Response(200, json={
+            "id": f"quiz-ok-{attempt_count}",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps({"questions": questions}, ensure_ascii=False)}, "finish_reason": "stop"}],
+        })
+
+    async def run() -> list[dict]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            generator = DeepSeekExamPassGenerator(
+                DeepSeekSettings("test-key", "https://mock.deepseek.local", "deepseek-chat"),
+                http_async_client=client,
+            )
+            return await generator.generate_questions(
+                display_name="讲义.pdf",
+                start_page=1,
+                end_page=1,
+                skeleton={"chapters": chapters},
+                pages=[_analyze_page_text(1, "波动方程与达朗贝尔公式原文内容")],
+            )
+
+    questions = asyncio.run(run())
+    assert len(questions) == 8
+    assert attempt_count == 3  # 第 1 批失败 + 第 1 批补发重试 + 第 2 批
+    assert len(prefixes) == 3
+    assert len(set(prefixes)) == 1
+
 
 
 def test_exampass_multistep_generation_and_checkpoint_resume(
@@ -1065,8 +1582,9 @@ def test_quiz_cap_keeps_later_chapters(monkeypatch):
         DeepSeekSettings("test-key", "https://mock.deepseek.local", "deepseek-chat")
     )
 
-    async def fake_batch(request, **kwargs):
-        points = json.loads(request.splitlines()[1])
+    async def fake_batch(*, context, task_prompt, **kwargs):
+        assert context.startswith("资料名称：")
+        points = json.loads(task_prompt.splitlines()[1])
         return [
             GeneratedQuizQuestion(type="tf", kc_id=point["id"], question=point["label"], answer=True)
             for point in points

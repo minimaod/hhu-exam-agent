@@ -151,6 +151,63 @@ describe("MaterialWorkspace", () => {
     expect(screen.getByText("历史笔记")).toBeTruthy();
   });
 
+  it("opens, retries and cites saved results from the original PDF in a duplicate group", async () => {
+    const pdf = { id: "m1", display_name: "大学物理.pdf", file_sha256: "same-pdf", page_count: 6, size_bytes: 2048 };
+    const olderPdf = { ...pdf, id: "older-pdf", display_name: "旧物理.pdf" };
+    const failed = {
+      id: "older-result", material_id: olderPdf.id, title: "静电场复习", status: "failed", current_step: "quiz",
+      start_page: 1, end_page: 6, course_hint: "物理", is_sample: false,
+      notes_html: "<h3>静电场笔记</h3><p>电通量公式。</p>",
+      graph_tree: null, graph_notes: {}, coverage_warnings: [], questions: [],
+    };
+    const ready = { ...failed, status: "ready", current_step: "completed", reused: true };
+    const oldGuide = { ...savedGuide("old-guide", 4, "旧稿清单"), material_id: olderPdf.id };
+    const firstGuide = savedGuide("current-guide", 1, "新稿清单");
+    const responses: Record<string, unknown> = {
+      "/api/materials/pdfs": { items: [pdf, olderPdf] },
+      "/api/materials/pdfs/m1": { material: pdf, artifacts: [failed], guides: [firstGuide, oldGuide] },
+      "/api/materials/artifacts/older-result": failed,
+      "/api/materials/pdfs/older-pdf/artifacts": ready,
+      "/api/materials/pdfs/m1/artifacts": ready,
+      "/api/materials/guides/current-guide": firstGuide,
+      "/api/materials/guides/old-guide": oldGuide,
+      "/api/materials/guides/old-guide/items/item-old-guide/study": {
+        conversation_id: "old-conversation", mode: "explain",
+        guide_id: "old-guide", item_id: "item-old-guide", prompt: "继续讲解",
+      },
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      return url in responses ? jsonResponse(responses[url]) : jsonResponse({ detail: "unexpected request" }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onStartStudy = vi.fn();
+    render(<MaterialWorkspace onStartStudy={onStartStudy} />);
+
+    expect(await screen.findByText("已合并 1 条同内容记录", { exact: false })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "查看生成结果" }));
+    await screen.findByRole("heading", { name: "静电场笔记" });
+    fireEvent.click(screen.getByRole("button", { name: "展开原页对照" }));
+    expect(screen.getByRole("link", { name: "在新标签打开原 PDF 第 1 页" }).getAttribute("href"))
+      .toBe("/api/materials/pdfs/older-pdf/file#page=1");
+    fireEvent.click(screen.getByRole("button", { name: "重试章节测试" }));
+    await screen.findByText("已完成");
+    expect(fetchMock.mock.calls.some(([input]) => input === "/api/materials/pdfs/older-pdf/artifacts")).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: /返回资料/ }));
+    fireEvent.click(screen.getByRole("button", { name: "生成复习资料" }));
+    await screen.findByRole("heading", { name: "静电场笔记" });
+    fireEvent.click(screen.getByRole("button", { name: /返回资料/ }));
+    await openHistory();
+    fireEvent.click(screen.getByRole("button", { name: "第 4–6 页" }));
+    await screen.findByRole("heading", { name: "旧稿清单" });
+    fireEvent.click(screen.getByRole("button", { name: "继续讲解" }));
+    await waitFor(() => expect(onStartStudy).toHaveBeenCalledWith(
+      "old-conversation", "继续讲解",
+      { guideId: "old-guide", itemId: "item-old-guide", mode: "explain" },
+    ));
+  });
+
   it("does not start a conversation after leaving the material workspace", async () => {
     const pendingStudy = deferResponse();
     const { fetchMock, onStartStudy, unmount } = renderWithSavedGuides({

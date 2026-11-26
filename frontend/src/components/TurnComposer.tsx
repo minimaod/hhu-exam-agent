@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 import type {
   AttachmentRole,
   ProblemView,
@@ -41,6 +41,7 @@ type TurnComposerProps = {
   onChange: (value: string) => void;
   onAddFiles: (files: File[], role: AttachmentRole) => void;
   onUploadPdf?: (file: File) => void;
+  onOpenMaterialLibrary?: () => void;
   uploadingPdf?: boolean;
   onRemoveFile: (index: number) => void;
   onSourceChange: (paperId: string) => void;
@@ -71,6 +72,7 @@ export default function TurnComposer({
   onChange,
   onAddFiles,
   onUploadPdf,
+  onOpenMaterialLibrary,
   uploadingPdf = false,
   onRemoveFile,
   onSourceChange,
@@ -79,9 +81,29 @@ export default function TurnComposer({
   onCancel,
 }: TurnComposerProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const addMenuRef = useRef<HTMLDivElement>(null);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [fileNotice, setFileNotice] = useState<string | null>(null);
   const uploadBlocked = quotaBlocked || imagesBlocked;
   const canUploadPdf = Boolean(onUploadPdf) && !uploadingPdf;
+
+  useEffect(() => {
+    if (!addMenuOpen) return;
+    function handleOutside(event: MouseEvent) {
+      if (addMenuRef.current && !addMenuRef.current.contains(event.target as Node)) {
+        setAddMenuOpen(false);
+      }
+    }
+    function handleKey(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") setAddMenuOpen(false);
+    }
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [addMenuOpen]);
 
   function handleFiles(event: ChangeEvent<HTMLInputElement>) {
     const selected = Array.from(event.target.files ?? []);
@@ -258,16 +280,61 @@ export default function TurnComposer({
         </div>
 
         <div className="composer-footer">
-          <button
-            type="button"
-            className="composer-add"
-            aria-label="添加附件"
-            title="添加附件"
-            disabled={running || disabledReason !== null || (uploadBlocked && !canUploadPdf)}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <span aria-hidden="true">＋</span>
-          </button>
+          <div ref={addMenuRef} className="relative">
+            <button
+              type="button"
+              className="composer-add"
+              aria-label="添加附件"
+              aria-haspopup={onOpenMaterialLibrary ? "menu" : undefined}
+              aria-expanded={onOpenMaterialLibrary ? addMenuOpen : undefined}
+              title="添加附件或从个人资料选择"
+              disabled={
+                running ||
+                disabledReason !== null ||
+                (uploadBlocked && !canUploadPdf && !onOpenMaterialLibrary)
+              }
+              onClick={() => {
+                if (onOpenMaterialLibrary) {
+                  setAddMenuOpen((prev) => !prev);
+                } else {
+                  fileInputRef.current?.click();
+                }
+              }}
+            >
+              <span aria-hidden="true">＋</span>
+            </button>
+            {onOpenMaterialLibrary && addMenuOpen && (
+              <div
+                role="menu"
+                aria-label="附件与资料来源"
+                className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={uploadBlocked && !canUploadPdf}
+                  className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  onClick={() => {
+                    setAddMenuOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <span>上传图片或 PDF</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100"
+                  onClick={() => {
+                    setAddMenuOpen(false);
+                    onOpenMaterialLibrary();
+                  }}
+                >
+                  <span>从个人资料选择</span>
+                </button>
+              </div>
+            )}
+          </div>
           <input
             ref={fileInputRef}
             type="file"

@@ -65,6 +65,9 @@ from app.conversations.turn_types import (
     ExecuteTurn,
     TurnInputRulesMixin,
     _DYNAMIC_TIMEOUT_SECONDS,
+    _MATERIAL_STAGE_TIMEOUT_SECONDS,
+    _MATERIAL_TIMEOUT_MESSAGE,
+    _MATERIAL_TOTAL_TIMEOUT_SECONDS,
     _DynamicContext,
     _RunState,
     _TIMEOUT_MESSAGE,
@@ -200,6 +203,18 @@ class ReviewLoopMixin:
             code="TUTORING_FAILED",
             message=_TIMEOUT_MESSAGE,
         )
+        material_timeout_event = TurnErrorEvent(
+            conversation_id=prepared.conversation_id,
+            request_id=prepared.request_id,
+            code="TUTORING_FAILED",
+            message=_MATERIAL_TIMEOUT_MESSAGE,
+        )
+
+        def _material_stage_timeout(event: TurnEvent) -> tuple[float, float] | None:
+            if isinstance(event, TurnProgressEvent) and event.stage == "generating_material":
+                return (_MATERIAL_STAGE_TIMEOUT_SECONDS, _MATERIAL_TOTAL_TIMEOUT_SECONDS)
+            return None
+
         async for event in stream_events(
             lambda queue: self._produce_dynamic_review(prepared, queue, state),
             request,
@@ -207,6 +222,10 @@ class ReviewLoopMixin:
             timeout_event=timeout_event,
             is_terminal=lambda item: isinstance(
                 item, (TurnResultEvent, TurnErrorEvent)
+            ),
+            stage_timeout=_material_stage_timeout,
+            timeout_event_factory=lambda staged: (
+                material_timeout_event if staged else timeout_event
             ),
         ):
             if isinstance(event, TurnErrorEvent) and not state.saved:
@@ -2533,13 +2552,21 @@ class ReviewLoopMixin:
 
         ctx.recovery["business_saved"] = True
         ready_parts = []
+        generating_parts = []
         failed_parts = []
-        if "notes" in outputs:
-            (ready_parts if artifact.notes_status == "ready" else failed_parts).append("章节笔记")
-        if "quiz" in outputs:
-            (ready_parts if artifact.quiz_status == "ready" else failed_parts).append("章节测试")
-        if "graph" in outputs:
-            (ready_parts if artifact.graph_status == "ready" else failed_parts).append("知识图谱")
+        for key, label, status in (
+            ("notes", "章节笔记", artifact.notes_status),
+            ("quiz", "章节测试", artifact.quiz_status),
+            ("graph", "知识图谱", artifact.graph_status),
+        ):
+            if key not in outputs:
+                continue
+            if status == "ready":
+                ready_parts.append(label)
+            elif status == "generating" or artifact.status == "generating":
+                generating_parts.append(label)
+            else:
+                failed_parts.append(label)
 
         page_label = (
             f"第 {artifact.start_page}–{artifact.end_page} 页"
@@ -2558,6 +2585,7 @@ class ReviewLoopMixin:
             "start_page": artifact.start_page,
             "end_page": artifact.end_page,
             "outputs": outputs,
+            "status": artifact.status,
             "notes_status": artifact.notes_status,
             "quiz_status": artifact.quiz_status,
             "graph_status": artifact.graph_status,
@@ -2567,6 +2595,29 @@ class ReviewLoopMixin:
             "partial_coverage": partial,
         }
         workbench_hint = "可在复习工作台查看。" if ready_parts else ""
+        if generating_parts and not failed_parts:
+            progress_hint = ""
+            if prepared.conversation_id:
+                progress_items = [
+                    it
+                    for it in mat_svc.list_conversation_progress(prepared.conversation_id)
+                    if it.material_id == artifact.material_id
+                ]
+                if progress_items:
+                    progress_hint = f"当前进度：{progress_items[0].stage_label}。"
+            msg = (
+                f"《{artifact.title}》（{page_label}）"
+                + (f"已完成{'、'.join(ready_parts)}；" if ready_parts else "")
+                + f"{'、'.join(generating_parts)}正在生成中。{progress_hint}"
+                + "请稍候查看进度，无需重复发起。"
+                + workbench_hint
+            )
+            return ActionOutcome(
+                "generate_material_artifact",
+                "success",
+                msg,
+                details={**details, "in_progress_outputs": generating_parts},
+            )
         if failed_parts:
             msg = (
                 f"《{artifact.title}》（{page_label}）"

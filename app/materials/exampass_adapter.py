@@ -20,7 +20,7 @@ import math
 import re
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # ---------------------------------------------------------------------------
 # HTML 片段安全白名单净化
@@ -142,6 +142,160 @@ def sanitize_notes_html(raw_html: str) -> str:
     parser.feed(safe_math)
     parser.close()
     return parser.get_html().strip()
+
+
+class _BalancedHtmlChecker(HTMLParser):
+    """检查已净化 HTML 片段内的非自闭合标签是否严格配对闭合。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._stack: list[str] = []
+        self.balanced = True
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _VOID_TAGS:
+            return
+        self._stack.append(t)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _VOID_TAGS:
+            return
+        if not self._stack or self._stack[-1] != t:
+            self.balanced = False
+            return
+        self._stack.pop()
+
+
+def _is_balanced_html_fragment(fragment: str) -> bool:
+    checker = _BalancedHtmlChecker()
+    checker.feed(fragment)
+    checker.close()
+    return checker.balanced and not checker._stack
+
+
+_NOTES_SECTION_BOUNDARY_RE = re.compile(r"<h[23]\b", re.IGNORECASE)
+_NOTES_ANY_H3_HEAD_RE = re.compile(
+    r"^<h3(\b[^>]*)>([\s\S]*?)</h3>([\s\S]*)$",
+    re.IGNORECASE,
+)
+_NOTES_H3_HEAD_RE = re.compile(
+    r'^<h3\b[^>]*\bdata-kc="([^"]+)"[^>]*>([\s\S]*?)</h3>([\s\S]*)$',
+    re.IGNORECASE,
+)
+
+
+def _strip_all_tags(fragment: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", fragment)).strip()
+
+
+def locate_notes_kc_sections(
+    sanitized_html: str,
+    expected_kc_ids: set[str],
+) -> tuple[list[tuple[str | None, str]], dict[str, int]]:
+    """按顶层 <h2> / <h3 data-kc="..."> 切分已净化笔记草稿并校验小节完整性。"""
+
+    if not sanitized_html or not sanitized_html.strip():
+        raise ValueError("笔记草稿为空，无法定位小节。")
+
+    positions = [m.start() for m in _NOTES_SECTION_BOUNDARY_RE.finditer(sanitized_html)]
+    if not positions:
+        raise ValueError("笔记草稿缺少 <h2>/<h3> 结构标题。")
+
+    boundaries = ([0] if positions[0] > 0 else []) + positions + [len(sanitized_html)]
+    segments: list[tuple[str | None, str]] = []
+    kc_to_seg_idx: dict[str, int] = {}
+
+    for idx in range(len(boundaries) - 1):
+        seg = sanitized_html[boundaries[idx] : boundaries[idx + 1]]
+        if not seg:
+            continue
+        if not _is_balanced_html_fragment(seg):
+            raise ValueError("笔记草稿存在跨小节未闭合标签，无法安全切分。")
+
+        stripped = seg.lstrip()
+        if stripped.lower().startswith("<h3"):
+            m_any = _NOTES_ANY_H3_HEAD_RE.match(stripped)
+            if m_any is None:
+                raise ValueError("笔记草稿存在未闭合的 <h3> 标题。")
+            m_kc = re.search(r'\bdata-kc="([^"]*)"', m_any.group(1))
+            if m_kc is None:
+                segments.append((None, seg))
+            else:
+                kc_id = m_kc.group(1).strip()
+                if not kc_id or kc_id in kc_to_seg_idx:
+                    raise ValueError(f"笔记草稿存在空或重复的知识组件 ID: {kc_id}")
+                if not _strip_all_tags(m_any.group(2)) or not _strip_all_tags(m_any.group(3)):
+                    raise ValueError(f"知识组件 {kc_id} 的笔记缺少标题或正文。")
+                kc_to_seg_idx[kc_id] = len(segments)
+                segments.append((kc_id, seg))
+        else:
+            segments.append((None, seg))
+
+    found_ids = set(kc_to_seg_idx.keys())
+    if expected_kc_ids and found_ids != expected_kc_ids:
+        missing = sorted(expected_kc_ids - found_ids)
+        extra = sorted(found_ids - expected_kc_ids)
+        raise ValueError(f"笔记草稿知识组件不匹配（缺失={missing}, 多余={extra}）。")
+
+    return segments, kc_to_seg_idx
+
+
+def merge_notes_kc_revisions(
+    sanitized_draft: str,
+    *,
+    expected_kc_ids: set[str],
+    revisions: list[tuple[str, str]],
+    sanitize_and_clamp: Callable[[str], str],
+) -> str:
+    """将按知识组件返回的修订 HTML 校验并合并回原草稿，保留模块标题、顺序与未修改小节。"""
+
+    segments, kc_to_seg_idx = locate_notes_kc_sections(sanitized_draft, expected_kc_ids)
+    if not revisions:
+        return sanitized_draft.strip()
+
+    seen_ids: set[str] = set()
+    replacements: dict[int, str] = {}
+
+    for raw_kc_id, raw_html in revisions:
+        kc_id = str(raw_kc_id or "").strip()
+        if not kc_id or kc_id not in kc_to_seg_idx:
+            raise ValueError(f"修订包含未知的知识组件 ID: {kc_id}")
+        if kc_id in seen_ids:
+            raise ValueError(f"修订包含重复的知识组件 ID: {kc_id}")
+        seen_ids.add(kc_id)
+
+        cleaned = sanitize_and_clamp(raw_html).strip()
+        if not cleaned:
+            raise ValueError(f"知识组件 {kc_id} 的修订清洗后为空。")
+        if re.search(r"<h2\b", cleaned, re.IGNORECASE):
+            raise ValueError(f"知识组件 {kc_id} 的修订不允许夹带 <h2> 模块标题。")
+        if len(re.findall(r"<h3\b", cleaned, re.IGNORECASE)) != 1:
+            raise ValueError(f"知识组件 {kc_id} 的修订必须恰好包含一个 <h3> 小节标题。")
+        if not _is_balanced_html_fragment(cleaned):
+            raise ValueError(f"知识组件 {kc_id} 的修订标签未闭合配对。")
+
+        m = _NOTES_H3_HEAD_RE.match(cleaned)
+        if m is None or m.group(1).strip() != kc_id:
+            raise ValueError(f"知识组件 {kc_id} 的修订标题 data-kc 不匹配。")
+        if not _strip_all_tags(m.group(2)):
+            raise ValueError(f"知识组件 {kc_id} 的修订标题文本为空。")
+        if not _strip_all_tags(m.group(3)):
+            raise ValueError(f"知识组件 {kc_id} 的修订缺少小节正文。")
+
+        seg_idx = kc_to_seg_idx[kc_id]
+        orig_seg = segments[seg_idx][1]
+        leading_ws = orig_seg[: len(orig_seg) - len(orig_seg.lstrip())]
+        trailing_ws = orig_seg[len(orig_seg.rstrip()) :]
+        replacements[seg_idx] = f"{leading_ws}{cleaned}{trailing_ws}"
+
+    merged_parts = [
+        replacements.get(idx, seg) for idx, (_kc_id, seg) in enumerate(segments)
+    ]
+    merged = "".join(merged_parts).strip()
+    locate_notes_kc_sections(merged, expected_kc_ids)
+    return merged
 
 
 # ---------------------------------------------------------------------------

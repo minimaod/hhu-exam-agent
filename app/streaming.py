@@ -55,24 +55,38 @@ async def stream_events(
     timeout: float,
     timeout_event: T,
     is_terminal: Callable[[T], bool],
+    stage_timeout: Callable[[T], tuple[float, float] | None] | None = None,
+    timeout_event_factory: Callable[[bool], T] | None = None,
 ) -> AsyncIterator[T]:
     """执行 produce 并把事件逐条产出；断开或超时结束。
 
     produce 必须在结束时向队列放入 SENTINEL；它产生的异常由 produce 自己
     转成业务错误事件，未捕获异常只终止流，不把原始异常交给客户端。
+
+    若提供 stage_timeout，则每次收到非终态事件时调用：
+    - 返回 None：沿用普通轮次的固定 timeout；
+    - 返回 (stage_seconds, max_total_seconds)：切换到长任务模式，
+      以 stage_seconds 刷新当前阶段无进度超时，并以 max_total_seconds 作为整轮硬上限。
     """
 
     queue: asyncio.Queue[object] = asyncio.Queue()
     worker = asyncio.create_task(produce(queue))
     getter = asyncio.create_task(queue.get())
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    started_at = loop.time()
+    deadline = started_at + timeout
+    in_staged_mode = False
 
     try:
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                yield timeout_event
+                event_to_yield = (
+                    timeout_event_factory(in_staged_mode)
+                    if timeout_event_factory is not None
+                    else timeout_event
+                )
+                yield event_to_yield
                 return
 
             done, _ = await asyncio.wait(
@@ -92,6 +106,14 @@ async def stream_events(
             yield event  # type: ignore[misc]
             if is_terminal(event):  # type: ignore[arg-type]
                 return
+
+            if stage_timeout is not None:
+                override = stage_timeout(event)  # type: ignore[arg-type]
+                if override is not None:
+                    stage_seconds, max_total_seconds = override
+                    in_staged_mode = True
+                    now = loop.time()
+                    deadline = min(now + stage_seconds, started_at + max_total_seconds)
 
             getter = asyncio.create_task(queue.get())
     finally:

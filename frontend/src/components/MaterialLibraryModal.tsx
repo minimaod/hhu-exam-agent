@@ -19,7 +19,8 @@ type MaterialLibraryModalProps = {
     materialName: string,
     pageCount: number,
     initialTab?: OutputKind,
-  ) => void;
+    materialId?: string,
+  ) => void | Promise<void>;
   onStartGuideStudy: (
     conversationId: string,
     prompt: string,
@@ -108,6 +109,9 @@ export default function MaterialLibraryModal({
                       <p className="mt-0.5 text-xs text-slate-600">
                         {mat.page_count} 页 · {formatFileSize(mat.size_bytes)}
                         {entry.readability ? ` · ${entry.readability.summary}` : ""}
+                        {entry.duplicate_material_ids && entry.duplicate_material_ids.length > 0
+                          ? ` · 已合并 ${entry.duplicate_material_ids.length} 条同内容历史记录`
+                          : ""}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -141,19 +145,43 @@ export default function MaterialLibraryModal({
 
                   {entry.artifacts.length > 0 && (
                     <div className="mt-2.5 flex flex-wrap gap-2">
-                      {entry.artifacts.map((art) => (
-                        <button
-                          key={art.id}
-                          type="button"
-                          className="quiet-button text-xs"
-                          onClick={() => {
-                            onOpenArtifact(art.id, mat.display_name, mat.page_count);
-                            onClose();
-                          }}
-                        >
-                          打开第 {art.start_page}–{art.end_page} 页成果
-                        </button>
-                      ))}
+                      {entry.artifacts.map((art) => {
+                        const targetMaterialId = art.material_id || mat.id;
+                        const artAttached = attachedMaterialIds.has(targetMaterialId);
+                        const openingThis = busyId === `art:${art.id}`;
+                        return (
+                          <button
+                            key={art.id}
+                            type="button"
+                            className="quiet-button text-xs"
+                            disabled={openingThis}
+                            onClick={() => {
+                              setBusyId(`art:${art.id}`);
+                              setError(null);
+                              void Promise.resolve(
+                                onOpenArtifact(
+                                  art.id,
+                                  mat.display_name,
+                                  mat.page_count,
+                                  undefined,
+                                  targetMaterialId,
+                                ),
+                              )
+                                .then(() => onClose())
+                                .catch((err) => {
+                                  setError(err instanceof Error ? err.message : "加入会话并打开成果失败。");
+                                })
+                                .finally(() => setBusyId(null));
+                            }}
+                          >
+                            {openingThis
+                              ? "正在加入并打开…"
+                              : artAttached
+                                ? `打开第 ${art.start_page}–${art.end_page} 页成果`
+                                : `加入会话并打开第 ${art.start_page}–${art.end_page} 页成果`}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
 

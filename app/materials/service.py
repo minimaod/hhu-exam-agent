@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import shutil
@@ -46,6 +47,8 @@ from app.materials.exampass_adapter import (
 from app.materials.exampass_llm import (
     EXAMPASS_RULE_VERSION,
     DeepSeekExamPassGenerator,
+    build_notes_batches,
+    notes_batches_fingerprint,
 )
 from app.materials.llm import GUIDE_RULE_VERSION, DeepSeekGuideGenerator
 from app.materials.models import (
@@ -123,6 +126,8 @@ class MaterialService:
         *,
         stage: str | None = None,
         stage_label: str | None = None,
+        batch_current: int | None = None,
+        batch_total: int | None = None,
         ocr_done: int | None = None,
         ocr_total: int | None = None,
         ocr_failed_pages: list[int] | None = None,
@@ -138,6 +143,8 @@ class MaterialService:
                     update={
                         **({"stage": stage} if stage is not None else {}),
                         **({"stage_label": stage_label} if stage_label is not None else {}),
+                        **({"batch_current": batch_current} if batch_current is not None else {}),
+                        **({"batch_total": batch_total} if batch_total is not None else {}),
                         **({"ocr_done": ocr_done} if ocr_done is not None else {}),
                         **({"ocr_total": ocr_total} if ocr_total is not None else {}),
                         **({"ocr_failed_pages": list(ocr_failed_pages)} if ocr_failed_pages is not None else {}),
@@ -152,12 +159,29 @@ class MaterialService:
             cls._progress_tasks.pop(task_id, None)
 
     def list_conversation_progress(self, conversation_id: str) -> list[MaterialProgressItem]:
+        try:
+            attached = self._repo.list_conversation_materials(conversation_id)
+            attached_ids = {it.material.id for it in attached}
+            attached_shas = {it.material.file_sha256 for it in attached if it.material.file_sha256}
+        except Exception:
+            attached_ids = set()
+            attached_shas = set()
         with self._progress_lock:
-            return [
-                item
-                for owner_id, item in self._progress_tasks.values()
-                if owner_id == self._repo.owner_id and item.conversation_id == conversation_id
-            ]
+            result: list[MaterialProgressItem] = []
+            for owner_id, item in self._progress_tasks.values():
+                if owner_id != self._repo.owner_id:
+                    continue
+                if item.conversation_id == conversation_id or item.material_id in attached_ids:
+                    result.append(item)
+                    continue
+                if attached_shas:
+                    try:
+                        mat = self._repo.get_material(item.material_id)
+                        if mat.file_sha256 in attached_shas:
+                            result.append(item)
+                    except Exception:
+                        pass
+            return result
 
     def __init__(
         self,
@@ -191,17 +215,34 @@ class MaterialService:
 
     def get_material_detail(self, material_id: str) -> MaterialDetailResponse:
         mat = self._repo.get_material(material_id)
-        guides = self._repo.list_guides_for_material(material_id)
-        artifacts = self._repo.list_artifacts_for_material(material_id)
+        guides = list(self._repo.list_guides_for_material(material_id))
+        artifacts = list(self._repo.list_artifacts_for_material(material_id))
+        # 兼容历史同内容重复资料：汇总同 file_sha256 下其他旧 ID 的成果与清单，旧记录仍按原 ID 读取
+        if mat.file_sha256:
+            seen_g = {g.id for g in guides}
+            seen_a = {a.id for a in artifacts}
+            for other in self._repo.list_materials():
+                if other.id == mat.id or other.file_sha256 != mat.file_sha256:
+                    continue
+                for g in self._repo.list_guides_for_material(other.id):
+                    if g.id not in seen_g:
+                        seen_g.add(g.id)
+                        guides.append(g)
+                for a in self._repo.list_artifacts_for_material(other.id):
+                    if a.id not in seen_a:
+                        seen_a.add(a.id)
+                        artifacts.append(a)
+            guides.sort(key=lambda g: g.created_at, reverse=True)
+            artifacts.sort(key=lambda a: a.updated_at, reverse=True)
         return MaterialDetailResponse(
             material=mat.to_summary(),
             guides=guides,
             artifacts=artifacts,
         )
 
-    async def upload_pdf(
+    async def _upload_pdf_with_status(
         self, *, filename: str | None, data: bytes
-    ) -> MaterialSummary:
+    ) -> tuple[MaterialSummary, bool]:
         if not data:
             raise MaterialInvalidError("上传的 PDF 文件为空。")
         if len(data) > self._config.max_bytes:
@@ -209,9 +250,14 @@ class MaterialService:
             raise MaterialTooLargeError(f"单个 PDF 文件不能超过 {mb} MB。")
 
         validate_pdf_header(data)
+        sha256 = hashlib.sha256(data).hexdigest()
+        existing = self._repo.find_active_material_by_sha256(sha256)
+        if existing is not None:
+            return existing.to_summary(), False
+
         material_id = str(uuid.uuid4())
         display_name = sanitize_display_name(filename)
-        stored_name, sha256 = await anyio.to_thread.run_sync(
+        stored_name, saved_sha256 = await anyio.to_thread.run_sync(
             lambda: save_material_pdf(
                 self._materials_root,
                 self._repo.owner_id,
@@ -229,21 +275,31 @@ class MaterialService:
                     timeout_seconds=self._config.parse_timeout_seconds,
                 )
             )
-            record = self._repo.create_material(
+            record, created = self._repo.create_or_reuse_material(
                 material_id=material_id,
                 display_name=display_name,
                 stored_name=stored_name,
-                file_sha256=sha256,
+                file_sha256=saved_sha256,
                 size_bytes=len(data),
                 page_count=parsed.page_count,
                 max_per_user=self._config.max_per_user,
             )
+            if not created:
+                # 并发上传在写事务内命中已有资料，清理本次冗余文件并复用原 ID
+                delete_material_pdf(self._materials_root, stored_name)
+                return record.to_summary(), False
             if parsed.pages:
                 self._repo.save_parsed_pages(material_id, parsed.pages)
         except Exception:
             delete_material_pdf(self._materials_root, stored_name)
             raise
-        return record.to_summary()
+        return record.to_summary(), True
+
+    async def upload_pdf(
+        self, *, filename: str | None, data: bytes
+    ) -> MaterialSummary:
+        summary, _ = await self._upload_pdf_with_status(filename=filename, data=data)
+        return summary
 
     def _validate_page_range(
         self, *, page_count: int, start_page: int, end_page: int
@@ -994,6 +1050,9 @@ class MaterialService:
             token = acquire.generation_token
             self._active_generations.add(acquire.artifact_id)
             current_step = acquire.current_step
+            notes_saved_count = 0
+            notes_total_batches = 0
+            notes_active_batch = 0
             need_notes = "notes" in target_outputs and acquire.notes_status != "ready"
             need_quiz = "quiz" in target_outputs and acquire.quiz_status != "ready"
             need_graph = "graph" in target_outputs and acquire.graph_status != "ready"
@@ -1066,17 +1125,100 @@ class MaterialService:
                         _report("notes", "生成章节笔记")
                         if self._usage_gate is not None:
                             self._usage_gate.ensure_available(self._repo.owner_id)
+                        notes_batches = build_notes_batches(skeleton)
+                        notes_total_batches = len(notes_batches)
+                        skeleton_hash = notes_batches_fingerprint(notes_batches)
+                        completed_batches: dict[int, str] = {}
+                        completed_subparts: dict[str, str] = {}
+                        ckpt = acquire.existing_notes_checkpoint
+                        if (
+                            isinstance(ckpt, dict)
+                            and ckpt.get("input_version") == rule_version
+                            and ckpt.get("skeleton_hash") == skeleton_hash
+                        ):
+                            if isinstance(ckpt.get("completed_parts"), dict):
+                                for k, v in ckpt["completed_parts"].items():
+                                    try:
+                                        idx = int(k)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if 0 <= idx < notes_total_batches and isinstance(v, str) and v.strip():
+                                        completed_batches[idx] = v
+                            if isinstance(ckpt.get("completed_subparts"), dict):
+                                for k, v in ckpt["completed_subparts"].items():
+                                    if isinstance(k, str) and isinstance(v, str) and v.strip():
+                                        completed_subparts[k] = v
+                        notes_saved_count = len(completed_batches)
+
+                        def _on_notes_progress(
+                            stage: str, stage_label: str, batch_no: int, total: int
+                        ) -> None:
+                            nonlocal current_step, notes_active_batch, notes_total_batches
+                            current_step = stage
+                            notes_active_batch = batch_no
+                            notes_total_batches = total
+                            if conversation_id:
+                                self._update_progress(
+                                    task_id,
+                                    stage=stage,
+                                    stage_label=stage_label,
+                                    batch_current=batch_no,
+                                    batch_total=total,
+                                )
+                            if progress_callback is not None:
+                                progress_callback(stage, stage_label)
+
+                        def _on_notes_batch_complete(
+                            batch_idx: int, batch_html: str, total: int
+                        ) -> None:
+                            nonlocal notes_saved_count
+                            if not self._repo.save_artifact_notes_batch(
+                                artifact_id=acquire.artifact_id,
+                                generation_token=token,
+                                input_version=rule_version,
+                                skeleton_hash=skeleton_hash,
+                                batch_index=batch_idx,
+                                batch_html=batch_html,
+                                total_batches=total,
+                            ):
+                                raise MaterialConflictError("资料状态已变更，请刷新后重试。")
+                            completed_batches[batch_idx] = batch_html
+                            notes_saved_count = len(completed_batches)
+
+                        def _on_notes_subpart_complete(
+                            subpart_key: str, subpart_html: str, total: int
+                        ) -> None:
+                            if not self._repo.save_artifact_notes_subpart(
+                                artifact_id=acquire.artifact_id,
+                                generation_token=token,
+                                input_version=rule_version,
+                                skeleton_hash=skeleton_hash,
+                                subpart_key=subpart_key,
+                                subpart_html=subpart_html,
+                                total_batches=total,
+                            ):
+                                raise MaterialConflictError("资料状态已变更，请刷新后重试。")
+                            completed_subparts[subpart_key] = subpart_html
+
                         notes_sig = inspect.signature(generator.generate_notes)
-                        accepts_stage = (
-                            "on_stage" in notes_sig.parameters
-                            or any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD
-                                for p in notes_sig.parameters.values()
-                            )
+                        has_varkw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in notes_sig.parameters.values()
                         )
                         notes_kwargs: dict[str, object] = {}
-                        if accepts_stage:
+                        if has_varkw or "on_stage" in notes_sig.parameters:
                             notes_kwargs["on_stage"] = _report
+                        if has_varkw or "completed_batches" in notes_sig.parameters:
+                            notes_kwargs["completed_batches"] = completed_batches
+                        if has_varkw or "on_batch_complete" in notes_sig.parameters:
+                            notes_kwargs["on_batch_complete"] = _on_notes_batch_complete
+                        if has_varkw or "completed_subparts" in notes_sig.parameters:
+                            notes_kwargs["completed_subparts"] = completed_subparts
+                        if has_varkw or "on_subpart_complete" in notes_sig.parameters:
+                            notes_kwargs["on_subpart_complete"] = _on_notes_subpart_complete
+                        if has_varkw or "on_progress" in notes_sig.parameters:
+                            notes_kwargs["on_progress"] = _on_notes_progress
+
                         notes_html = await generator.generate_notes(
                             display_name=mat.display_name,
                             start_page=start_page,
@@ -1093,6 +1235,9 @@ class MaterialService:
                             next_step="quiz" if need_quiz else "completed",
                         ):
                             raise MaterialConflictError("资料状态已变更，请刷新后重试。")
+                        notes_active_batch = 0
+                        notes_total_batches = 0
+                        notes_saved_count = 0
 
                     if need_quiz:
                         assert generator is not None
@@ -1151,30 +1296,45 @@ class MaterialService:
                     raise MaterialConflictError("资料状态已变更，请刷新后重试。")
                 return self._repo.get_artifact_detail(acquire.artifact_id, reused=False)
             except QueryError as exc:
+                batch_hint = (
+                    f"（第 {notes_active_batch}/{notes_total_batches} 批，已保存 {notes_saved_count} 批，可点击重试继续）"
+                    if notes_total_batches > 1 and notes_active_batch > 0
+                    else ""
+                )
                 self._repo.fail_artifact_generation(
                     artifact_id=acquire.artifact_id,
                     generation_token=token,
                     failed_step=current_step,
                     error_code=exc.code,
-                    error_message=f"[{current_step}] {exc.message}",
+                    error_message=f"[{current_step}] {exc.message}{batch_hint}",
                 )
                 return self._repo.get_artifact_detail(acquire.artifact_id, reused=False)
             except asyncio.CancelledError:
+                batch_hint = (
+                    f"已完成 {notes_saved_count}/{notes_total_batches} 批，"
+                    if notes_total_batches > 1 and notes_saved_count > 0
+                    else ""
+                )
                 self._repo.fail_artifact_generation(
                     artifact_id=acquire.artifact_id,
                     generation_token=token,
                     failed_step=current_step,
                     error_code="CANCELLED",
-                    error_message=f"[{current_step}] 生成任务已取消，可点击重试从当前步骤继续。",
+                    error_message=f"[{current_step}] 生成任务已取消，{batch_hint}可点击重试从当前步骤继续。",
                 )
                 raise
             except Exception as exc:
+                batch_hint = (
+                    f"（第 {notes_active_batch}/{notes_total_batches} 批，已保存 {notes_saved_count} 批）"
+                    if notes_total_batches > 1 and notes_active_batch > 0
+                    else ""
+                )
                 self._repo.fail_artifact_generation(
                     artifact_id=acquire.artifact_id,
                     generation_token=token,
                     failed_step=current_step,
                     error_code="GENERATE_FAILED",
-                    error_message=f"[{current_step}] {exc}",
+                    error_message=f"[{current_step}] {exc}{batch_hint}",
                 )
                 raise
             finally:
@@ -1189,17 +1349,20 @@ class MaterialService:
         filename: str | None,
         data: bytes,
     ) -> ConversationMaterialUploadResponse:
-        summary = await self.upload_pdf(filename=filename, data=data)
+        summary, created = await self._upload_pdf_with_status(
+            filename=filename, data=data
+        )
         try:
-            item = self._repo.attach_material_to_conversation(
+            item, newly_attached = self._repo.attach_material_to_conversation_status(
                 conversation_id=conversation_id, material_id=summary.id
             )
         except Exception:
-            # 会话不存在等异常时，清理刚上传的孤立资料
-            try:
-                self.delete_material(summary.id)
-            except Exception:
-                pass
+            # 仅清理本次新创建的孤立资料；命中的已有资料在会话关联失败时必须保留
+            if created:
+                try:
+                    self.delete_material(summary.id)
+                except Exception:
+                    pass
             raise
         overview = item.readability
         title = summary.display_name.rsplit(".", 1)[0]
@@ -1229,14 +1392,24 @@ class MaterialService:
             conversation_id=conversation_id,
             item=item,
             assistant_notice=notice,
+            reused_material=not created,
+            already_attached=not newly_attached,
+        )
+
+    def attach_to_conversation_with_status(
+        self, *, conversation_id: str, material_id: str
+    ) -> tuple[ConversationMaterialItem, bool]:
+        return self._repo.attach_material_to_conversation_status(
+            conversation_id=conversation_id, material_id=material_id
         )
 
     def attach_to_conversation(
         self, *, conversation_id: str, material_id: str
     ) -> ConversationMaterialItem:
-        return self._repo.attach_material_to_conversation(
+        item, _ = self.attach_to_conversation_with_status(
             conversation_id=conversation_id, material_id=material_id
         )
+        return item
 
     def detach_from_conversation(
         self, *, conversation_id: str, material_id: str

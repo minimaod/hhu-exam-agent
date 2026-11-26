@@ -71,8 +71,13 @@ type MaterialWorkspaceProps = {
   ) => void;
 };
 
+type MaterialGroup = {
+  material: MaterialSummary;
+  ids: string[];
+};
+
 export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspaceProps) {
-  const [materials, setMaterials] = useState<MaterialSummary[]>([]);
+  const [materials, setMaterials] = useState<MaterialGroup[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -80,6 +85,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedGroup = materials.find(({ material }) => material.id === selectedId);
+  const belongsToSelectedMaterial = (id: string) => selectedGroup?.ids.includes(id) ?? false;
   const [loadedMaterial, setLoadedMaterial] = useState<MaterialSummary | null>(null);
   const selectedMaterial = loadedMaterial?.id === selectedId ? loadedMaterial : null;
   const [guides, setGuides] = useState<GuideSummary[]>([]);
@@ -132,13 +139,23 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     setListLoading(true);
     setListError(null);
     try {
-      const items = await listMaterials();
+      const rawItems = await listMaterials();
+      const groups = new Map<string, MaterialGroup>();
+      for (const item of rawItems) {
+        const key = item.file_sha256 || item.id;
+        const group = groups.get(key);
+        if (group) {
+          group.ids.push(item.id);
+        } else {
+          groups.set(key, { material: item, ids: [item.id] });
+        }
+      }
+      const items = [...groups.values()];
       setMaterials(items);
-      const nextId =
-        keepSelected && items.some((m) => m.id === keepSelected)
-          ? keepSelected
-          : items[0]?.id ?? null;
-      setSelectedId(nextId);
+      const existing = keepSelected
+        ? items.find(({ ids }) => ids.includes(keepSelected))
+        : undefined;
+      setSelectedId((existing ?? items[0])?.material.id ?? null);
     } catch (err) {
       setListError(err instanceof Error ? err.message : "无法读取个人资料列表。");
     } finally {
@@ -165,7 +182,9 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
         if (!isCurrentSelection(materialId, selectionSeq) || guideSeqRef.current !== guideSeq) {
           return;
         }
-        setActiveGuide(firstGuide);
+        if (firstGuide.material_id === detail.guides[0].material_id) {
+          setActiveGuide(firstGuide);
+        }
       }
     } catch (err) {
       if (!isCurrentSelection(materialId, selectionSeq) || guideSeqRef.current !== guideSeq) {
@@ -265,7 +284,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     setActionError(null);
     try {
       const artifact = await getArtifact(artifactId);
-      if (isCurrent() && artifact.material_id === mid) {
+      if (isCurrent() && artifact.id === artifactId && belongsToSelectedMaterial(artifact.material_id)) {
         showArtifact(artifact, activeArtifactRef.current?.id !== artifactId);
       }
     } catch (err) {
@@ -291,8 +310,10 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     setGeneratingRange({ start, end });
     setActionError(null);
     try {
-      const artifact = await generateOrGetArtifact(mid, start, end, previous?.course_hint);
-      if (isCurrent() && artifact.material_id === mid) showArtifact(artifact, !previous);
+      const artifact = await generateOrGetArtifact(previous?.material_id ?? mid, start, end, previous?.course_hint);
+      if (isCurrent() && belongsToSelectedMaterial(artifact.material_id)) {
+        showArtifact(artifact, !previous);
+      }
     } catch (err) {
       if (isCurrent()) setActionError(err instanceof Error ? err.message : "生成请求未完成，请重试。");
     } finally {
@@ -322,7 +343,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
       if (
         !isCurrentSelection(targetMaterialId, selectionSeq) ||
         guideSeqRef.current !== guideSeq ||
-        guide.material_id !== targetMaterialId
+        guide.id !== guideId ||
+        !belongsToSelectedMaterial(guide.material_id)
       ) {
         return;
       }
@@ -340,17 +362,19 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     pageNo: number,
     quote: string | null,
   ) {
+    const selectionId = selectedIdRef.current;
+    if (!selectionId || !belongsToSelectedMaterial(materialId)) return;
     const selectionSeq = selectionSeqRef.current;
     const seq = ++citationSeqRef.current;
     setModalPage({ materialId, pageNo, quote, loading: true, error: null, data: null });
     try {
       const data = await getMaterialPage(materialId, pageNo);
-      if (citationSeqRef.current !== seq || !isCurrentSelection(materialId, selectionSeq)) {
+      if (citationSeqRef.current !== seq || !isCurrentSelection(selectionId, selectionSeq)) {
         return;
       }
       setModalPage({ materialId, pageNo, quote, loading: false, error: null, data });
     } catch (err) {
-      if (citationSeqRef.current !== seq || !isCurrentSelection(materialId, selectionSeq)) {
+      if (citationSeqRef.current !== seq || !isCurrentSelection(selectionId, selectionSeq)) {
         return;
       }
       setModalPage({
@@ -370,8 +394,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
   }
 
   async function handleStudyItem(itemId: string, mode: "explain" | "exercise") {
-    if (!activeGuide) return;
-    const targetMaterialId = activeGuide.material_id;
+    if (!activeGuide || !selectedMaterial || !belongsToSelectedMaterial(activeGuide.material_id)) return;
+    const targetMaterialId = selectedMaterial.id;
     const selectionSeq = selectionSeqRef.current;
     const seq = ++studySeqRef.current;
     setStudyingItemId(itemId);
@@ -440,7 +464,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     }
   }
 
-  const readingArtifact = readerOpen && activeArtifact?.material_id === selectedMaterial?.id;
+  const readingArtifact = readerOpen && activeArtifact && belongsToSelectedMaterial(activeArtifact.material_id);
   const hasNotes = Boolean(activeArtifact?.notes_html.trim());
   const hasGraph = Boolean(activeArtifact?.graph_tree?.nodes.length);
   const artifactReady = activeArtifact?.status === "ready";
@@ -479,7 +503,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
             <p className="page-message">尚未上传个人 PDF，请点击右上角上传。</p>
           ) : (
             <ul className="material-list">
-              {materials.map((item) => (
+              {materials.map(({ material: item, ids }) => (
                 <li key={item.id}>
                   <button
                     type="button"
@@ -489,6 +513,9 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                     <span className="material-item-name">{item.display_name}</span>
                     <span className="material-item-meta">
                       共 {item.page_count} 页 · {formatFileSize(item.size_bytes)}
+                      {ids.length > 1
+                        ? ` · 已合并 ${ids.length - 1} 条同内容记录`
+                        : ""}
                     </span>
                   </button>
                 </li>
@@ -671,7 +698,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                   {artifactTab === "graph" && !hasGraph && <p className="material-output-empty">知识图谱尚未生成。</p>}
                   {artifactTab === "notes" && hasNotes && (
                     <MaterialNotesView
-                      materialId={selectedMaterial.id}
+                      materialId={activeArtifact.material_id}
                       pageCount={selectedMaterial.page_count}
                       notesHtml={activeArtifact.notes_html}
                       startPage={activeArtifact.start_page}
@@ -719,7 +746,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                             !isCurrentSelection(targetMid, seq) ||
                             artifactSeqRef.current !== artSeq ||
                             activeArtifactRef.current?.id !== targetArtId ||
-                            updated.material_id !== targetMid
+                            updated.id !== targetArtId ||
+                            updated.material_id !== activeArtifact.material_id
                           ) {
                             return;
                           }
@@ -748,7 +776,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                             !isCurrentSelection(targetMid, seq) ||
                             artifactSeqRef.current !== artSeq ||
                             activeArtifactRef.current?.id !== targetArtId ||
-                            updated.material_id !== targetMid
+                            updated.id !== targetArtId ||
+                            updated.material_id !== activeArtifact.material_id
                           ) {
                             return;
                           }
@@ -777,7 +806,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                             !isCurrentSelection(targetMid, seq) ||
                             artifactSeqRef.current !== artSeq ||
                             activeArtifactRef.current?.id !== targetArtId ||
-                            updated.material_id !== targetMid
+                            updated.id !== targetArtId ||
+                            updated.material_id !== activeArtifact.material_id
                           ) {
                             return;
                           }
@@ -792,7 +822,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                         }
                       }}
                       onOpenPage={(pageNo) =>
-                        void handleOpenCitation(selectedMaterial.id, pageNo, "")
+                        void handleOpenCitation(activeArtifact.material_id, pageNo, "")
                       }
                       onStudyQuestion={(questionId, mode) => {
                         const targetMid = selectedMaterial.id;

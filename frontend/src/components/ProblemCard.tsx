@@ -82,8 +82,10 @@ export default function ProblemCard({
         <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/70 p-3">
           <p className="text-xs font-medium text-amber-800">需要你确认</p>
           <ul className="mt-1 list-disc space-y-1 pl-5 text-xs leading-6 text-amber-950">
-            {result.uncertainties.map((item) => (
-              <li key={item}>{item}</li>
+            {result.uncertainties.map((item, index) => (
+              <li key={`${index}-${item}`}>
+                <MathText text={item} />
+              </li>
             ))}
           </ul>
         </div>

@@ -2482,7 +2482,7 @@ export default function ConversationWorkspace({
   );
 
   const handleAttachFromLibrary = useCallback(
-    async (materialId: string) => {
+    async (materialId: string, options?: { silent?: boolean }) => {
       const targetConvId = currentIdRef.current;
       if (!targetConvId) return;
       await attachConversationMaterial(targetConvId, materialId);
@@ -2490,7 +2490,9 @@ export default function ConversationWorkspace({
         return;
       }
       await loadDetail(targetConvId);
-      setNotice("已将该资料加入当前会话，可在卡片中按需生成或查看已有成果。");
+      if (!options?.silent) {
+        setNotice("已将该资料加入当前会话，可在卡片中按需生成或查看已有成果。");
+      }
     },
     [loadDetail],
   );
@@ -2754,6 +2756,27 @@ export default function ConversationWorkspace({
   const attachedMaterialIds = useMemo(
     () => new Set(conversationMaterials.map((item) => item.material.id)),
     [conversationMaterials],
+  );
+
+  const handleAttachAndOpenArtifact = useCallback(
+    async (
+      artifactId: string,
+      name: string,
+      pageCount: number,
+      initialTab?: OutputKind,
+      materialId?: string,
+    ) => {
+      const targetConvId = currentIdRef.current;
+      if (!targetConvId) return;
+      if (materialId && !attachedMaterialIds.has(materialId)) {
+        await handleAttachFromLibrary(materialId, { silent: true });
+      }
+      if (currentIdRef.current !== targetConvId) {
+        return;
+      }
+      await handleOpenArtifact(artifactId, name, pageCount, initialTab ? { view: initialTab } : undefined);
+    },
+    [attachedMaterialIds, handleAttachFromLibrary, handleOpenArtifact],
   );
 
   const conversationList = (
@@ -3147,6 +3170,11 @@ export default function ConversationWorkspace({
                               </p>
                               <p className="text-slate-600">
                                 当前阶段：{item.stage_label}
+                                {(item.batch_total ?? 0) > 1 &&
+                                (item.batch_current ?? 0) > 0 &&
+                                !item.stage_label.includes("批")
+                                  ? `（第 ${item.batch_current}/${item.batch_total} 批）`
+                                  : ""}
                                 {(item.kind === "ocr" || item.stage === "ocr") && item.ocr_total > 0
                                   ? `（已处理 ${item.ocr_done}/${item.ocr_total} 页${
                                       failedPages.length > 0
@@ -3197,6 +3225,7 @@ export default function ConversationWorkspace({
                   onChange={setDraft}
                   onAddFiles={addFiles}
                   onUploadPdf={(file) => void handleUploadPdf(file)}
+                  onOpenMaterialLibrary={currentId ? () => setLibraryOpen(true) : undefined}
                   uploadingPdf={uploadingPdf}
                   pdfUploadStatus={currentPdfUpload}
                   onRetryPdfUpload={() => void handleRetryPdfUpload()}
@@ -3272,10 +3301,7 @@ export default function ConversationWorkspace({
           conversationId={currentId}
           attachedMaterialIds={attachedMaterialIds}
           onAttachMaterial={handleAttachFromLibrary}
-          onOpenArtifact={(artifactId, name, pageCount, initialTab) => {
-            setLibraryOpen(false);
-            void handleOpenArtifact(artifactId, name, pageCount, initialTab ? { view: initialTab } : undefined);
-          }}
+          onOpenArtifact={handleAttachAndOpenArtifact}
           onStartGuideStudy={(convId, prompt, guideId, itemId, studyMode) =>
             handleStartStudyFromMaterial(convId, prompt, { guideId, itemId, mode: studyMode })
           }

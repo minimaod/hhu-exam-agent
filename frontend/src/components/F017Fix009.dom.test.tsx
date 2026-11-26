@@ -1061,6 +1061,22 @@ describe("F017 Fix-009：学习记忆公式、会话计数与 PDF 成果交互",
       if (url.endsWith(`/api/materials/artifacts/${aid}`)) {
         return Response.json(oldArtifact);
       }
+      if (url.endsWith(`/materials/${mid}/attach`) && method === "POST") {
+        return Response.json({
+          material: {
+            id: mid,
+            display_name: "旧讲义.pdf",
+            file_sha256: "b".repeat(64),
+            size_bytes: 1024,
+            page_count: 5,
+            created_at: "2026-11-20T00:00:00Z",
+            updated_at: "2026-11-20T00:00:00Z",
+          },
+          readability: null,
+          artifacts: [oldArtifact],
+          attached_at: "2026-11-20T00:00:00Z",
+        });
+      }
       if (url.includes(`/materials/${mid}/generate`) && method === "POST") {
         generateUrls.push(url);
         const artifact: ArtifactDetailView = generateUrls.length === 1 ? oldArtifact : {

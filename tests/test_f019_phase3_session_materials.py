@@ -86,7 +86,7 @@ def _mock_exampass_transport(
     )
     notes_html = (
         "<h2>一、静电场 <span data-slides=\"1\"></span></h2>"
-        "<h3>1.1 高斯定理<span data-slides=\"1\"></span></h3>"
+        "<h3 data-kc=\"kc1.1\">1.1 高斯定理<span data-slides=\"1\"></span></h3>"
         "<div class=\"tldr\"><strong>核心结论：</strong>通量只与闭合曲面内总电荷有关。</div>"
         "<div class=\"checkpoint\">自测：均匀带电球壳内部场强是多少？"
         "<details class=\"cp-answer\"><summary>参考答案</summary>0</details></div>"
@@ -130,17 +130,37 @@ def _mock_exampass_transport(
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        sys_msg = body["messages"][0]["content"]
+        messages = body["messages"]
+        sys_msg = messages[0]["content"]
         if "知识架构师" in sys_msg:
             step = "skeleton"
             content = skeleton_json
+        elif "讲解设计师" in sys_msg and len(messages) == 4:
+            step = "notes_review"
+            assert messages[2]["role"] == "assistant"
+            assert messages[3]["role"] == "user"
+            assert "独立复习笔记审校员" in messages[3]["content"]
+            content = json.dumps(
+                {
+                    "revisions": [
+                        {
+                            "kc_id": "kc1.2",
+                            "html": (
+                                '<h3 data-kc="kc1.2">电势梯度<span data-slides="2"></span></h3>'
+                                "<p>静电场为保守场。</p><p>笔记审校发布</p>"
+                            ),
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
         elif "讲解设计师" in sys_msg:
             step = "notes"
             content = notes_html
         elif "独立复习笔记审校员" in sys_msg:
             step = "notes_review"
-            assert "<untrusted_notes_draft>" in body["messages"][1]["content"]
-            assert "<script" not in body["messages"][1]["content"]
+            assert "<untrusted_notes_draft>" in messages[1]["content"]
+            assert "<script" not in messages[1]["content"]
             content = notes_html + "<p>笔记审校发布</p>"
         elif "命题专家" in sys_msg:
             step = "quiz"
@@ -902,6 +922,11 @@ def test_scan_ocr_partial_retry_isolation_and_generation_snapshot(
             )
             assert duplicate.status_code == 201, duplicate.text
             duplicate_mid = duplicate.json()["item"]["material"]["id"]
+            if expect_reuse:
+                # R003：同账号上传字节相同的 PDF 复用原资料 ID，保留既有页面识别与失败状态
+                assert duplicate_mid == mid
+            else:
+                assert duplicate_mid != mid
             checked = account.post(
                 f"/api/materials/pdfs/{duplicate_mid}/readability",
                 json={"start_page": 1, "end_page": 3}, headers=headers,
@@ -909,7 +934,7 @@ def test_scan_ocr_partial_retry_isolation_and_generation_snapshot(
             assert checked.status_code == 200, checked.text
             states = checked.json()["pages"]
             assert states[0]["source"] == ("ocr" if expect_reuse else "pdf_text")
-            assert states[1]["status"] == "pending_ocr"
+            assert states[1]["status"] == ("ocr_failed" if expect_reuse else "pending_ocr")
             assert states[2]["source"] == "pdf_text"
             if expect_reuse:
                 hit = account.post(

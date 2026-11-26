@@ -352,12 +352,13 @@ def test_notes_only_reports_independent_review_stage(tmp_path: Path, monkeypatch
         if tag == "exampass_skeleton":
             return '{"title": "静电场", "chapters": [{"id": "c1", "label": "静电场", "kcs": [{"id": "kc1", "label": "高斯定理", "source_refs": ["1"]}]}]}'
         if tag == "exampass_notes":
-            return "<h2>静电场</h2><p>草稿</p>"
+            return '<h2>静电场</h2><h3 data-kc="kc1">高斯定理<span data-slides="1"></span></h3><p>草稿</p>'
         if tag == "exampass_notes_review":
-            return "<h2>静电场</h2><p>审校后笔记</p>"
+            return '{"revisions": []}'
         raise AssertionError(f"unexpected tag: {tag}")
 
     monkeypatch.setattr(gen, "_invoke", fake_invoke)
+    monkeypatch.setattr(gen, "_invoke_messages", fake_invoke)
 
     callbacks: list[tuple[str, str]] = []
     service = MaterialService(

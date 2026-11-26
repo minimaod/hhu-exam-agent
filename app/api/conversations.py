@@ -9,7 +9,9 @@ import logging
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from typing import Annotated, Callable, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
+
+import anyio
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -35,6 +37,11 @@ from app.conversations.models import (
 )
 from app.conversations.reply import StreamingReply
 from app.conversations.repository import ConversationRepository
+from app.conversations.turn_types import (
+    _MATERIAL_STAGE_TIMEOUT_SECONDS,
+    _MATERIAL_TIMEOUT_MESSAGE,
+    _MATERIAL_TOTAL_TIMEOUT_SECONDS,
+)
 from app.conversations.service import (
     ConversationService,
     ConversationStoreState,
@@ -750,17 +757,21 @@ async def upload_conversation_material(
         filename=file.filename,
         data=data,
     )
-    req_id = conv_svc.record_material_upload_turn(
-        str(conversation_id),
-        item=res.item,
-        assistant_notice=res.assistant_notice,
-        is_attach=False,
-    )
+    req_id: str | None = None
+    if not res.already_attached:
+        req_id = conv_svc.record_material_upload_turn(
+            str(conversation_id),
+            item=res.item,
+            assistant_notice=res.assistant_notice,
+            is_attach=res.reused_material,
+        )
     return ConversationMaterialUploadResponse(
         conversation_id=res.conversation_id,
         item=res.item,
         assistant_notice=res.assistant_notice,
         turn_request_id=req_id,
+        reused_material=res.reused_material,
+        already_attached=res.already_attached,
     )
 
 
@@ -781,28 +792,29 @@ def attach_conversation_material(
 ) -> ConversationMaterialItem:
     conv_svc = require_service(state)
     conv_svc._require_owned_conversation(str(conversation_id))
-    item = _material_service(request, user).attach_to_conversation(
+    item, newly_attached = _material_service(request, user).attach_to_conversation_with_status(
         conversation_id=str(conversation_id),
         material_id=str(material_id),
     )
-    ov = item.readability
-    title = item.material.display_name.rsplit(".", 1)[0]
-    if ov is not None and not ov.sufficient:
-        notice = (
-            f"已将《{title}》关联到当前会话（共 {item.material.page_count} 页）。"
-            "该资料可用文字不足，目前仅支持原件预览。"
+    if newly_attached:
+        ov = item.readability
+        title = item.material.display_name.rsplit(".", 1)[0]
+        if ov is not None and not ov.sufficient:
+            notice = (
+                f"已将《{title}》关联到当前会话（共 {item.material.page_count} 页）。"
+                "该资料可用文字不足，目前仅支持原件预览。"
+            )
+        else:
+            notice = (
+                f"已将《{title}》关联到当前会话，共 {item.material.page_count} 页。"
+                "你想先看章节笔记、做一套章节测试，还是看知识图谱？也可以指定页码。"
+            )
+        conv_svc.record_material_upload_turn(
+            str(conversation_id),
+            item=item,
+            assistant_notice=notice,
+            is_attach=True,
         )
-    else:
-        notice = (
-            f"已将《{title}》关联到当前会话，共 {item.material.page_count} 页。"
-            "你想先看章节笔记、做一套章节测试，还是看知识图谱？也可以指定页码。"
-        )
-    conv_svc.record_material_upload_turn(
-        str(conversation_id),
-        item=item,
-        assistant_notice=notice,
-        is_attach=True,
-    )
     return item
 
 
@@ -869,23 +881,70 @@ async def generate_conversation_material_artifact(
             else min(detail.material.page_count, max_range)
         )
     )
-    try:
-        artifact = await mat_svc.generate_or_get_artifact(
+    tasks = _material_turn_tasks(request)
+    task_request_id = str(uuid4())
+    task_key = (user.id, str(conversation_id), task_request_id)
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    last_progress_at = started_at
+    timed_out = False
+
+    def _on_progress(_stage: str, _label: str) -> None:
+        nonlocal last_progress_at
+        last_progress_at = loop.time()
+
+    worker = asyncio.create_task(
+        mat_svc.generate_or_get_artifact(
             str(material_id),
             start_page=start_page,
             end_page=end_page,
             course_hint=body.course_hint,
             outputs=body.outputs,
             conversation_id=str(conversation_id),
+            progress_callback=_on_progress,
             coverage_mode=body.coverage_mode,
         )
+    )
+    tasks[task_key] = worker
+    try:
+        while not worker.done():
+            now = loop.time()
+            stage_rem = (last_progress_at + _MATERIAL_STAGE_TIMEOUT_SECONDS) - now
+            total_rem = (started_at + _MATERIAL_TOTAL_TIMEOUT_SECONDS) - now
+            remaining = min(stage_rem, total_rem)
+            if remaining <= 0:
+                timed_out = True
+                worker.cancel()
+                break
+            await asyncio.wait({worker}, timeout=min(0.2, remaining))
+        try:
+            artifact = await worker
+        except asyncio.CancelledError as exc:
+            if timed_out:
+                raise HTTPException(
+                    status_code=504, detail=_MATERIAL_TIMEOUT_MESSAGE
+                ) from exc
+            raise HTTPException(
+                status_code=409,
+                detail="资料生成任务已停止，已完成批次已保存，可点击重试继续。",
+            ) from exc
     except MaterialCoverageRequiredError as exc:
         raise HTTPException(status_code=409, detail=exc.detail()) from exc
-    req_id = conv_svc.record_material_artifact_turn(
-        str(conversation_id),
-        artifact=artifact,
-        outputs=list(body.outputs),
-    )
+    finally:
+        with anyio.CancelScope(shield=True):
+            if not worker.done():
+                worker.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await worker
+            tasks.pop(task_key, None)
+
+    req_id: str | None = None
+    if artifact.status != "generating":
+        req_id = conv_svc.record_material_artifact_turn(
+            str(conversation_id),
+            artifact=artifact,
+            outputs=list(body.outputs),
+        )
     return ConversationMaterialGenerateResponse(
         artifact=artifact,
         turn_request_id=req_id,

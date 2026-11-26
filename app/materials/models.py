@@ -420,6 +420,8 @@ class ConversationMaterialUploadResponse(BaseModel):
     item: ConversationMaterialItem
     assistant_notice: str
     turn_request_id: str | None = None
+    reused_material: bool = False
+    already_attached: bool = False
 
 
 class MaterialLibraryItem(BaseModel):
@@ -428,6 +430,7 @@ class MaterialLibraryItem(BaseModel):
     guides: list[GuideSummary] = Field(default_factory=list)
     artifacts: list[ArtifactSummary] = Field(default_factory=list)
     conversation_ids: list[str] = Field(default_factory=list)
+    duplicate_material_ids: list[str] = Field(default_factory=list)
 
 
 class MaterialLibraryResponse(BaseModel):
@@ -503,6 +506,8 @@ class MaterialProgressItem(BaseModel):
     outputs: list[OutputKind] = Field(default_factory=list)
     stage: str
     stage_label: str
+    batch_current: int = 0
+    batch_total: int = 0
     ocr_done: int = 0
     ocr_total: int = 0
     ocr_failed_pages: list[int] = Field(default_factory=list)

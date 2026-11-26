@@ -314,6 +314,8 @@ export type ConversationMaterialUploadResponse = {
   item: ConversationMaterialItem;
   assistant_notice: string;
   turn_request_id: string | null;
+  reused_material?: boolean;
+  already_attached?: boolean;
 };
 
 export type ConversationMaterialGenerateResponse = {
@@ -327,6 +329,7 @@ export type MaterialLibraryItem = {
   guides: GuideSummary[];
   artifacts: ArtifactSummary[];
   conversation_ids: string[];
+  duplicate_material_ids?: string[];
 };
 
 export type ConversationDeleteImpactView = {
@@ -792,6 +795,8 @@ export type MaterialProgressItem = {
   outputs: OutputKind[];
   stage: string;
   stage_label: string;
+  batch_current?: number;
+  batch_total?: number;
   ocr_done: number;
   ocr_total: number;
   ocr_failed_pages: number[];
