@@ -375,6 +375,9 @@ class ConversationService(
             reuse_hint = "（已直接复用既有成果）" if artifact.reused else ""
             msg = f"已为你准备好《{artifact.title}》（{page_label}）的{'、'.join(ready_parts)}{reuse_hint}。"
 
+        output_sources = getattr(artifact, "output_sources", {})
+        quiz_source = output_sources.get("quiz")
+        quiz_question_count = quiz_source.question_count if quiz_source else len(artifact.questions)
         input_coverage = getattr(artifact, "coverage", None)
         output_coverage = getattr(artifact, "output_coverage", {})
         partial = bool(input_coverage and input_coverage.partial) or any(
@@ -383,7 +386,7 @@ class ConversationService(
         if ready_parts:
             msg += describe_artifact_input(
                 input_coverage,
-                quiz_question_count=len(artifact.questions) if "章节测试" in ready_parts else None,
+                quiz_question_count=quiz_question_count if "章节测试" in ready_parts else None,
             )
             msg += "可在复习工作台查看。"
 
@@ -407,7 +410,8 @@ class ConversationService(
                         "notes_status": artifact.notes_status,
                         "quiz_status": artifact.quiz_status,
                         "graph_status": artifact.graph_status,
-                        "question_count": len(artifact.questions),
+                        "question_count": quiz_question_count,
+                        "output_sources": {key: src.model_dump(mode="json") for key, src in output_sources.items()},
                         "reused": bool(artifact.reused),
                         "coverage_warnings": list(artifact.coverage_warnings),
                         "partial_coverage": partial,

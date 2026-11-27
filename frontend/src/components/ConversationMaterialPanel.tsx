@@ -1,6 +1,7 @@
 import { useState } from "react";
 import AssistantMarkdown from "./AssistantMarkdown.tsx";
 import {
+  compatibleArtifactRange,
   getMaterialPage,
   looksLikeExam,
   materialPreviewUrl,
@@ -279,6 +280,43 @@ export default function ConversationMaterialPanel({
 
                 {!requiresCheck && (!allScanned || needsRecognition) && OUTPUT_OPTIONS.map((opt) => {
                   const isGenerating = generatingKey === `${mat.id}:${opt.id}`;
+                  const rangeArtifacts = needsRecognition
+                    ? [] : compatibleArtifactRange(entry.artifacts, range.start, range.end);
+                  const statusOf = (art: ArtifactSummary): OutputStatus => {
+                    if (opt.id === "notes") return art.notes_status ?? (art.status === "ready" ? "ready" : "none");
+                    if (opt.id === "quiz") return art.quiz_status ?? (art.status === "ready" ? "ready" : "none");
+                    return art.graph_status ?? (art.status === "ready" ? "ready" : "none");
+                  };
+                  // 优先显示正在生成的新版任务，避免新版生成中仍优先打开旧版成果
+                  const runningArtifact = rangeArtifacts.find((art) => statusOf(art) === "generating");
+                  if (runningArtifact) {
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="quiet-button text-xs"
+                        disabled
+                      >
+                        {opt.label}生成中…
+                      </button>
+                    );
+                  }
+                  const readyArtifact = rangeArtifacts.find((art) => statusOf(art) === "ready");
+                  if (readyArtifact) {
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="quiet-button text-xs"
+                        disabled={!rangeValid}
+                        onClick={() =>
+                          onOpenArtifact(readyArtifact.id, mat.display_name, mat.page_count, opt.id)
+                        }
+                      >
+                        查看已有{opt.label}
+                      </button>
+                    );
+                  }
                   return (
                     <button
                       key={opt.id}

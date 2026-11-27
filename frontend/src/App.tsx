@@ -504,12 +504,12 @@ function AppShell() {
           startWithCover={firstVisit}
           reason={target ? PRIVATE_VIEW_PROMPTS[target] : undefined}
           onGuest={continueAsGuest}
+          footer={<SiteFooterLinks />}
           onSwitch={(mode) => {
             setAuthMode(mode);
             window.history.replaceState(window.history.state, "", mode === "register" ? "/register" : "/login");
           }}
         />
-        <footer className="entry-filing"><SiteFooterLinks /></footer>
       </main>
     );
   }

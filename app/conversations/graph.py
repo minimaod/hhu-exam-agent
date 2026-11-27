@@ -278,8 +278,17 @@ class SchedulerAgent:
         # 本轮第一条消息在 _messages 里的下标；之前的都是跨轮历史。
         self._turn_start: int = 1
         self._observed: set[str] = set()
+        self._ignored_finalize_call_ids: set[str] = set()
         self.last_chunk: Any = None
         self.last_finish_reason: str | None = None
+
+    def ignore_tool_calls_for_finalize(self, call_ids: set[str] | list[str]) -> None:
+        """从面向用户的终局回复输入中剔除本轮未请求的被拒误调用。"""
+
+        for cid in call_ids:
+            text = str(cid or "").strip()
+            if text:
+                self._ignored_finalize_call_ids.add(text)
 
     # ------------------------------------------------------------------
     # 协议：把执行结果按 tool_call_id 回传给模型
@@ -334,11 +343,24 @@ class SchedulerAgent:
         # 本轮消息保留 tool_calls → role=tool 的配对（终局需要本轮事实），
         # 但决策消息的 content 属于内部判断，不出现在终局提示里；
         # 若本轮模型未发起任何工具调用，直接丢弃空的助手占位消息，避免干扰终局作答。
+        ignored = getattr(self, "_ignored_finalize_call_ids", set())
         for message in messages[start:]:
-            if isinstance(message, dict) and message.get("role") == "assistant":
-                if not message.get("tool_calls"):
+            if isinstance(message, dict) and message.get("role") == "tool":
+                if ignored and str(message.get("tool_call_id") or "") in ignored:
                     continue
-                cleaned.append({**message, "content": ""})
+                cleaned.append(message)
+            elif isinstance(message, dict) and message.get("role") == "assistant":
+                raw_calls = list(message.get("tool_calls") or [])
+                if not raw_calls:
+                    continue
+                if ignored:
+                    raw_calls = [
+                        tc for tc in raw_calls
+                        if str((tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", "")) or "") not in ignored
+                    ]
+                    if not raw_calls:
+                        continue
+                cleaned.append({**message, "content": "", "tool_calls": raw_calls})
             else:
                 cleaned.append(message)
         return cleaned
@@ -803,7 +825,7 @@ class DynamicReviewGraph:
         exam_finished = result.outcome.action == "solve_uploaded_exam"
         patch: dict[str, Any] = {
             "pending": [] if result.outcome.needs_user or exam_finished else pending[1:],
-            "observations": observations + [result.outcome.to_dict()],
+            "observations": observations + [{**result.outcome.to_dict(), "call_id": action.tool_call_id}],
             "executed_count": executed_count + 1,
         }
         if result.outcome.needs_user or exam_finished:

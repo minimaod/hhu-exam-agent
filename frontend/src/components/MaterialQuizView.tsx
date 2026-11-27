@@ -38,6 +38,7 @@ function formatRevealedAnswer(q: QuizQuestionPublicView): string {
 
 export default function MaterialQuizView({
   questions,
+  questionNumbers,
   submittingId,
   onSubmitAttempt,
   onRevealSolution,
@@ -51,12 +52,13 @@ export default function MaterialQuizView({
   onReviewNote,
 }: {
   questions: QuizQuestionPublicView[];
+  questionNumbers?: Record<string, number>;
   submittingId: string | null;
-  onSubmitAttempt: (questionId: string, userAnswer: unknown) => Promise<void>;
-  onRevealSolution: (questionId: string) => Promise<void>;
+  onSubmitAttempt: (questionId: string, userAnswer: unknown) => Promise<boolean | void>;
+  onRevealSolution: (questionId: string) => Promise<boolean | void>;
   onOpenPage: (pageNo: number) => void;
   onStudyQuestion?: (questionId: string, mode: "explain" | "evaluate") => void;
-  onEvaluateQuestion?: (questionId: string) => Promise<void>;
+  onEvaluateQuestion?: (questionId: string) => Promise<boolean | void>;
   oneAtATime?: boolean;
   hideSummary?: boolean;
   disableActions?: boolean;
@@ -136,7 +138,7 @@ export default function MaterialQuizView({
             >
               {questions.map((question, index) => (
                 <option key={question.id} value={index}>
-                  第 {index + 1} / {questions.length} 题
+                  第 {questionNumbers?.[question.id] ?? index + 1} 题
                 </option>
               ))}
             </select>
@@ -164,7 +166,7 @@ export default function MaterialQuizView({
           <article key={q.id} className="epa-quiz-card">
             <div className="epa-quiz-card-head">
               <div className="epa-quiz-meta">
-                <span className="epa-quiz-index">第 {idx + 1} 题</span>
+                <span className="epa-quiz-index">第 {questionNumbers?.[q.id] ?? idx + 1} 题</span>
                 <span className="guide-category-badge">{TYPE_LABELS[q.q_type]}</span>
                 <span className="muted-note">{q.points} 分</span>
                 {q.difficulty && <span className="muted-note">· {q.difficulty}</span>}
@@ -344,7 +346,21 @@ export default function MaterialQuizView({
                 type="button"
                 className="primary-btn compact-btn"
                 disabled={blocked}
-                onClick={() => void onSubmitAttempt(q.id, draft)}
+                onClick={() => {
+                  void Promise.resolve(onSubmitAttempt(q.id, draft))
+                    .then((result) => {
+                      if (result === false) return;
+                      setDrafts((prev) => {
+                        if (!(q.id in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[q.id];
+                        return next;
+                      });
+                    })
+                    .catch(() => {
+                      // 提交失败时保留当前题草稿，方便学生直接重试。
+                    });
+                }}
               >
                 {busy ? "提交中…" : "提交本题"}
               </button>

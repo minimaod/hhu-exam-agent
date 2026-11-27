@@ -538,6 +538,13 @@ class ExplainMixin:
             paper_id=card.source.paper_id,
             paper_title=card.source.paper_title,
         )
+        existing_problem = (
+            self._repository.get_problem(selection.problem_id)
+            if selection.problem_id
+            else None
+        )
+        if existing_problem is not None and existing_problem.conversation_id != prepared.conversation_id:
+            existing_problem = None
         with self._repository.action_write():
             saved = self._repository.create_problem_version(
                 conversation_id=prepared.conversation_id,
@@ -551,6 +558,16 @@ class ExplainMixin:
                     student_answer_text=effective_answer,
                     solution_text=None,
                     explanation=explanation,
+                    root_problem_id=(
+                        existing_problem.root_problem_id
+                        if existing_problem is not None
+                        else None
+                    ),
+                    supersedes_problem_id=(
+                        existing_problem.id
+                        if existing_problem is not None
+                        else None
+                    ),
                 ),
                 attachments=links,
             )

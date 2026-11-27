@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { PaperItem } from "../lib/papersApi";
-import { looksLikeExam, materialPreviewUrl, type ArtifactInputMode, type ArtifactSummary, type OutputKind } from "../lib/materialsApi";
+import { looksLikeExam, materialPreviewUrl, type ArtifactInputMode, type ArtifactOutputSource, type ArtifactSummary, type OutputKind } from "../lib/materialsApi";
 import type {
   AttachmentInput,
   ConversationTurn as StoredTurn,
@@ -424,7 +424,7 @@ export default function ConversationTurn({
   );
 
   return (
-    <li className="space-y-3">
+    <li className="space-y-3" data-turn-request-id={turn.request_id}>
       <div className="turn-user">
         {turn.workbench_source && onOpenWorkbenchSource && (
           <button type="button" className="quiet-button text-xs" onClick={() => onOpenWorkbenchSource(turn.workbench_source!)}>
@@ -560,14 +560,23 @@ export default function ConversationTurn({
                     typeof det.course_hint === "string" ? det.course_hint : liveArtifact?.course_hint,
                   )
                   : undefined;
+                const rawSources = det.output_sources;
+                const sources = rawSources && typeof rawSources === "object" && !Array.isArray(rawSources)
+                  ? rawSources as Partial<Record<OutputKind, ArtifactOutputSource>> : undefined;
+                const hasSplitSources = Boolean(sources && Object.keys(sources).length);
                 const hasResultCard = materialResultIds?.includes(String(det.artifact_id));
                 const visibleOutputs = Array.isArray(det.outputs) ? pendingOutputs : (["notes", "quiz", "graph"] as const);
-                const getMaterialStatus = (output: OutputKind) =>
-                  liveArtifact?.[`${output}_status`] ?? det[`${output}_status`];
+                const getMaterialStatus = (output: OutputKind) => {
+                  const source = sources?.[output];
+                  if (source) {
+                    return materialArtifactsById?.get(source.artifact_id)?.[`${output}_status`] ?? source.status;
+                  }
+                  return liveArtifact?.[`${output}_status`] ?? det[`${output}_status`];
+                };
                 const failedOutput = isGenMat && visibleOutputs.some((output) => getMaterialStatus(output) === "failed");
                 const effectiveStatus = failedOutput ? "failed" : item.status;
                 if (isGenMat && effectiveStatus === "success" && !previousPartial &&
-                    hasResultCard) {
+                    hasResultCard && !hasSplitSources) {
                   return null;
                 }
                 return (
@@ -650,7 +659,7 @@ export default function ConversationTurn({
                     {isGenMat && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         {previousPartial && <span>资料有缺页</span>}
-                        {!hasResultCard && onOpenMaterialArtifact && visibleOutputs.some((output) => getMaterialStatus(output) === "ready") && (
+                        {!hasSplitSources && !hasResultCard && onOpenMaterialArtifact && visibleOutputs.some((output) => getMaterialStatus(output) === "ready") && (
                           <button type="button" className="quiet-button" onClick={() => onOpenMaterialArtifact(
                             String(det.artifact_id), String(det.material_title ?? liveArtifact?.title ?? "个人资料"),
                             Number(liveArtifact?.end_page ?? det.end_page ?? 0),
@@ -664,13 +673,25 @@ export default function ConversationTurn({
                               : outKind === "quiz"
                                 ? "章节测试"
                                 : "知识图谱";
+                          const source = sources?.[outKind];
+                          if (source && st === "ready" && onOpenMaterialArtifact) {
+                            return (
+                              <button key={outKind} type="button" className="quiet-button" onClick={() =>
+                                onOpenMaterialArtifact(source.artifact_id, String(det.material_title ?? "个人资料"),
+                                  Number(det.end_page ?? 0), outKind)
+                              }>打开{label}</button>
+                            );
+                          }
+                          if (source && st === "generating") {
+                            return <span key={outKind}>{label}生成中</span>;
+                          }
                           if (st === "failed" && onRetryMaterialOutput) {
                             return (
                               <button
                                 key={outKind}
                                 type="button"
                                 disabled={busy}
-                                onClick={() => onRetryMaterialOutput(String(det.artifact_id), outKind)}
+                                onClick={() => onRetryMaterialOutput(source?.artifact_id ?? String(det.artifact_id), outKind)}
                                 className="rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50"
                               >
                                 重试{label}

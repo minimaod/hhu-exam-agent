@@ -261,6 +261,7 @@ class ArtifactSummary(BaseModel):
     start_page: int
     end_page: int
     rule_version: str
+    matches_current_input: bool = True
     course_hint: str = ""
     title: str
     is_sample: bool = False
@@ -303,7 +304,15 @@ class KnowledgePointIndex(BaseModel):
     dependents: list[str] = Field(default_factory=list)
 
 
+class ArtifactOutputSource(BaseModel):
+    artifact_id: str
+    material_id: str
+    status: OutputStatus
+    question_count: int = 0
+
+
 class ArtifactDetailView(BaseModel):
+    output_sources: dict[OutputKind, ArtifactOutputSource] = Field(default_factory=dict)
     coverage: ArtifactCoverage | None = None
     output_coverage: dict[OutputKind, ArtifactOutputCoverage] = Field(default_factory=dict)
     id: str
@@ -312,6 +321,7 @@ class ArtifactDetailView(BaseModel):
     start_page: int
     end_page: int
     rule_version: str
+    matches_current_input: bool = True
     course_hint: str = ""
     title: str
     is_sample: bool = False
@@ -497,7 +507,7 @@ class StudyFromArtifactKcResponse(BaseModel):
 
 class MaterialProgressItem(BaseModel):
     task_id: str
-    conversation_id: str
+    conversation_id: str | None
     material_id: str
     material_name: str
     kind: Literal["generate", "ocr"]

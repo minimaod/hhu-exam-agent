@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type {
   AttachmentRole,
   ProblemView,
@@ -82,15 +83,46 @@ export default function TurnComposer({
 }: TurnComposerProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const addMenuRef = useRef<HTMLDivElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
+  const addMenuPopupRef = useRef<HTMLDivElement>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [addMenuPos, setAddMenuPos] = useState<{ left: number; bottom: number } | null>(null);
   const [fileNotice, setFileNotice] = useState<string | null>(null);
   const uploadBlocked = quotaBlocked || imagesBlocked;
   const canUploadPdf = Boolean(onUploadPdf) && !uploadingPdf;
 
+  useLayoutEffect(() => {
+    if (!addMenuOpen) {
+      setAddMenuPos(null);
+      return;
+    }
+    const updatePosition = () => {
+      const btn = addButtonRef.current;
+      if (!btn || typeof window === "undefined") return;
+      const rect = btn.getBoundingClientRect();
+      const menuWidth = 192;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
+      const bottom = Math.max(8, window.innerHeight - rect.top + 8);
+      setAddMenuPos({ left, bottom });
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [addMenuOpen]);
+
   useEffect(() => {
     if (!addMenuOpen) return;
     function handleOutside(event: MouseEvent) {
-      if (addMenuRef.current && !addMenuRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (
+        addMenuRef.current &&
+        !addMenuRef.current.contains(target) &&
+        (!addMenuPopupRef.current || !addMenuPopupRef.current.contains(target))
+      ) {
         setAddMenuOpen(false);
       }
     }
@@ -282,6 +314,7 @@ export default function TurnComposer({
         <div className="composer-footer">
           <div ref={addMenuRef} className="relative">
             <button
+              ref={addButtonRef}
               type="button"
               className="composer-add"
               aria-label="添加附件"
@@ -303,11 +336,18 @@ export default function TurnComposer({
             >
               <span aria-hidden="true">＋</span>
             </button>
-            {onOpenMaterialLibrary && addMenuOpen && (
+            {onOpenMaterialLibrary && addMenuOpen && typeof document !== "undefined" && createPortal(
               <div
+                ref={addMenuPopupRef}
                 role="menu"
                 aria-label="附件与资料来源"
-                className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg"
+                style={{
+                  position: "fixed",
+                  left: addMenuPos?.left ?? 12,
+                  bottom: addMenuPos?.bottom ?? 56,
+                  zIndex: 60,
+                }}
+                className="w-48 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg"
               >
                 <button
                   type="button"
@@ -332,7 +372,8 @@ export default function TurnComposer({
                 >
                   <span>从个人资料选择</span>
                 </button>
-              </div>
+              </div>,
+              document.body,
             )}
           </div>
           <input

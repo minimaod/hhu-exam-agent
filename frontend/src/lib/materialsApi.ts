@@ -83,6 +83,7 @@ export type ReviewGuideView = {
   start_page: number;
   end_page: number;
   rule_version: string;
+  matches_current_input?: boolean;
   conversation_id: string | null;
   status: GuideStatus;
   reused: boolean;
@@ -224,6 +225,7 @@ export type ArtifactSummary = {
   start_page: number;
   end_page: number;
   rule_version: string;
+  matches_current_input?: boolean;
   course_hint: string;
   title: string;
   is_sample: boolean;
@@ -247,7 +249,23 @@ export type ArtifactSummary = {
   updated_at: string;
 };
 
+export function compatibleArtifactRange(artifacts: ArtifactSummary[], start: number, end: number): ArtifactSummary[] {
+  const matching = artifacts.filter((artifact) =>
+    artifact.start_page === start && artifact.end_page === end && artifact.matches_current_input !== false,
+  );
+  const courses = new Set(matching.flatMap((artifact) => artifact.course_hint ? [artifact.course_hint] : []));
+  return courses.size > 1 ? matching.filter((artifact) => !artifact.course_hint) : matching;
+}
+
+export type ArtifactOutputSource = {
+  artifact_id: string;
+  material_id: string;
+  status: OutputStatus;
+  question_count: number;
+};
+
 export type ArtifactDetailView = {
+  output_sources?: Partial<Record<OutputKind, ArtifactOutputSource>>;
   coverage?: ArtifactCoverage | null;
   output_coverage?: Partial<Record<OutputKind, ArtifactOutputCoverage>>;
   id: string;
@@ -256,6 +274,7 @@ export type ArtifactDetailView = {
   start_page: number;
   end_page: number;
   rule_version: string;
+  matches_current_input?: boolean;
   course_hint: string;
   title: string;
   is_sample: boolean;
@@ -786,7 +805,7 @@ export async function getConversationDeleteImpact(
 
 export type MaterialProgressItem = {
   task_id: string;
-  conversation_id: string;
+  conversation_id: string | null;
   material_id: string;
   material_name: string;
   kind: "generate" | "ocr";
@@ -802,6 +821,11 @@ export type MaterialProgressItem = {
   ocr_failed_pages: number[];
   updated_at: string;
 };
+
+export async function getMaterialProgress(materialId: string): Promise<MaterialProgressItem[]> {
+  const res = await apiFetch(`/api/materials/pdfs/${encodeURIComponent(materialId)}/progress`);
+  return expectJson<MaterialProgressItem[]>(res, "无法读取资料处理进度。");
+}
 
 export async function getConversationMaterialProgress(
   conversationId: string,

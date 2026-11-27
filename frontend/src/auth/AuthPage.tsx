@@ -1,6 +1,6 @@
 /** 登录/注册页；注册成功后服务端已设 Cookie，直接进入应用。 */
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import hhuEmblem from "../assets/hhu-emblem.png";
 import { useAuth } from "./AuthContext";
 import CoverAskPreview from "./CoverAskPreview";
@@ -14,6 +14,7 @@ type Props = {
   onGuest?: () => void;
   startWithCover?: boolean;
   reason?: string;
+  footer?: ReactNode;
 };
 
 export default function AuthPage({
@@ -23,6 +24,7 @@ export default function AuthPage({
   onGuest,
   startWithCover = false,
   reason,
+  footer,
 }: Props) {
   const { login, register } = useAuth();
   const [showingCover, setShowingCover] = useState(startWithCover);
@@ -96,6 +98,9 @@ export default function AuthPage({
           </div>
           {showingCover && <CoverAskPreview onEnterLogin={enterLogin} />}
         </div>
+        {showingCover && footer && (
+          <footer className="entry-filing auth-cover-filing">{footer}</footer>
+        )}
       </div>
       <div className="auth-form-stage" inert={showingCover} aria-hidden={showingCover || undefined}>
         <div className="auth-box">
@@ -187,6 +192,9 @@ export default function AuthPage({
             </button>
           </div>
         </div>
+        {!showingCover && footer && (
+          <footer className="entry-filing auth-form-filing">{footer}</footer>
+        )}
       </div>
     </section>
   );

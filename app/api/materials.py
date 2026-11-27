@@ -34,6 +34,7 @@ from app.materials.models import (
     MaterialOcrRequest,
     MaterialOcrResponse,
     MaterialPageView,
+    MaterialProgressItem,
     MaterialSummary,
     QuizAttemptRequest,
     ReadabilityReport,
@@ -343,6 +344,15 @@ async def generate_or_get_artifact(
         )
     except MaterialCoverageRequiredError as exc:
         raise HTTPException(status_code=409, detail=exc.detail()) from exc
+
+
+@router.get("/pdfs/{material_id}/progress", response_model=list[MaterialProgressItem])
+def get_material_progress(
+    material_id: UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+) -> list[MaterialProgressItem]:
+    return _material_service(request, user).list_material_progress(str(material_id))
 
 
 @router.get("/artifacts/{artifact_id}", response_model=ArtifactDetailView)

@@ -201,7 +201,7 @@ export default function MistakeBook({
             <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-6 text-center">
               <p className="text-sm font-semibold text-ink">错题本还是空的</p>
               <p className="mt-1 text-sm leading-6 text-slate-600">
-                在会话中完成讲解后，点“加入错题本”或输入“加入错题本”才会加入。
+                在会话中选定真题或完成讲解后，点“保存到错题本”/“加入错题本”，或直接说“把这题保存到错题本”才会加入。
                 自动保存会话本身不会加入错题本。
               </p>
             </div>

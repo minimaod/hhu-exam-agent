@@ -1,4 +1,5 @@
 import { materialPreviewUrl, type MaterialPageView } from "../lib/materialsApi.ts";
+import MathText from "./MathText.tsx";
 
 type MaterialPageModalProps = {
   materialId: string;
@@ -50,7 +51,7 @@ export default function MaterialPageModal({
         {highlightQuote && (
           <div className="material-quote-banner">
             <span className="material-badge material-badge-source">已校验引文</span>
-            <span>{highlightQuote}</span>
+            <span><MathText text={highlightQuote} /></span>
           </div>
         )}
 
@@ -65,9 +66,13 @@ export default function MaterialPageModal({
                 {pageData.warnings.join("；")}
               </div>
             )}
-            <pre className="material-page-text">
-              {pageData.extracted_text || "（该页未提取到可复制文本，建议点击上方预览原件 PDF 查看。）"}
-            </pre>
+            <div className="material-page-text">
+              {pageData.extracted_text ? (
+                <MathText text={pageData.extracted_text} />
+              ) : (
+                "（该页未提取到可复制文本，建议点击上方预览原件 PDF 查看。）"
+              )}
+            </div>
           </div>
         )}
       </div>

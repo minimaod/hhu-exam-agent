@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   checkMaterialReadability,
+  compatibleArtifactRange,
   deleteMaterial,
   evaluateQuizQuestion,
   generateOrGetArtifact,
@@ -9,6 +10,7 @@ import {
   getGuide,
   getMaterialDetail,
   getMaterialPage,
+  getMaterialProgress,
   listMaterials,
   materialPreviewUrl,
   revealQuizSolution,
@@ -24,6 +26,7 @@ import {
   type GuideCategory,
   type GuideSummary,
   type MaterialPageView,
+  type MaterialProgressItem,
   type MaterialSummary,
   type ReadabilityReport,
   type ReviewGuideView,
@@ -103,6 +106,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
   const [readerOpen, setReaderOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [openingArtifactId, setOpeningArtifactId] = useState<string | null>(null);
+  const [progress, setProgress] = useState<MaterialProgressItem[]>([]);
   const [generatingRange, setGeneratingRange] = useState<{ start: number; end: number } | null>(null);
   const [quizBusyId, setQuizBusyId] = useState<string | null>(null);
   const [studyingItemId, setStudyingItemId] = useState<string | null>(null);
@@ -207,6 +211,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     setHistoryOpen(false);
     setOpeningArtifactId(null);
     setGeneratingRange(null);
+    setProgress([]);
     setQuizBusyId(null);
     setReadability(null);
     setActionError(null);
@@ -221,6 +226,30 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
       selectionSeqRef.current += 1;
     };
   }, [selectedId, loadDetail]);
+
+  const hasExternalGeneration = artifacts.some((artifact) => artifact.status === "generating");
+  useEffect(() => {
+    if (!selectedId || (!generatingRange && !hasExternalGeneration)) return;
+    let cancelled = false;
+    let timer: number;
+    const selectionSeq = selectionSeqRef.current;
+    async function poll(materialId: string) {
+      if (document.visibilityState === "visible") {
+        const [tasks, detail] = await Promise.allSettled([
+          getMaterialProgress(materialId), getMaterialDetail(materialId),
+        ]);
+        if (cancelled || !isCurrentSelection(materialId, selectionSeq)) return;
+        if (tasks.status === "fulfilled") setProgress(tasks.value);
+        if (detail.status === "fulfilled") setArtifacts(detail.value.artifacts ?? []);
+      }
+      if (!cancelled) timer = window.setTimeout(() => void poll(materialId), 3000);
+    }
+    timer = window.setTimeout(() => void poll(selectedId), 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [selectedId, generatingRange, hasExternalGeneration, isCurrentSelection]);
 
   useEffect(() => {
     if (readerOpen) {
@@ -274,7 +303,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     ]);
   }
 
-  async function handleOpenArtifact(artifactId: string) {
+  async function handleOpenArtifact(artifactId: string, tab?: ArtifactTab) {
     if (!selectedMaterial || openingArtifactId || generatingRange) return;
     const mid = selectedMaterial.id;
     const seq = selectionSeqRef.current;
@@ -286,6 +315,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
       const artifact = await getArtifact(artifactId);
       if (isCurrent() && artifact.id === artifactId && belongsToSelectedMaterial(artifact.material_id)) {
         showArtifact(artifact, activeArtifactRef.current?.id !== artifactId);
+        if (tab) setArtifactTab(tab);
       }
     } catch (err) {
       if (isCurrent()) setActionError(err instanceof Error ? err.message : "无法打开复习资料。");
@@ -312,7 +342,15 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     try {
       const artifact = await generateOrGetArtifact(previous?.material_id ?? mid, start, end, previous?.course_hint);
       if (isCurrent() && belongsToSelectedMaterial(artifact.material_id)) {
-        showArtifact(artifact, !previous);
+        if (Object.keys(artifact.output_sources ?? {}).length > 0) {
+          const detail = await getMaterialDetail(mid);
+          if (isCurrent()) {
+            setArtifacts(detail.artifacts ?? []);
+            if (artifact.error_message) setActionError(artifact.error_message);
+          }
+        } else {
+          showArtifact(artifact, !previous);
+        }
       }
     } catch (err) {
       if (isCurrent()) setActionError(err instanceof Error ? err.message : "生成请求未完成，请重试。");
@@ -593,20 +631,58 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                   >
                     {checkingReadability ? "检查中…" : "检查文字识别"}
                   </button>
-                  <button
-                    type="button"
-                    className="primary-button"
-                    disabled={Boolean(generatingRange || openingArtifactId)}
-                    onClick={() => void handleGenerateArtifact()}
-                  >
-                    {generatingRange ? "正在生成…" : "生成复习资料"}
-                  </button>
+                  {(() => {
+                    const matchedArtifacts = compatibleArtifactRange(artifacts, startPage, endPage);
+                    const runningMatch = matchedArtifacts.find((art) => art.status === "generating");
+                    const isReady = (art: ArtifactSummary, output: ArtifactTab) =>
+                      (art[`${output}_status`] ?? (art.status === "ready" ? "ready" : "none")) === "ready";
+                    const allReady = (art: ArtifactSummary) => OUTPUTS.every(({ id }) => isReady(art, id));
+                    const fullReadyMatch = matchedArtifacts.find(allReady);
+                    const available = OUTPUTS.flatMap(({ id, label }) => {
+                      const source = matchedArtifacts.find((art) => isReady(art, id));
+                      return source ? [{ id, label, source }] : [];
+                    });
+                    if (generatingRange || runningMatch) {
+                      return (
+                        <button type="button" className="primary-button" disabled>
+                          正在生成…
+                        </button>
+                      );
+                    }
+                    if (fullReadyMatch) {
+                      return (
+                        <button
+                          type="button"
+                          className="primary-button"
+                          disabled={Boolean(openingArtifactId)}
+                          onClick={() => void handleOpenArtifact(fullReadyMatch.id)}
+                        >
+                          {openingArtifactId === fullReadyMatch.id ? "正在打开…" : "打开已有复习资料"}
+                        </button>
+                      );
+                    }
+                    return (
+                      <>
+                        {available.map(({ id, label, source }) => (
+                          <button key={id} type="button" className="quiet-button" disabled={Boolean(openingArtifactId)}
+                            onClick={() => void handleOpenArtifact(source.id, id)}>打开{label}</button>
+                        ))}
+                        {available.length < OUTPUTS.length && (
+                          <button type="button" className="primary-button" disabled={Boolean(openingArtifactId)}
+                            onClick={() => void handleGenerateArtifact()}>
+                            {available.length ? "生成缺少的成果" : "生成复习资料"}
+                          </button>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
                 </div>
                 <p className="material-limits-note">单次最多选择 {MAX_GENERATION_PAGES} 页。原件和复习成果仅自己可见。</p>
-                {generatingRange && (
+                {(generatingRange || hasExternalGeneration) && (
                   <p className="material-generation-progress" role="status">
-                    正在生成第 {generatingRange.start}–{generatingRange.end} 页的笔记、测试和图谱…
+                    {progress.find((task) => task.start_page === startPage && task.end_page === endPage)?.stage_label
+                      ?? "正在生成复习资料，完成后可打开。"}
                   </p>
                 )}
               </section>

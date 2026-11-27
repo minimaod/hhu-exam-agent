@@ -195,7 +195,7 @@ describe("MaterialWorkspace", () => {
     expect(fetchMock.mock.calls.some(([input]) => input === "/api/materials/pdfs/older-pdf/artifacts")).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: /返回资料/ }));
-    fireEvent.click(screen.getByRole("button", { name: "生成复习资料" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开已有复习资料" }));
     await screen.findByRole("heading", { name: "静电场笔记" });
     fireEvent.click(screen.getByRole("button", { name: /返回资料/ }));
     await openHistory();

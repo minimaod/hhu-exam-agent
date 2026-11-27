@@ -54,6 +54,7 @@ from app.materials.llm import GUIDE_RULE_VERSION, DeepSeekGuideGenerator
 from app.materials.models import (
     ArtifactDetailView,
     ArtifactInputMode,
+    ArtifactOutputSource,
     ConversationDeleteImpactView,
     ConversationMaterialItem,
     ConversationMaterialUploadResponse,
@@ -131,6 +132,7 @@ class MaterialService:
         ocr_done: int | None = None,
         ocr_total: int | None = None,
         ocr_failed_pages: list[int] | None = None,
+        outputs: list[OutputKind] | None = None,
     ) -> None:
         with cls._progress_lock:
             entry = cls._progress_tasks.get(task_id)
@@ -148,6 +150,7 @@ class MaterialService:
                         **({"ocr_done": ocr_done} if ocr_done is not None else {}),
                         **({"ocr_total": ocr_total} if ocr_total is not None else {}),
                         **({"ocr_failed_pages": list(ocr_failed_pages)} if ocr_failed_pages is not None else {}),
+                        **({"outputs": outputs} if outputs is not None else {}),
                         "updated_at": datetime.now(timezone.utc),
                     }
                 ),
@@ -182,6 +185,20 @@ class MaterialService:
                     except Exception:
                         pass
             return result
+
+    def list_material_progress(self, material_id: str) -> list[MaterialProgressItem]:
+        material = self._repo.get_material(material_id)
+        with self._progress_lock:
+            items = [item for owner, item in self._progress_tasks.values() if owner == self._repo.owner_id]
+        if not items:
+            return []
+        same_content = {material.id}
+        if material.file_sha256:
+            same_content.update(
+                item.id for item in self._repo.list_materials()
+                if item.file_sha256 == material.file_sha256
+            )
+        return [item for item in items if item.material_id in same_content]
 
     def __init__(
         self,
@@ -975,28 +992,26 @@ class MaterialService:
         task_id = f"gen:{uuid.uuid4()}"
 
         def _report(stage: str, stage_label: str) -> None:
-            if conversation_id:
-                self._update_progress(task_id, stage=stage, stage_label=stage_label)
+            self._update_progress(task_id, stage=stage, stage_label=stage_label)
             if progress_callback is not None:
                 progress_callback(stage, stage_label)
 
-        if conversation_id:
-            self._set_progress(
-                self._repo.owner_id,
-                MaterialProgressItem(
-                    task_id=task_id,
-                    conversation_id=conversation_id,
-                    material_id=mat.id,
-                    material_name=mat.display_name,
-                    kind="generate",
-                    start_page=start_page,
-                    end_page=end_page,
-                    outputs=list(target_outputs),
-                    stage="checking_text",
-                    stage_label="检查文字",
-                    updated_at=datetime.now(timezone.utc),
-                ),
-            )
+        self._set_progress(
+            self._repo.owner_id,
+            MaterialProgressItem(
+                task_id=task_id,
+                conversation_id=conversation_id,
+                material_id=mat.id,
+                material_name=mat.display_name,
+                kind="generate",
+                start_page=start_page,
+                end_page=end_page,
+                outputs=list(target_outputs),
+                stage="checking_text",
+                stage_label="检查文字",
+                updated_at=datetime.now(timezone.utc),
+            ),
+        )
         if progress_callback is not None:
             progress_callback("checking_text", "检查文字")
         try:
@@ -1008,8 +1023,7 @@ class MaterialService:
                 missing = coverage.missing_pages
                 failures: list[int] = []
                 _report("ocr", "补齐所选页")
-                if conversation_id:
-                    self._update_progress(task_id, ocr_done=0, ocr_total=len(missing))
+                self._update_progress(task_id, ocr_done=0, ocr_total=len(missing))
                 for offset in range(0, len(missing), MAX_OCR_PAGES_PER_REQUEST):
                     batch = missing[offset : offset + MAX_OCR_PAGES_PER_REQUEST]
                     result = await self.recognize_pages(mat.id, batch)
@@ -1044,9 +1058,36 @@ class MaterialService:
                 outputs=target_outputs,
                 conversation_id=conversation_id,
             )
-            if acquire.reused or acquire.generation_token is None:
-                return self._repo.get_artifact_detail(acquire.artifact_id, reused=True)
+            requested_outputs = target_outputs
 
+            def result_view(*, reused: bool) -> ArtifactDetailView:
+                artifact = self._repo.get_artifact_detail(acquire.artifact_id, reused=reused)
+                if not acquire.output_sources:
+                    return artifact
+                sources = dict(acquire.output_sources)
+                for output in requested_outputs:
+                    if output not in sources:
+                        sources[output] = ArtifactOutputSource(
+                            artifact_id=artifact.id,
+                            material_id=artifact.material_id,
+                            status=getattr(artifact, f"{output}_status"),
+                            question_count=len(artifact.questions) if output == "quiz" else 0,
+                        )
+                statuses = {source.status for source in sources.values()}
+                status = "generating" if "generating" in statuses else "ready" if statuses == {"ready"} else "failed"
+                return artifact.model_copy(update={
+                    "output_sources": sources,
+                    "requested_outputs": list(requested_outputs),
+                    "status": status,
+                    **{f"{key}_status": source.status for key, source in sources.items()},
+                })
+
+            if acquire.reused or acquire.generation_token is None:
+                return result_view(reused=True)
+
+            target_outputs = acquire.generation_outputs or target_outputs
+            course_hint = acquire.generation_course_hint or course_hint
+            self._update_progress(task_id, outputs=list(target_outputs))
             token = acquire.generation_token
             self._active_generations.add(acquire.artifact_id)
             current_step = acquire.current_step
@@ -1157,14 +1198,13 @@ class MaterialService:
                             current_step = stage
                             notes_active_batch = batch_no
                             notes_total_batches = total
-                            if conversation_id:
-                                self._update_progress(
-                                    task_id,
-                                    stage=stage,
-                                    stage_label=stage_label,
-                                    batch_current=batch_no,
-                                    batch_total=total,
-                                )
+                            self._update_progress(
+                                task_id,
+                                stage=stage,
+                                stage_label=stage_label,
+                                batch_current=batch_no,
+                                batch_total=total,
+                            )
                             if progress_callback is not None:
                                 progress_callback(stage, stage_label)
 
@@ -1294,7 +1334,7 @@ class MaterialService:
                     mark_outputs_ready=target_outputs,
                 ):
                     raise MaterialConflictError("资料状态已变更，请刷新后重试。")
-                return self._repo.get_artifact_detail(acquire.artifact_id, reused=False)
+                return result_view(reused=False)
             except QueryError as exc:
                 batch_hint = (
                     f"（第 {notes_active_batch}/{notes_total_batches} 批，已保存 {notes_saved_count} 批，可点击重试继续）"
@@ -1308,7 +1348,7 @@ class MaterialService:
                     error_code=exc.code,
                     error_message=f"[{current_step}] {exc.message}{batch_hint}",
                 )
-                return self._repo.get_artifact_detail(acquire.artifact_id, reused=False)
+                return result_view(reused=False)
             except asyncio.CancelledError:
                 batch_hint = (
                     f"已完成 {notes_saved_count}/{notes_total_batches} 批，"

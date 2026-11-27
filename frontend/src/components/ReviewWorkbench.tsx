@@ -9,6 +9,7 @@ import {
   saveReviewPreference, saveReviewProgress, writeReviewHash, type ReviewPosition,
 } from "../lib/reviewWorkbench";
 import MaterialQuizView from "./MaterialQuizView";
+import MathText from "./MathText";
 import { ReviewGraph } from "./ReviewWorkbenchGraph";
 import { readWorkbenchNotes, ReviewNotes } from "./ReviewWorkbenchNotes";
 
@@ -72,7 +73,15 @@ function OriginalPage({ materialId, page, total, onPage, close }: {
       )}
       {showText && (text === undefined ? <p role="status">正在读取提取文本…</p>
         : text === null ? <p role="alert">无法读取该页提取文本。</p>
-        : <pre className="review-source-text">{text.extracted_text || "该页没有可用的提取文本。"}</pre>)}
+        : (
+          <div className="review-source-text">
+            {text.extracted_text ? (
+              <MathText text={text.extracted_text} />
+            ) : (
+              "该页没有可用的提取文本。"
+            )}
+          </div>
+        ))}
     </aside>
   );
 }
@@ -135,6 +144,16 @@ export default function ReviewWorkbench({
     const group = questionsByKc.get(question.kc_id) ?? [];
     group.push(question);
     questionsByKc.set(question.kc_id, group);
+  }
+  const questionNumbers: Record<string, number> = {};
+  let nextQuestionNumber = 1;
+  for (const [id] of points) {
+    for (const question of questionsByKc.get(id) ?? []) {
+      questionNumbers[question.id] = nextQuestionNumber++;
+    }
+  }
+  for (const question of unlinked) {
+    questionNumbers[question.id] = nextQuestionNumber++;
   }
   const statuses = Object.fromEntries(points.map(([id]) => [id, reviewStatus(questionsByKc.get(id) ?? [], progress.read.includes(id))]));
   const groups = new Map<string, Array<[string, typeof index[string]]>>();
@@ -252,15 +271,17 @@ export default function ReviewWorkbench({
     setAskTarget({ view: position.view, kcId, questionId: question?.id, pages: question?.source_pages.length ? question.source_pages : notePages(kcId) });
   };
 
-  const runQuiz = async (questionId: string, action: () => Promise<ArtifactDetailView>) => {
-    if (pendingQuestionRef.current) return;
+  const runQuiz = async (questionId: string, action: () => Promise<ArtifactDetailView>): Promise<boolean> => {
+    if (pendingQuestionRef.current) return false;
     pendingQuestionRef.current = true;
     setPendingQuestion(questionId);
     setQuizError(undefined);
     try {
       onUpdate(await action());
+      return true;
     } catch (error) {
       setQuizError(error instanceof Error ? error.message : "作答操作失败，请重试。");
+      return false;
     } finally {
       pendingQuestionRef.current = false;
       setPendingQuestion(null);
@@ -283,7 +304,7 @@ export default function ReviewWorkbench({
         <h3>{id ? index[id].label : "未关联知识点的题目"}</h3>
         {id && index[id]?.note_anchor && <button type="button" className="review-link" onClick={() => go(id, "notes")}>回看笔记</button>}
       </div>
-      <MaterialQuizView questions={questions} submittingId={pendingQuestion} disableActions={pendingQuestion !== null} hideSummary
+      <MaterialQuizView questions={questions} questionNumbers={questionNumbers} submittingId={pendingQuestion} disableActions={pendingQuestion !== null} hideSummary
         onSubmitAttempt={(qid, answer) => runQuiz(qid, () => submitQuizAttempt(artifact.id, qid, answer))}
         onRevealSolution={(qid) => runQuiz(qid, () => revealQuizSolution(artifact.id, qid))}
         onEvaluateQuestion={(qid) => runQuiz(qid, () => evaluateQuizQuestion(artifact.id, qid))}

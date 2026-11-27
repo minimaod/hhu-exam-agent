@@ -159,8 +159,11 @@ class MistakeRecordService:
         request_id: str,
         title: str | None = None,
         feedback_text: str | None = None,
+        allow_unexplained: bool = False,
     ) -> tuple[MistakeRecordDetail, bool, bool]:
-        problem = self._load_ready_problem(conversation_id, problem_id)
+        problem = self._load_ready_problem(
+            conversation_id, problem_id, allow_unexplained=allow_unexplained
+        )
         existing = self._repository.get_record_by_root(
             conversation_id, problem.root_problem_id
         )
@@ -726,12 +729,21 @@ class MistakeRecordService:
     # ------------------------------------------------------------------
 
     def _load_ready_problem(
-        self, conversation_id: str, problem_id: str
+        self,
+        conversation_id: str,
+        problem_id: str,
+        *,
+        allow_unexplained: bool = False,
     ) -> ProblemRecord:
         problem = self._repository.get_problem(problem_id)
         if problem is None or problem.conversation_id != conversation_id:
             raise ProblemNotFoundError("题目不存在。")
-        if problem.status != "explained" or problem.explanation is None:
+        can_save_unexplained = (
+            (allow_unexplained or problem.source.type == "registered_paper")
+            and problem.clarity == "clear"
+            and bool(problem.statement_text.strip())
+        )
+        if (problem.status != "explained" or problem.explanation is None) and not can_save_unexplained:
             raise ProblemNotReadyError("题目尚未讲解，不能记录。")
         return problem
 

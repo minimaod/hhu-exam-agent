@@ -814,7 +814,6 @@ export default function ExerciseCard({
                 onDraftChange?.({ answer: answerInput, solution: e.target.value });
               }}
               onPaste={handlePaste}
-              placeholder="简要写出步骤，或直接粘贴/上传手写过程图"
               disabled={busy}
               className="field-control"
             />

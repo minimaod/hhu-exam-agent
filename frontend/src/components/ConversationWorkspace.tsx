@@ -3280,6 +3280,15 @@ export default function ConversationWorkspace({
                   busy={busy} running={running} blocked={quotaBlocksRequests(usage)}
                   error={requestIds.length ? errorNotice : null}
                   onClose={close} onStop={handleStop}
+                  onViewInConversation={(requestId) => {
+                    closeWorkbench();
+                    window.requestAnimationFrame(() => {
+                      const targetTurn = document.querySelector<HTMLElement>(
+                        `[data-turn-request-id="${CSS.escape ? CSS.escape(requestId) : requestId}"]`,
+                      );
+                      targetTurn?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+                    });
+                  }}
                   onSend={(text) => void submit("auto", text, {
                     files: [],
                     workbenchSource: {

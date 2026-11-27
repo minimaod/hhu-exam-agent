@@ -289,8 +289,10 @@ export default function MaterialArtifactReaderModal({
               try {
                 const updated = await submitQuizAttempt(artifact.id, questionId, userAnswer);
                 onUpdateArtifact(updated);
+                return true;
               } catch (err) {
                 setActionError(err instanceof Error ? err.message : "提交作答失败。");
+                return false;
               } finally {
                 setQuizBusyId(null);
               }

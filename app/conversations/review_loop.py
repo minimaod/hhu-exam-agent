@@ -689,6 +689,10 @@ class ReviewLoopMixin:
                     composite_results[-1].message if composite_results else None
                 ),
             )
+            if hasattr(scheduler, "ignore_tool_calls_for_finalize"):
+                ignored_ids = self._unrequested_rejected_call_ids(final_state)
+                if ignored_ids:
+                    scheduler.ignore_tool_calls_for_finalize(ignored_ids)
             state.saved = True
             # 工具决策阶段不转发正文；业务结果确定后才在同一份循环消息上
             # 终局流式生成最终回复（F010 C）。
@@ -1082,9 +1086,46 @@ class ReviewLoopMixin:
             on_piece(piece)
 
     @staticmethod
+    def _unrequested_rejected_call_ids(final_state: dict[str, Any]) -> set[str]:
+        """收集同轮已有真实业务成功时被拦截的未请求写操作 call_id，供终局回复过滤。"""
+
+        observations = list(final_state.get("observations") or [])
+        resolved = _rejections_fixed_later(observations)
+        has_real_success = any(
+            not (observation.get("details") or {}).get("rejected")
+            and not (observation.get("details") or {}).get("waiting_user")
+            and not (observation.get("details") or {}).get("gate_rejected")
+            and observation.get("status") == "success"
+            for observation in observations
+        )
+        if not has_real_success:
+            return set()
+        ignored: set[str] = set()
+        for index, observation in enumerate(observations):
+            if index in resolved:
+                continue
+            details = observation.get("details") or {}
+            if (
+                details.get("rejected")
+                and str(observation.get("action") or "") in _WRITE_ACTIONS
+                and details.get("unrequested") is True
+            ):
+                call_id = str(observation.get("call_id") or details.get("call_id") or "").strip()
+                if call_id:
+                    ignored.add(call_id)
+        return ignored
+
+    @staticmethod
     def _dynamic_composite_results(final_state: dict[str, Any]) -> list[ActionResultItem]:
         observations = list(final_state.get("observations") or [])
         resolved = _rejections_fixed_later(observations)
+        has_real_success = any(
+            not (observation.get("details") or {}).get("rejected")
+            and not (observation.get("details") or {}).get("waiting_user")
+            and not (observation.get("details") or {}).get("gate_rejected")
+            and observation.get("status") == "success"
+            for observation in observations
+        )
         items: list[ActionResultItem] = []
         for index, observation in enumerate(observations):
             details = dict(observation.get("details") or {})
@@ -1101,6 +1142,16 @@ class ReviewLoopMixin:
                 # 学生看到的“以下操作未完成”里；保留在 transcript 供审计。
                 continue
             if details.get("rejected"):
+                # 模型误把上一轮的“记录这题”等写操作意图带到本轮查题时，门禁拦截
+                # 属于本轮未请求的误调用；仅当标记为 unrequested 且本轮已有真实业务成功时跳过，
+                # 学生本轮明确要求但被拒的写操作仍须保留为失败项。
+                rej_action = str(observation.get("action") or "")
+                if (
+                    has_real_success
+                    and rej_action in _WRITE_ACTIONS
+                    and details.get("unrequested") is True
+                ):
+                    continue
                 # 协议层拒绝确实“没有执行”，不能因为消息不适合原样展示就删掉，
                 # 否则全部调用被拒时会变成“已完成”。这里改成一条可读的失败记录。
                 tool = str(details.get("tool") or "")
@@ -1497,24 +1548,34 @@ class ReviewLoopMixin:
 
     def _is_multi_question_ambiguous(self, ctx: _DynamicContext) -> bool:
         question_results = getattr(ctx, "question_results", None) or []
-        if (
-            len(question_results) >= 2
-            and getattr(ctx, "problem_id", None) is None
-            and getattr(ctx, "exercise_id", None) is None
-            and getattr(ctx, "exercise_view", None) is None
-            and ctx.question_selection is None
-        ):
+        selected_this_turn = any(
+            isinstance(step, dict)
+            and (
+                (step.get("plan") or {}).get("action")
+                if isinstance(step.get("plan"), dict)
+                else step.get("action")
+            )
+            in {"select_question", "explain_problem", "generate_exercise"}
+            and (step.get("outcome") or {}).get("status") == "success"
+            for step in (ctx.transcript or [])
+        )
+        if len(question_results) >= 2 and not selected_this_turn:
             return True
-        if (
-            self._question_operation_problem(ctx) is not None
-            or getattr(ctx, "exercise_id", None) is not None
-            or getattr(ctx, "exercise_view", None) is not None
-        ):
+        if selected_this_turn:
             return False
         turns = self._repository.list_turns(ctx.conversation_id)
         for turn in reversed(turns):
             if turn.status == "completed":
-                return len(turn.question_results) >= 2
+                if len(turn.question_results) >= 2 and turn.question is None:
+                    return True
+                break
+        if (
+            self._question_operation_problem(ctx) is not None
+            or ctx.question_selection is not None
+            or getattr(ctx, "exercise_id", None) is not None
+            or getattr(ctx, "exercise_view", None) is not None
+        ):
+            return False
         return False
 
     def _problem_for_suggestion_target(
@@ -1764,14 +1825,18 @@ class ReviewLoopMixin:
             remedies: list[str] | None = None,
             facts: dict[str, Any] | None = None,
             rejected: bool = True,
+            unrequested: bool = False,
         ) -> ActionOutcome:
             details: dict[str, Any] = {
                 "remedies": list(remedies or ["ask_user"]),
                 "facts": dict(facts or {"action": name}),
                 "needs_user": needs_user,
+                "error_code": code,
             }
             if rejected:
                 details["rejected"] = True
+            if unrequested:
+                details["unrequested"] = True
             return ActionOutcome(
                 name,
                 "clarification" if needs_user else "failed",
@@ -1817,11 +1882,29 @@ class ReviewLoopMixin:
             )
             if basis_error is not None:
                 code, message = basis_error
+                suggestions = list(review_state.get("last_suggestions") or [])
+                confirmable_save = (
+                    name == "record_mistake"
+                    and self._has_clear_save_prompt(ctx, suggestions)
+                )
+                auth_check = authorize_action(
+                    name,
+                    stripped,
+                    transcript=list(ctx.transcript),
+                    entry_id=action.parameters.get("entry_id"),
+                    confirmable_save=confirmable_save,
+                    allow_semantic_fallback=False,
+                    has_valid_basis=False,
+                )
                 return reject(
                     code,
                     message,
                     needs_user=code == "AMBIGUOUS_BASIS",
                     remedies=[name, "ask_user"],
+                    unrequested=(
+                        code in {"BASIS_UNVERIFIED", "BASIS_REQUIRED"}
+                        and auth_check is not None
+                    ),
                 )
 
             if not stripped:
@@ -1830,6 +1913,7 @@ class ReviewLoopMixin:
                     "这轮没有可授权的操作请求，我不会执行写入。",
                     remedies=["ask_user"],
                     facts={"action": name, "reason": "empty_text"},
+                    unrequested=True,
                 )
 
             suggestions = list(review_state.get("last_suggestions") or [])
@@ -1904,6 +1988,7 @@ class ReviewLoopMixin:
                     remedies=decision.remedies,
                     facts=decision.facts,
                     rejected=not needs_user,
+                    unrequested=decision.code == "AUTHORIZATION_REQUIRED",
                 )
             if name == "record_mistake":
                 via_suggestion = bool(
@@ -2573,6 +2658,9 @@ class ReviewLoopMixin:
             if artifact.start_page != artifact.end_page
             else f"第 {artifact.start_page} 页"
         )
+        output_sources = getattr(artifact, "output_sources", {})
+        quiz_source = output_sources.get("quiz")
+        quiz_question_count = quiz_source.question_count if quiz_source else len(artifact.questions)
         input_coverage = getattr(artifact, "coverage", None)
         output_coverage = getattr(artifact, "output_coverage", {})
         partial = bool(input_coverage and input_coverage.partial) or any(
@@ -2589,7 +2677,8 @@ class ReviewLoopMixin:
             "notes_status": artifact.notes_status,
             "quiz_status": artifact.quiz_status,
             "graph_status": artifact.graph_status,
-            "question_count": len(artifact.questions),
+            "question_count": quiz_question_count,
+            "output_sources": {key: src.model_dump(mode="json") for key, src in output_sources.items()},
             "reused": bool(artifact.reused),
             "coverage_warnings": list(artifact.coverage_warnings),
             "partial_coverage": partial,
@@ -2637,7 +2726,7 @@ class ReviewLoopMixin:
         reuse_hint = "（已复用既有成果）" if artifact.reused else ""
         msg = f"已为你生成《{artifact.title}》（{page_label}）的{'、'.join(ready_parts)}{reuse_hint}。"
         msg += describe_artifact_input(
-            input_coverage, quiz_question_count=len(artifact.questions) if "quiz" in outputs else None
+            input_coverage, quiz_question_count=quiz_question_count if "quiz" in outputs else None
         )
         msg += workbench_hint
         return ActionOutcome(

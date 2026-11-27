@@ -898,6 +898,62 @@ class PracticeMixin:
             needs_user=True,
         )
 
+    def _ensure_selected_question_problem(
+        self,
+        prepared: ExecuteTurn,
+        ctx: _DynamicContext,
+    ) -> Any:
+        """为已选真题创建或复用未讲解的题目锚点，支持先存错题本、后讲解。"""
+
+        selection = ctx.question_selection
+        if selection is None:
+            return None
+        if selection.problem_id:
+            existing = self._repository.get_problem(selection.problem_id)
+            if existing is not None and existing.conversation_id == prepared.conversation_id:
+                return existing
+        card = ctx.question_card or self.questions.card_for_selection(selection)
+        if card is None:
+            return None
+        ctx.question_card = card
+        statement = compose_statement(card).strip()
+        if not statement:
+            return None
+        source = Source(
+            type="registered_paper",
+            paper_id=card.source.paper_id,
+            paper_title=card.source.paper_title,
+        )
+        with self._repository.action_write():
+            saved = self._repository.create_problem_version(
+                conversation_id=prepared.conversation_id,
+                problem=NewProblem(
+                    statement_text=statement,
+                    status="awaiting_supplement",
+                    clarity="clear",
+                    unclear_points=[],
+                    uncertainties=[],
+                    source=source,
+                    student_answer_text=None,
+                    solution_text=None,
+                    explanation=None,
+                ),
+            )
+            self._repository.bind_question_problem(selection.id, saved.id)
+            self._repository.activate_question_selection(
+                prepared.conversation_id, selection.id
+            )
+        ctx.active_problem = saved
+        ctx.problem_id = saved.id
+        refreshed = self._repository.get_question_selection_by_id(
+            prepared.conversation_id, selection.id
+        )
+        ctx.question_selection = refreshed or selection
+        ctx.question_card = self.questions.card_for_selection(
+            ctx.question_selection, selected=True
+        ) or card
+        return saved
+
     def _dynamic_record_mistake(
         self,
         prepared: ExecuteTurn,
@@ -914,11 +970,22 @@ class PracticeMixin:
                 active = None
         else:
             active = self._question_operation_problem(ctx)
-        if active is None or active.status != "explained" or active.explanation is None:
+        if active is None and ctx.question_selection is not None:
+            active = self._ensure_selected_question_problem(prepared, ctx)
+        can_save_unexplained_question = (
+            active is not None
+            and active.clarity == "clear"
+            and active.source.type == "registered_paper"
+            and bool(active.statement_text.strip())
+        )
+        if active is None or (
+            (active.status != "explained" or active.explanation is None)
+            and not can_save_unexplained_question
+        ):
             return self._action_result(prepared, ctx, ActionOutcome(
                 name,
                 "clarification",
-                "当前还没有完成讲解的题目，暂时不能保存到错题本。",
+                "当前还没有可保存的题目，请先选定一道真题或完成题目讲解后再保存到错题本。",
                 needs_user=True,
             ))
         if self._records is None:
@@ -937,6 +1004,7 @@ class PracticeMixin:
                     conversation_id=prepared.conversation_id,
                     problem_id=active.id,
                     feedback_text=feedback,
+                    allow_unexplained=can_save_unexplained_question,
                 )
             except MistakeRecordConflictError:
                 ctx.recovery["business_saved"] = True
@@ -951,6 +1019,21 @@ class PracticeMixin:
                     detail.id, title=None, source=None, feedback_text=feedback,
                     self_reported_understood=None,
                 )
+            if (
+                ctx.question_selection is not None
+                and ctx.question_card is not None
+                and ctx.question_selection.problem_id == active.id
+                and (created or (
+                    detail.problem_version == active.version
+                    and self._repository.get_record_question_source(detail.id) is None
+                ))
+            ):
+                self._repository.save_record_question_source(
+                    record_id=detail.id,
+                    card=ctx.question_card,
+                    build_id=ctx.question_card.build_id,
+                    source_version=ctx.question_selection.source_version,
+                )
             ctx.recovery["business_saved"] = True
             self._repository.mark_business_saved(
                 prepared.conversation_id, prepared.request_id
@@ -960,17 +1043,6 @@ class PracticeMixin:
             return self._action_result(prepared, ctx, ActionOutcome(name, "failed", "保存结果读取失败，请稍后重试。"))
         summary = self._records.summary_for(record_row)
         if created:
-            if (
-                ctx.question_selection is not None
-                and ctx.question_card is not None
-                and ctx.question_selection.problem_id == active.id
-            ):
-                self._repository.save_record_question_source(
-                    record_id=detail.id,
-                    card=ctx.question_card,
-                    build_id=ctx.question_card.build_id,
-                    source_version=self.questions.source_version or "",
-                )
             ctx.tutoring = RecordCreatedResult(record=summary)
             message = f"已成功加入错题本：{detail.title}"
         else:

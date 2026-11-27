@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import type { ConversationTurn } from "../lib/conversationsApi";
+import type { ConversationTurn, QuestionCard } from "../lib/conversationsApi";
 import AssistantDraft from "./AssistantDraft";
 import MathText from "./MathText";
+import { QuestionCardView, QuestionResultList } from "./QuestionCard";
+
+function turnQuestions(turn: ConversationTurn): QuestionCard[] {
+  const list = turn.question_results ?? [];
+  if (list.length > 0) return list;
+  return turn.question ? [turn.question] : [];
+}
 
 export default function ReviewWorkbenchAsk({
-  label, pages, question, turns, busy, running, blocked, error, onClose, onSend, onStop,
+  label, pages, question, turns, busy, running, blocked, error, onClose, onSend, onStop, onViewInConversation,
 }: {
   label: string;
   pages: number[];
@@ -17,6 +24,7 @@ export default function ReviewWorkbenchAsk({
   onClose: () => void;
   onSend: (text: string) => void;
   onStop: () => void;
+  onViewInConversation?: (requestId: string) => void;
 }) {
   const [draft, setDraft] = useState("");
   const lastTurn = turns[turns.length - 1];
@@ -50,15 +58,63 @@ export default function ReviewWorkbenchAsk({
       <p className="review-muted">{label}{pages.length ? ` · 原页 ${pages.join("、")}` : ""}</p>
       {question && <p className="review-muted"><MathText text={question} /></p>}
       <p className="review-muted">问答会保存到当前会话。</p>
-      {turns.map((turn) => (
-        <div className="review-ask-message" key={turn.request_id}>
-          <p><strong>你</strong> <MathText text={turn.query} /></p>
-          {turn.assistant_message && <AssistantDraft text={turn.assistant_message}
-            running={turn.status === "running"} interrupted={turn.status === "interrupted"} />}
-          {!turn.assistant_message && turn.status === "running" && <p role="status">正在回复…</p>}
-          {turn.error?.message && <p role="alert">{turn.error.message}</p>}
-        </div>
-      ))}
+      {turns.map((turn) => {
+        const questions = turnQuestions(turn);
+        const exercise = turn.exercise;
+        const failedAction = turn.composite_results?.find((item) => item.status === "failed");
+        const hasQuestionOrExercise = questions.length > 0 || Boolean(exercise);
+        return (
+          <div className="review-ask-message" key={turn.request_id}>
+            <p><strong>你</strong> <MathText text={turn.query} /></p>
+            {turn.assistant_message && <AssistantDraft text={turn.assistant_message}
+              running={turn.status === "running"} interrupted={turn.status === "interrupted"} />}
+            {!turn.assistant_message && turn.status === "running" && <p role="status">正在回复…</p>}
+            {questions.length === 1 && (
+              <div className="mt-2">
+                <QuestionCardView card={questions[0]} compact />
+              </div>
+            )}
+            {questions.length > 1 && (
+              <div className="mt-2">
+                <QuestionResultList cards={questions} status={turn.question_result_status} message={turn.question_result_message} />
+              </div>
+            )}
+            {exercise && (
+              <article className="practice-sheet mt-2 rounded-xl" aria-label="AI 练习题">
+                <div className="sheet-meta mb-2">
+                  <span className="sheet-badge">AI 生成类似题</span>
+                  {exercise.knowledge_point && (
+                    <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs text-slate-600">
+                      考点：<MathText text={exercise.knowledge_point} />
+                    </span>
+                  )}
+                </div>
+                <p className="lesson-statement break-words">
+                  <MathText text={exercise.statement_text} />
+                </p>
+              </article>
+            )}
+            {hasQuestionOrExercise && onViewInConversation && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  className="review-link"
+                  onClick={() => onViewInConversation(turn.request_id)}
+                >
+                  回到会话查看题目
+                </button>
+              </div>
+            )}
+            {!hasQuestionOrExercise && turn.question_result_status && turn.question_result_status !== "ok" && turn.question_result_message && (
+              <p role="alert" className="mt-2 text-xs text-rose-700">{turn.question_result_message}</p>
+            )}
+            {turn.error?.message && <p role="alert">{turn.error.message}</p>}
+            {!turn.error?.message && failedAction?.message && !turn.assistant_message && (
+              <p role="alert">{failedAction.message}</p>
+            )}
+          </div>
+        );
+      })}
       {error && <p role="alert">{error}</p>}
       <form onSubmit={(event) => {
         event.preventDefault();

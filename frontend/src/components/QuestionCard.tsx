@@ -150,54 +150,68 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
     </a>
   ) : null;
   return (
-    <article id={`question-${identity}`} className="lesson-sheet">
-      <header className="sheet-meta mb-2">
-        <span className="sheet-badge">
-          第 {card.number_label} 题 · {TYPE_LABELS[card.question_type]}
-        </span>
-        <span className="text-xs text-slate-500">
-          {sourceTitle(card)}
-          {card.source.academic_year ? ` · ${card.source.academic_year}` : ""}
-        </span>
-        {card.knowledge_points?.length ? (
-          <ul className="flex flex-wrap gap-1.5">
-            {card.knowledge_points.map((point) => (
-              <li
-                key={point.slug}
-                className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs text-slate-600"
-              >
-                <MathText text={point.name} />
+    <article id={`question-${identity}`} className="lesson-sheet min-w-0">
+      <header className="sheet-meta mb-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="sheet-badge">
+            第 {card.number_label} 题 · {TYPE_LABELS[card.question_type]}
+          </span>
+          <span className="max-w-full break-words text-xs text-slate-600">
+            {sourceTitle(card)}
+            {card.source.academic_year ? ` · ${card.source.academic_year}` : ""}
+          </span>
+          {card.knowledge_points?.length ? (
+            <ul className="flex flex-wrap gap-1.5">
+              {card.knowledge_points.map((point) => (
+                <li
+                  key={point.slug}
+                  className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs text-slate-600"
+                >
+                  <MathText text={point.name} />
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+          <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5">
+            {STATE_LABELS[card.answer.state]}
+          </span>
+          {card.review.stale ? (
+            <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-700">
+              题目内容已变化
+            </span>
+          ) : null}
+        </div>
+      </header>
+
+      <div className="min-w-0 space-y-3 overflow-x-auto">
+        <p className="lesson-statement break-words"><MathText text={card.statement} /></p>
+
+        {card.formulas.length ? (
+          <ul className="formula-stage max-w-full overflow-x-auto">
+            {card.formulas.map((formula, index) => (
+              <li key={`${formula.text}-${index}`} className="font-mono text-sm">
+                <MathText text={formula.text} forceMath display />
               </li>
             ))}
           </ul>
         ) : null}
-      </header>
 
-      <p className="lesson-statement"><MathText text={card.statement} /></p>
+        {card.code_lines.length ? (
+          <pre className="overflow-x-auto rounded-lg bg-slate-900 px-3 py-2 text-xs leading-6 text-slate-100">
+            {card.code_lines.join("\n")}
+          </pre>
+        ) : null}
 
-      {card.formulas.length ? (
-        <ul className="formula-stage">
-          {card.formulas.map((formula, index) => (
-            <li key={`${formula.text}-${index}`} className="font-mono text-sm">
-              <MathText text={formula.text} forceMath display />
-            </li>
-          ))}
-        </ul>
-      ) : null}
-
-      {card.code_lines.length ? (
-        <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-900 px-3 py-2 text-xs leading-6 text-slate-100">
-          {card.code_lines.join("\n")}
-        </pre>
-      ) : null}
-
-      {statementAssets.length ? (
-        <div className="mt-3 space-y-2">
-          {statementAssets.map((asset) => (
-            <AssetImage key={asset.asset_id} card={card} asset={asset} />
-          ))}
-        </div>
-      ) : null}
+        {statementAssets.length ? (
+          <div className="space-y-2">
+            {statementAssets.map((asset) => (
+              <AssetImage key={asset.asset_id} card={card} asset={asset} />
+            ))}
+          </div>
+        ) : null}
+      </div>
 
       {card.options.length ? (
         <ul className="mt-3 space-y-1.5">
@@ -212,15 +226,21 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
                     onChange={() => setChoiceDraft({ identity, answer: option.label })} />
                 ) : null}
                 <span className="font-medium text-slate-500">{option.label}.</span>
-                <span className="whitespace-pre-wrap"><MathText text={option.text} /></span>
+                <span className="min-w-0 whitespace-pre-wrap break-words"><MathText text={option.text} /></span>
               </label>
             </li>
           ))}
         </ul>
       ) : null}
 
+      {card.question_type === "choice" && card.options.length === 0 ? (
+        <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          本题结构化选项暂缺，请点击下方“查看题面原页”或“查看原卷”核对选项后，在下方输入你选择的答案提交核对。
+        </p>
+      ) : null}
+
       {canAnswer ? (
-        <div className="mt-3 flex items-center gap-3">
+        <div className="mt-3 flex flex-wrap items-center gap-3">
           <button type="button" disabled={busy || !picked}
             className="primary-button"
             onClick={() => { if (picked) onAction?.("answer", card, picked); }}>
@@ -230,28 +250,115 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
         </div>
       ) : null}
 
-      <div className="mt-3 space-y-1.5 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5">
-            {STATE_LABELS[card.answer.state]}
-          </span>
-          {card.review.stale ? (
-            <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-700">
-              题目内容已变化
+      {canTextAnswer ? (
+        <form
+          className="mt-4 space-y-2.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const trimmed = draftAnswer.trim();
+            if (!trimmed || busy) return;
+            onAction?.("answer", card, trimmed);
+            setDraftAnswer("");
+          }}
+        >
+          <div>
+            <label
+              htmlFor={`q-ans-${groupId}`}
+              className="block text-xs font-medium text-slate-600"
+            >
+              你的答案
+            </label>
+            <input
+              id={`q-ans-${groupId}`}
+              type="text"
+              value={draftAnswer}
+              onChange={(event) => setDraftAnswer(event.target.value)}
+              disabled={busy}
+              placeholder="输入你的答案，提交后帮你核对"
+              aria-label="输入你的答案"
+              className="field-control"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="submit"
+              disabled={busy || !draftAnswer.trim()}
+              className="primary-button disabled:opacity-50"
+            >
+              提交核对
+            </button>
+            <span className="text-xs text-slate-400">
+              也可以直接在下方输入框发送文字或点 + 上传手写照片作答。
             </span>
+          </div>
+        </form>
+      ) : null}
+
+      {!compact && onAction ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5">
+          {!card.selected ? (
+            <button
+              type="button"
+              className="primary-button"
+              disabled={busy}
+              onClick={() => onAction("select", card)}
+            >
+              选这道题
+            </button>
           ) : null}
-          {pageLabel(card.pages.statement) ? (
-            <span className="text-slate-400">
-              题面{pageLabel(card.pages.statement)}
-            </span>
+          <button
+            type="button"
+            className="rounded-lg border border-river/40 px-3 py-1.5 text-xs text-river disabled:opacity-50"
+            disabled={busy}
+            onClick={() => onAction("explain", card)}
+          >
+            讲解这道题
+          </button>
+          {card.answer.available && !revealed ? (
+            <button
+              type="button"
+              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => onAction("view", card)}
+            >
+              查看参考答案
+            </button>
           ) : null}
-          {pageLabel(card.pages.answer) ? (
-            <span className="text-slate-400">
-              答案{pageLabel(card.pages.answer)}
-            </span>
-          ) : null}
-          {!showSourceDetails && paperFallback}
+          <button
+            type="button"
+            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
+            disabled={busy}
+            onClick={() => onAction("exercise", card)}
+          >
+            生成一道变式
+          </button>
+          <button
+            type="button"
+            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
+            disabled={busy}
+            onClick={() => onAction("record", card)}
+          >
+            保存到错题本
+          </button>
         </div>
+      ) : null}
+
+      <div className="mt-3 space-y-1.5 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
+        {(pageLabel(card.pages.statement) || pageLabel(card.pages.answer) || (!showSourceDetails && paperFallback)) ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {pageLabel(card.pages.statement) ? (
+              <span className="text-slate-400">
+                题面{pageLabel(card.pages.statement)}
+              </span>
+            ) : null}
+            {pageLabel(card.pages.answer) ? (
+              <span className="text-slate-400">
+                答案{pageLabel(card.pages.answer)}
+              </span>
+            ) : null}
+            {!showSourceDetails && paperFallback}
+          </div>
+        ) : null}
 
         {showSourceDetails ? (
           <details className="pt-0.5">
@@ -358,96 +465,6 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
         <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">
           这份原卷没有提供参考答案，可以让我先讲解，再一起核对。
         </p>
-      ) : null}
-
-      {card.question_type === "choice" && card.options.length === 0 ? (
-        <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
-          本题结构化选项暂缺，请点击下方“查看题面原页”或“查看原卷”核对选项后，在下方输入你选择的答案提交核对。
-        </p>
-      ) : null}
-
-      {canTextAnswer ? (
-        <form
-          className="mt-3 space-y-1.5"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const trimmed = draftAnswer.trim();
-            if (!trimmed || busy) return;
-            onAction?.("answer", card, trimmed);
-            setDraftAnswer("");
-          }}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={draftAnswer}
-              onChange={(event) => setDraftAnswer(event.target.value)}
-              disabled={busy}
-              placeholder="输入你的答案，提交后帮你核对"
-              aria-label="输入你的答案"
-              className="min-w-[200px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-ink placeholder:text-slate-400 focus:border-river focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={busy || !draftAnswer.trim()}
-              className="primary-button disabled:opacity-50"
-            >
-              提交核对
-            </button>
-          </div>
-          <p className="text-xs text-slate-400">
-            也可以直接在下方输入框发送文字或点 + 上传手写照片作答。
-          </p>
-        </form>
-      ) : null}
-
-      {!compact && onAction ? (
-        <div className="mt-3 flex flex-wrap gap-2">
-          {!card.selected ? (
-            <button
-              type="button"
-              className="primary-button"
-              disabled={busy}
-              onClick={() => onAction("select", card)}
-            >
-              选这道题
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="rounded-lg border border-river/40 px-3 py-1.5 text-xs text-river disabled:opacity-50"
-            disabled={busy}
-            onClick={() => onAction("explain", card)}
-          >
-            讲解这道题
-          </button>
-          {card.answer.available && !revealed ? (
-            <button
-              type="button"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
-              disabled={busy}
-              onClick={() => onAction("view", card)}
-            >
-              查看参考答案
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
-            disabled={busy}
-            onClick={() => onAction("exercise", card)}
-          >
-            生成一道变式
-          </button>
-          <button
-            type="button"
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
-            disabled={busy}
-            onClick={() => onAction("record", card)}
-          >
-            保存到错题本
-          </button>
-        </div>
       ) : null}
     </article>
   );
