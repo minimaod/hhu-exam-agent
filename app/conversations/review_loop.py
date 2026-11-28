@@ -83,6 +83,12 @@ from app.streaming import (
     stream_events,
 )
 from app.text_excerpt import math_safe_excerpt
+from app.tracing.context import (
+    TraceRecorder,
+    bind_trace_recorder,
+    current_trace_recorder,
+)
+from app.tracing.repository import TraceRepository
 from app.tutoring.models import FeedbackResult
 
 logger = logging.getLogger("app.conversations.service")
@@ -193,6 +199,70 @@ def _terminal_personal_error(error: QueryError) -> bool:
     }
 
 
+_EXTRA_QUESTION_REQUEST_RE = re.compile(
+    r"(提示|思路|怎么[做解算]|讲[解一]|解析|为什么|考点|知识点|考什么|考查|考察|答案|步骤|帮我看看|详细)"
+)
+
+
+def _has_extra_question_request(text: str) -> bool:
+    return bool(_EXTRA_QUESTION_REQUEST_RE.search(text or ""))
+
+
+def _single_question_card_reply(
+    ctx: _DynamicContext,
+    query: str,
+    composite_results: list[ActionResultItem],
+    own_questions: bool,
+) -> str | None:
+    """R005：纯单题取卡返回恰好 1 张有效真题卡时，生成确定性回执，免去终局模型调用。"""
+
+    if _has_extra_question_request(query):
+        return None
+    if not composite_results:
+        return None
+    if not all(
+        item.action in ("search_questions", "introduce") and item.status == "success"
+        for item in composite_results
+    ):
+        return None
+    if not any(item.action == "search_questions" for item in composite_results):
+        return None
+    cards = list(ctx.question_results) if own_questions else []
+    if len(cards) == 1:
+        card = cards[0]
+    elif len(cards) == 0 and ctx.question_card is not None:
+        card = ctx.question_card
+    else:
+        return None
+    source = getattr(card, "source", card)
+    paper_title = getattr(source, "paper_title", None) or getattr(source, "course", "") or "已审核真题库"
+    number_label = getattr(card, "number_label", None) or ""
+    num_part = f"第 {number_label} 题" if number_label else "这道题"
+    return (
+        f"已为你找到 1 道真题（《{paper_title}》{num_part}），"
+        "请直接在下方题卡作答，或点击讲解、提示查看思路。"
+    )
+
+
+def _infer_scenario_tag(
+    query: str, composite_results: list[ActionResultItem], direct: bool
+) -> str:
+    if direct and not composite_results:
+        return "concept_qa"
+    actions = {item.action for item in composite_results}
+    if "generate_material_artifact" in actions or "solve_uploaded_exam" in actions:
+        return "material_review"
+    if "search_questions" in actions or "list_paper_questions" in actions:
+        return "question_retrieval"
+    if "evaluate_exercise" in actions or "explain_problem" in actions or "followup_problem" in actions:
+        return "tutoring_diagnosis"
+    if "query_papers" in actions:
+        return "paper_lookup"
+    if "review_memory" in actions or "correct_memory" in actions or "delete_memory" in actions:
+        return "learning_memory"
+    return "general"
+
+
 class ReviewLoopMixin:
     """动态调度的一轮执行、动作守卫和结果合成。"""
 
@@ -246,19 +316,85 @@ class ReviewLoopMixin:
         queue: "asyncio.Queue[object]",
         state: _RunState,
     ) -> None:
-        def emit(stage: str, message: str) -> None:
+        recorder: TraceRecorder | None = None
+        db_path = getattr(self._repository, "db_path", None)
+        owner_id = getattr(self._repository, "owner_id", None)
+        if db_path is not None and owner_id:
+            with suppress(Exception):
+                recorder = TraceRepository(db_path).create_recorder(
+                    owner_id=owner_id,
+                    conversation_id=prepared.conversation_id,
+                    request_id=prepared.request_id,
+                    billing_source=current_billing_source(),
+                    retry_of_request_id=prepared.input.retry_of,
+                )
+
+        direct_delta_seq = 0
+
+        def push_direct_delta(chunk: str) -> None:
+            nonlocal direct_delta_seq
+            if not chunk:
+                return
+            if recorder is not None:
+                recorder.mark_first_delta()
+            for start in range(0, len(chunk), 400):
+                direct_delta_seq += 1
+                queue.put_nowait(
+                    TurnMessageDeltaEvent(
+                        conversation_id=prepared.conversation_id,
+                        request_id=prepared.request_id,
+                        seq=direct_delta_seq,
+                        delta=chunk[start : start + 400],
+                    )
+                )
+
+        def emit(
+            stage: str,
+            message: str,
+            *,
+            step_id: str | None = None,
+            status: str = "running",
+            detail: str | None = None,
+        ) -> None:
+            if recorder is not None:
+                recorder.mark_progress(stage, message)
             queue.put_nowait(
                 TurnProgressEvent(
                     conversation_id=prepared.conversation_id,
                     request_id=prepared.request_id,
                     stage=stage,  # type: ignore[arg-type]
                     message=message,
+                    step_id=step_id or stage,
+                    status=status,  # type: ignore[arg-type]
+                    detail=detail,
                 )
             )
 
+        with bind_trace_recorder(recorder):
+            await self._produce_dynamic_review_body(
+                prepared,
+                queue,
+                state,
+                recorder=recorder,
+                emit=emit,
+                push_direct_delta=push_direct_delta,
+                direct_delta_count=lambda: direct_delta_seq,
+            )
+
+    async def _produce_dynamic_review_body(
+        self,
+        prepared: ExecuteTurn,
+        queue: "asyncio.Queue[object]",
+        state: _RunState,
+        *,
+        recorder: TraceRecorder | None,
+        emit: Callable[..., None],
+        push_direct_delta: Callable[[str], None],
+        direct_delta_count: Callable[[], int],
+    ) -> None:
         try:
             ctx: _DynamicContext | None = None
-            emit("scheduling", "正在根据上下文分析复习需求")
+            emit("scheduling", "正在根据上下文分析复习需求", step_id="scheduling", status="running")
             assert self._make_scheduler is not None
             if prepared.recovery:
                 recovery = json.loads(json.dumps(prepared.recovery))
@@ -282,6 +418,8 @@ class ReviewLoopMixin:
                 max_rounds = MAX_SCHEDULER_ROUNDS
             else:
                 scheduler = self._make_scheduler()
+                if hasattr(scheduler, "set_direct_delta_handler"):
+                    scheduler.set_direct_delta_handler(push_direct_delta)
                 ctx = self._load_dynamic_context(prepared.conversation_id)
                 ctx.recovery = {"version": 2, "input": json.loads(self._canonical(prepared.input)),
                                 "actions": [], "pending": [], "context": self._context_snapshot(ctx),
@@ -703,6 +841,14 @@ class ReviewLoopMixin:
             state.saved = True
             # 工具决策阶段不转发正文；业务结果确定后才在同一份循环消息上
             # 终局流式生成最终回复（F010 C）。
+            direct_reply = (
+                getattr(scheduler, "direct_reply_text", None)
+                if scheduler is not None and not composite_results and not direct_clarification
+                else None
+            )
+            single_card_reply = _single_question_card_reply(
+                ctx, prepared.input.text, composite_results, own_questions
+            )
             if exam_result is not None:
                 reply_text = provisional_text
                 reply_meta = {"mode": None, "reason": "uploaded_exam", "deltas": 0}
@@ -715,6 +861,18 @@ class ReviewLoopMixin:
             elif lesson_reply is not None:
                 reply_text = lesson_reply
                 reply_meta = {"mode": "clarification", "reason": "structured_explanation", "deltas": 0}
+            elif single_card_reply is not None:
+                reply_text = single_card_reply
+                reply_meta = {"mode": "clarification", "reason": "single_question_card", "deltas": 0}
+            elif direct_reply is not None:
+                if not getattr(scheduler, "direct_streamed", False):
+                    push_direct_delta(direct_reply)
+                reply_text = direct_reply
+                reply_meta = {
+                    "mode": "finalize",
+                    "reason": "direct_single_hop",
+                    "deltas": direct_delta_count(),
+                }
             elif direct_clarification:
                 reply_text = provisional_text
                 reply_meta = {"mode": "clarification", "reason": "needs_user", "deltas": 0}
@@ -729,6 +887,7 @@ class ReviewLoopMixin:
                     emit=emit,
                     push=queue.put_nowait,
                     fallback_text=fallback_text,
+                    start_seq=direct_delta_count(),
                 )
             reply_status: str | None = None
             reply_retryable = False
@@ -744,7 +903,16 @@ class ReviewLoopMixin:
             reply_status, reply_retryable = _reply_state(
                 {"reply": reply_meta, "reply_context": reply_context}
             )
+            if recorder is not None:
+                recorder.finish(
+                    status="completed",
+                    scenario_tag=_infer_scenario_tag(
+                        prepared.input.text, composite_results, direct_reply is not None
+                    ),
+                )
         except ConversationStorageError:
+            if recorder is not None:
+                recorder.finish(status="failed", error_code="STORAGE_UNAVAILABLE")
             saved = bool(
                 (getattr(ctx, "recovery", None) or {}).get("business_saved")
             )
@@ -773,6 +941,8 @@ class ReviewLoopMixin:
                 queue.put_nowait(_storage_error_event(prepared))
             return
         except QuotaError as exc:
+            if recorder is not None:
+                recorder.finish(status="failed", error_code=exc.code)
             saved = bool((getattr(ctx, "recovery", None) or {}).get("business_saved"))
             if state.saved:
                 # 业务轮次已经完成，只差正文；保留 completed，通知前端可重生成。
@@ -799,6 +969,8 @@ class ReviewLoopMixin:
                 )
             return
         except QueryError as exc:
+            if recorder is not None:
+                recorder.finish(status="failed", error_code=exc.code)
             if state.saved:
                 queue.put_nowait(TurnErrorEvent(
                     conversation_id=prepared.conversation_id,
@@ -815,6 +987,8 @@ class ReviewLoopMixin:
                 ))
             return
         except Exception:
+            if recorder is not None:
+                recorder.finish(status="failed", error_code="TUTORING_FAILED")
             logger.exception("动态复习调度执行失败")
             queue.put_nowait(
                 self._failure_event(
@@ -947,6 +1121,7 @@ class ReviewLoopMixin:
         emit: Callable[[str, str], None],
         push: Callable[[Any], None],
         fallback_text: str,
+        start_seq: int = 0,
     ) -> tuple[str, dict[str, Any]]:
         """在业务提交之后生成最终正文；失败只影响正文，不影响业务结果。
 
@@ -958,7 +1133,7 @@ class ReviewLoopMixin:
         started = time.monotonic()
         pieces: list[str] = []
         first_delta_ms: int | None = None
-        seq = 0
+        seq = start_seq
 
         def emit_delta(chunk: str) -> None:
             nonlocal seq
@@ -1316,6 +1491,7 @@ class ReviewLoopMixin:
             ctx.confirmed_course = requested_course.strip()
             ctx.recovery["requested_course"] = requested_course.strip()
 
+        action_started = time.monotonic()
         try:
             guarded = self._guard_dynamic_action(
                 action,
@@ -1377,10 +1553,252 @@ class ReviewLoopMixin:
             # 本轮已授权的答案/讲解只随 tool 消息交给模型；to_dict() 不带它，
             # 所以 transcript、恢复记录、历史与 SSE 都拿不到正文。
             outcome.model_details = self._authorized_model_details(action.action, ctx)
+        if (
+            action.action == "search_questions"
+            and outcome.status == "success"
+            and action.parameters.get("return_card_only") is True
+            and not action.parameters.get("auto_explain")
+            and not _has_extra_question_request(prepared.input.text)
+            and (
+                (ctx.question_source_turn == prepared.request_id and len(ctx.question_results) == 1)
+                or (ctx.question_card is not None and len(ctx.question_results) <= 1)
+            )
+        ):
+            outcome.details["single_card_fastpath"] = True
+        recorder = current_trace_recorder()
+        if recorder is not None:
+            recorder.record_tool_call(
+                action.tool or action.action,
+                status=outcome.status,
+                reason_code=outcome.error_code,
+                latency_ms=int((time.monotonic() - action_started) * 1000),
+                public_meta={
+                    "action": action.action,
+                    "needs_user": outcome.needs_user,
+                    "single_card_fastpath": bool(outcome.details.get("single_card_fastpath")),
+                },
+            )
+        self._maybe_create_pending_action(prepared, action, outcome, ctx)
         self._record_transcript(ctx, action, outcome)
         self._refresh_workspace(ctx, action)
         self._action_result(prepared, ctx, outcome)
         return ExecutionResult(outcome, self._dynamic_state_patch(ctx, review_state))
+
+    def _maybe_create_pending_action(
+        self,
+        prepared: ExecuteTurn,
+        action: ActionPlan,
+        outcome: ActionOutcome,
+        ctx: _DynamicContext,
+    ) -> None:
+        """R005 交付 C：当三类动作需要学生确认/消歧时，自动持久化 Pending Action。"""
+
+        owner_id = getattr(self._repository, "owner_id", None)
+        db_path = getattr(self._repository, "db_path", None)
+        if not owner_id or db_path is None:
+            return
+        if outcome.status == "success":
+            return
+
+        from app.conversations.pending_actions import PendingActionService, memory_target_version
+
+        pa_svc = PendingActionService(db_path)
+        recorder = current_trace_recorder()
+
+        try:
+            if action.action in ("delete_memory", "correct_memory") and (
+                outcome.needs_user
+                or outcome.error_code
+                in ("AMBIGUOUS_TARGET", "MEMORY_NOT_FOUND", "MISSING_TARGET", "MEMORY_ENTRY_UNAVAILABLE")
+            ):
+                from app.memory.service import LearningMemoryService
+
+                mem_svc = LearningMemoryService(db_path, owner_id=owner_id)
+                op = "delete" if action.action == "delete_memory" else "correct"
+                req_course = ctx.confirmed_course if op == "correct" else action.parameters.get("course") or ctx.confirmed_course
+                entries = list(mem_svc.summary(course=req_course).entries) if req_course else []
+                if not req_course:
+                    all_entries, _ = mem_svc._entries()
+                    entries = [item.to_view() for item in all_entries]
+                if not entries:
+                    return
+                if op == "correct":
+                    entries = [entry for entry in entries if entry.kind != "attempt"]
+                if not entries:
+                    return
+                options = []
+                for entry in entries[:8]:
+                    kp_label = (
+                        "、".join(entry.knowledge_points[:2])
+                        if entry.knowledge_points
+                        else (entry.statement_excerpt or entry.entry_id)
+                    )
+                    options.append(
+                        {
+                            "id": entry.entry_id,
+                            "meta": {"target_version": memory_target_version(entry)},
+                            "label": f"{entry.course or '未归属'} · {kp_label}",
+                            "description": (entry.statement_excerpt or f"条目 {entry.entry_id}")[:80],
+                        }
+                    )
+                created = pa_svc.create(
+                    owner_id=owner_id,
+                    conversation_id=prepared.conversation_id,
+                    turn_request_id=prepared.request_id,
+                    action_type="memory_mutate",
+                    title="请选择要移除的学习记忆" if op == "delete" else "请选择要纠正的学习记忆",
+                    consequence=(
+                        "确认后将从学习记忆和复习建议中移除所选条目，原会话与错题记录保留。"
+                        if op == "delete"
+                        else "确认后将更新所选学习记忆条目的归属或说明，原会话记录不变。"
+                    ),
+                    target_version=options[0]["meta"]["target_version"],
+                    options=options,
+                    defaults={
+                        "operation": op,
+                        "entry_id": options[0]["id"],
+                        "course": action.parameters.get("course"),
+                        "knowledge_point": action.parameters.get("knowledge_point"),
+                        "note": action.parameters.get("note"),
+                        "reason": action.parameters.get("reason"),
+                    },
+                    editable_fields=(["entry_id", "reason"] if op == "delete"
+                                     else ["entry_id", "course", "knowledge_point", "note"]),
+                )
+                outcome.details["pending_action_id"] = created.id
+                if recorder is not None:
+                    recorder.record_pending_action("memory_mutate", status="pending", action_id=created.id)
+
+            elif action.action == "generate_material_artifact" and outcome.needs_user:
+                mat_svc = self._material_service_instance()
+                if mat_svc is None:
+                    return
+                items = mat_svc.list_conversation_materials(prepared.conversation_id)
+                if not items:
+                    return
+                req_mid = str(action.parameters.get("material_id") or "").strip()
+                matched_mat = None
+                candidate_items = list(items)
+                if req_mid:
+                    exact = next((it for it in items if it.material.id == req_mid), None)
+                    if exact is not None:
+                        matched_mat = exact.material
+                    else:
+                        same_name = [it for it in items if it.material.display_name == req_mid]
+                        if len(same_name) == 1:
+                            matched_mat = same_name[0].material
+                        elif len(same_name) > 1:
+                            candidate_items = same_name
+                        else:
+                            return
+                elif len(items) == 1:
+                    matched_mat = items[0].material
+
+                raw_outputs = action.parameters.get("outputs") or outcome.details.get("outputs") or ["notes"]
+                outputs = [str(o) for o in raw_outputs if o in ("notes", "quiz", "graph")] or ["notes"]
+                max_range = getattr(getattr(mat_svc, "_config", None), "max_range_pages", 40)
+
+                if matched_mat is None and len(candidate_items) > 1:
+                    # 多份资料消歧：必须把全部候选资料作为卡片选项，不得固定到第一份。
+                    first_mat = candidate_items[0].material
+                    start_page = int(action.parameters.get("start_page") or outcome.details.get("start_page") or 1)
+                    end_page = int(
+                        action.parameters.get("end_page")
+                        or outcome.details.get("end_page")
+                        or min(first_mat.page_count, max_range)
+                    )
+                    options = [
+                        {
+                            "id": it.material.id,
+                            "label": f"《{it.material.display_name}》（共 {it.material.page_count} 页）",
+                            "description": f"资料 ID：{it.material.id[:8]}…",
+                            "meta": {
+                                "page_count": it.material.page_count,
+                                "target_version": f"{it.material.id}:{it.material.page_count}:{it.material.file_sha256}",
+                            },
+                        }
+                        for it in candidate_items
+                    ]
+                    created = pa_svc.create(
+                        owner_id=owner_id,
+                        conversation_id=prepared.conversation_id,
+                        turn_request_id=prepared.request_id,
+                        action_type="material_generate",
+                        title="请选择 PDF 资料并核对页码与产物",
+                        consequence="确认后才会基于你选定的 PDF 资料、页码范围和复习产物开始生成或复用。",
+                        target_ref=None,
+                        target_version="multi",
+                        options=options,
+                        defaults={
+                            "material_id": None,
+                            "start_page": start_page,
+                            "end_page": end_page,
+                            "outputs": outputs,
+                            "course_hint": action.parameters.get("course_hint") or ctx.confirmed_course,
+                        },
+                        editable_fields=["material_id", "start_page", "end_page", "outputs", "coverage_mode"],
+                        extra_payload={
+                            "page_count": first_mat.page_count,
+                            "material_page_counts": {
+                                it.material.id: it.material.page_count for it in candidate_items
+                            },
+                        },
+                    )
+                else:
+                    target = matched_mat or candidate_items[0].material
+                    start_page = int(action.parameters.get("start_page") or outcome.details.get("start_page") or 1)
+                    end_page = int(
+                        action.parameters.get("end_page")
+                        or outcome.details.get("end_page")
+                        or min(target.page_count, max_range)
+                    )
+                    created = pa_svc.create(
+                        owner_id=owner_id,
+                        conversation_id=prepared.conversation_id,
+                        turn_request_id=prepared.request_id,
+                        action_type="material_generate",
+                        title=f"确认生成《{target.display_name}》复习成果",
+                        consequence=f"将使用《{target.display_name}》（共 {target.page_count} 页）第 {start_page}–{end_page} 页生成或复用所选复习产物。",
+                        target_ref=target.id,
+                        target_version=f"{target.id}:{target.page_count}:{target.file_sha256}",
+                        defaults={
+                            "material_id": target.id,
+                            "start_page": start_page,
+                            "end_page": end_page,
+                            "outputs": outputs,
+                            "course_hint": action.parameters.get("course_hint") or ctx.confirmed_course,
+                        },
+                        editable_fields=["start_page", "end_page", "outputs", "coverage_mode"],
+                        extra_payload={"page_count": target.page_count},
+                    )
+                outcome.details["pending_action_id"] = created.id
+                if recorder is not None:
+                    recorder.record_pending_action("material_generate", status="pending", action_id=created.id)
+
+            elif action.action == "select_question" and outcome.needs_user:
+                options = outcome.details.pop("candidate_options", [])
+                if len(options) < 2:
+                    return
+                created = pa_svc.create(
+                    owner_id=owner_id,
+                    conversation_id=prepared.conversation_id,
+                    turn_request_id=prepared.request_id,
+                    action_type="select_question",
+                    title="请选择具体题目",
+                    consequence="确认后将在当前会话中选中该真题并展示题卡，供直接作答或讲解。",
+                    target_version="source_turn",
+                    options=options,
+                    defaults={
+                        "question_id": options[0]["id"],
+                        "source_request_id": options[0]["meta"]["source_request_id"],
+                    },
+                    editable_fields=["question_id"],
+                )
+                outcome.details["pending_action_id"] = created.id
+                if recorder is not None:
+                    recorder.record_pending_action("select_question", status="pending", action_id=created.id)
+        except Exception:
+            logger.debug("创建 Pending Action 失败（不阻断原澄清回复）", exc_info=True)
 
     def _gate_rejection(
         self,
@@ -2491,16 +2909,6 @@ class ReviewLoopMixin:
         ctx: _DynamicContext,
         emit: Callable[[str, str], None],
     ) -> ActionOutcome:
-        from app.materials.models import describe_artifact_input
-        from app.materials.errors import (
-            GuideInsufficientError,
-            MaterialConflictError,
-            MaterialCoverageRequiredError,
-            MaterialError,
-            MaterialNotFoundError,
-            MaterialPageLimitError,
-        )
-
         mat_svc = self._material_service_instance()
         if mat_svc is None:
             return ActionOutcome(
@@ -2585,167 +2993,26 @@ class ReviewLoopMixin:
         course_hint = action.parameters.get("course_hint") or ctx.confirmed_course
         output_labels = {"notes": "章节笔记", "quiz": "章节测试", "graph": "知识图谱"}
         selected_str = "、".join(output_labels.get(o, o) for o in outputs)
-        emit("generating_material", f"正在生成《{target_item.material.display_name}》的{selected_str}…")
 
-        try:
-            artifact = await mat_svc.generate_or_get_artifact(
-                target_item.material.id,
-                start_page=int(start_page),
-                end_page=int(end_page),
-                course_hint=str(course_hint) if course_hint else None,
-                outputs=outputs,
-                conversation_id=prepared.conversation_id,
-                progress_callback=lambda _stage, label: emit(
-                    "generating_material",
-                    f"正在{label}：《{target_item.material.display_name}》…",
-                ),
-            )
-        except MaterialCoverageRequiredError as exc:
-            return ActionOutcome(
-                "generate_material_artifact",
-                "clarification",
-                f"《{target_item.material.display_name}》所选范围还有 {len(exc.missing_pages)} 页待识别。"
-                f"点「识别并生成」即可补齐后再生成{selected_str}。",
-                details={
-                    **exc.detail(),
-                    "material_id": target_item.material.id,
-                    "material_title": target_item.material.display_name,
-                    "start_page": int(start_page),
-                    "end_page": int(end_page),
-                    "outputs": outputs,
-                    "course_hint": str(course_hint) if course_hint else None,
-                },
-                needs_user=True,
-            )
-        except (GuideInsufficientError, MaterialPageLimitError) as exc:
-            return ActionOutcome(
-                "generate_material_artifact",
-                "failed",
-                str(exc),
-                details={
-                    "material_id": target_item.material.id,
-                    "material_title": target_item.material.display_name,
-                },
-                error_code=getattr(exc, "code", "MATERIAL_GENERATION_ERROR"),
-                retryable=False,
-                needs_user=True,
-            )
-        except (MaterialConflictError, MaterialNotFoundError) as exc:
-            return ActionOutcome(
-                "generate_material_artifact",
-                "failed",
-                str(exc),
-                details={"material_id": target_item.material.id},
-                error_code=getattr(exc, "code", "MATERIAL_GENERATION_ERROR"),
-                retryable=False,
-            )
-        except MaterialError as exc:
-            return ActionOutcome(
-                "generate_material_artifact",
-                "failed",
-                str(exc),
-                details={"material_id": target_item.material.id},
-                error_code=getattr(exc, "code", "MATERIAL_GENERATION_ERROR"),
-                retryable=True,
-            )
-
-        ctx.recovery["business_saved"] = True
-        ready_parts = []
-        generating_parts = []
-        failed_parts = []
-        for key, label, status in (
-            ("notes", "章节笔记", artifact.notes_status),
-            ("quiz", "章节测试", artifact.quiz_status),
-            ("graph", "知识图谱", artifact.graph_status),
-        ):
-            if key not in outputs:
-                continue
-            if status == "ready":
-                ready_parts.append(label)
-            elif status == "generating" or artifact.status == "generating":
-                generating_parts.append(label)
-            else:
-                failed_parts.append(label)
-
-        page_label = (
-            f"第 {artifact.start_page}–{artifact.end_page} 页"
-            if artifact.start_page != artifact.end_page
-            else f"第 {artifact.start_page} 页"
+        # R005 交付 C：对话触发 PDF 复习产物生成前必须先挂起确认卡，确认后再进入生成或复用流程。
+        page_text = (
+            f"第 {int(start_page)}–{int(end_page)} 页"
+            if int(start_page) != int(end_page)
+            else f"第 {int(start_page)} 页"
         )
-        output_sources = getattr(artifact, "output_sources", {})
-        quiz_source = output_sources.get("quiz")
-        quiz_question_count = quiz_source.question_count if quiz_source else len(artifact.questions)
-        input_coverage = getattr(artifact, "coverage", None)
-        output_coverage = getattr(artifact, "output_coverage", {})
-        partial = bool(input_coverage and input_coverage.partial) or any(
-            output_coverage[key].partial for key in outputs if key in output_coverage
-        )
-        details = {
-            "artifact_id": artifact.id,
-            "material_id": artifact.material_id,
-            "material_title": artifact.title,
-            "start_page": artifact.start_page,
-            "end_page": artifact.end_page,
-            "outputs": outputs,
-            "status": artifact.status,
-            "notes_status": artifact.notes_status,
-            "quiz_status": artifact.quiz_status,
-            "graph_status": artifact.graph_status,
-            "question_count": quiz_question_count,
-            "output_sources": {key: src.model_dump(mode="json") for key, src in output_sources.items()},
-            "reused": bool(artifact.reused),
-            "coverage_warnings": list(artifact.coverage_warnings),
-            "partial_coverage": partial,
-        }
-        workbench_hint = "可在复习工作台查看。" if ready_parts else ""
-        if generating_parts and not failed_parts:
-            progress_hint = ""
-            if prepared.conversation_id:
-                progress_items = [
-                    it
-                    for it in mat_svc.list_conversation_progress(prepared.conversation_id)
-                    if it.material_id == artifact.material_id
-                ]
-                if progress_items:
-                    progress_hint = f"当前进度：{progress_items[0].stage_label}。"
-            msg = (
-                f"《{artifact.title}》（{page_label}）"
-                + (f"已完成{'、'.join(ready_parts)}；" if ready_parts else "")
-                + f"{'、'.join(generating_parts)}正在生成中。{progress_hint}"
-                + "请稍候查看进度，无需重复发起。"
-                + workbench_hint
-            )
-            return ActionOutcome(
-                "generate_material_artifact",
-                "success",
-                msg,
-                details={**details, "in_progress_outputs": generating_parts},
-            )
-        if failed_parts:
-            msg = (
-                f"《{artifact.title}》（{page_label}）"
-                + (f"已完成{'、'.join(ready_parts)}；" if ready_parts else "")
-                + f"{'、'.join(failed_parts)}生成未完成：{artifact.error_message or '可重试未完成部分。'}"
-                + (" 资料仍有缺页。" if input_coverage and input_coverage.missing_pages and ready_parts else "")
-                + workbench_hint
-            )
-            return ActionOutcome(
-                "generate_material_artifact",
-                "failed",
-                msg,
-                details={**details, "retryable": True},
-                error_code=artifact.error_code or "GENERATE_FAILED",
-                retryable=True,
-            )
-        reuse_hint = "（已复用既有成果）" if artifact.reused else ""
-        msg = f"已为你生成《{artifact.title}》（{page_label}）的{'、'.join(ready_parts)}{reuse_hint}。"
-        msg += describe_artifact_input(
-            input_coverage, quiz_question_count=quiz_question_count if "quiz" in outputs else None
-        )
-        msg += workbench_hint
         return ActionOutcome(
             "generate_material_artifact",
-            "success",
-            msg,
-            details=details,
+            "clarification",
+            f"请先在下方确认卡核对《{target_item.material.display_name}》的页码范围（{page_text}）与产物（{selected_str}），确认后再开始生成或复用。",
+            details={
+                "pending_confirmation": True,
+                "material_id": target_item.material.id,
+                "material_title": target_item.material.display_name,
+                "start_page": int(start_page),
+                "end_page": int(end_page),
+                "outputs": outputs,
+                "course_hint": str(course_hint) if course_hint else None,
+                "remedies": ["ask_user"],
+            },
+            needs_user=True,
         )

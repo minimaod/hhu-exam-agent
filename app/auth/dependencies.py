@@ -48,6 +48,16 @@ def require_user(request: Request) -> User:
     return user
 
 
+def require_admin(request: Request) -> User:
+    """管理员身份校验：普通已登录用户返回 403。"""
+
+    user = require_user(request)
+    config = get_auth_config(request)
+    if not config.is_admin(user_id=user.id, username=user.username):
+        raise HTTPException(status_code=403, detail="仅管理员可访问诊断接口。")
+    return user
+
+
 def require_public_csrf(request: Request) -> None:
     """注册/登录没有会话，但仍拒绝没有安全头的写请求。"""
 

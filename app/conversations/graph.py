@@ -16,8 +16,11 @@
 
 from __future__ import annotations
 
+import inspect
 import json
-from collections.abc import AsyncIterator
+import re
+import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
@@ -28,6 +31,7 @@ from app.config import DeepSeekSettings
 from app.conversations.prompts import TOOLING_SYSTEM_PROMPT
 from app.conversations.protocol import ActionPlan, ActionStatus, ActionType
 from app.conversations.reply import chunk_finish_reason, chunk_text
+from app.conversations.tool_policy import available_tool_names
 from app.conversations.tool_projection import model_payload
 from app.conversations.tools import (
     ToolRejection,
@@ -270,10 +274,14 @@ class SchedulerAgent:
         *,
         model: Any | None = None,
         http_async_client: Any | None = None,
+        dynamic_tools: bool = True,
+        on_direct_delta: Callable[[str], None] | None = None,
     ) -> None:
         self._settings = settings
         self._model = model
         self._http_async_client = http_async_client
+        self._dynamic_tools = dynamic_tools
+        self._on_direct_delta = on_direct_delta
         self._messages: list[Any] | None = None
         # 本轮第一条消息在 _messages 里的下标；之前的都是跨轮历史。
         self._turn_start: int = 1
@@ -281,6 +289,18 @@ class SchedulerAgent:
         self._ignored_finalize_call_ids: set[str] = set()
         self.last_chunk: Any = None
         self.last_finish_reason: str | None = None
+        self.direct_reply_text: str | None = None
+        self.direct_streamed: bool = False
+        self.last_tool_names: list[str] = []
+
+    @property
+    def dynamic_tools(self) -> bool:
+        return self._dynamic_tools
+
+    def set_direct_delta_handler(
+        self, handler: Callable[[str], None] | None
+    ) -> None:
+        self._on_direct_delta = handler
 
     def ignore_tool_calls_for_finalize(self, call_ids: set[str] | list[str]) -> None:
         """从面向用户的终局回复输入中剔除本轮未请求的被拒误调用。"""
@@ -439,6 +459,7 @@ class SchedulerAgent:
         has_attachments: bool = False,
         observations: list[dict[str, Any]] | None = None,
         iteration: int = 1,
+        allowed_tools: frozenset[str] | set[str] | None = None,
     ) -> ScheduleDecision:
         # 纯图片输入没有文字可判断意图：当前练习可作答/待补充时是作答，
         # 否则才是新题或补充题目。不能一律当成 explain_problem，否则会把
@@ -464,10 +485,11 @@ class SchedulerAgent:
 
         model = self._model or build_chat_model(
             self._settings,  # type: ignore[arg-type]
-            max_tokens=900,
-            timeout=25.0,
+            max_tokens=1600 if iteration == 1 and self._on_direct_delta is not None else 900,
+            timeout=35.0 if iteration == 1 and self._on_direct_delta is not None else 25.0,
             json_mode=False,
             http_async_client=self._http_async_client,
+            stream_usage=bool(iteration == 1 and self._on_direct_delta is not None),
         )
 
         if self._messages is None:
@@ -515,9 +537,9 @@ class SchedulerAgent:
             if recent_turns_summary:
                 context_parts.append(f"最近对话摘要：\n{recent_turns_summary}")
             context_text = "\n".join(context_parts) if context_parts else "（当前无特殊上下文）"
+            # R005 稳定前缀：系统指令纯静态不变，历史在前，动态工作区与记忆置于末尾用户消息中。
             self._messages = [{"role": "system", "content": TOOLING_SYSTEM_PROMPT}]
             if history:
-                # 历史消息只进决策模型；正文模型不读它们，保持“决策/正文分离”。
                 self._messages.extend(history)
             self._turn_start = len(self._messages)
             self._messages.append(
@@ -526,13 +548,57 @@ class SchedulerAgent:
                     "content": (
                         f"【当前业务上下文】：\n{context_text}\n\n"
                         f"【学生本轮发言】：\n{query}\n\n"
-                        "请决定下一步调用哪些工具；如果本轮不需要任何工具，就不要调用。"
+                        "请决定下一步调用哪些工具；若为纯学科概念/公式答疑且无需系统工具，请直接写出完整、清晰的回答。"
                     ),
                 }
             )
 
-        bound = model.bind_tools(openai_tools()) if hasattr(model, "bind_tools") else model
+        effective_allowed = allowed_tools if self._dynamic_tools else None
+        tool_defs = openai_tools(allowed_names=effective_allowed)
+        self.last_tool_names = [item["function"]["name"] for item in tool_defs]
+        pure_concept = (
+            iteration == 1
+            and not has_attachments
+            and not active_exercise_statement
+            and not active_problem_text
+            and not material_context
+            and not history
+            and not recent_turns_summary
+            and not observations
+            and self._is_pure_concept_query(query)
+        )
+        bound = (
+            model
+            if (pure_concept and self._on_direct_delta is not None and hasattr(model, "astream"))
+            else (model.bind_tools(tool_defs) if hasattr(model, "bind_tools") else model)
+        )
+        started_mono = time.monotonic()
         try:
+            if (
+                iteration == 1
+                and not has_attachments
+                and self._on_direct_delta is not None
+                and hasattr(bound, "astream")
+                and (pure_concept or self._model is None)
+            ):
+                if pure_concept:
+                    response, streamed = await self._stream_pure_concept_direct(bound)
+                else:
+                    response, streamed = await self._invoke_or_stream_direct(bound)
+                latency_ms = int((time.monotonic() - started_mono) * 1000)
+                log_usage(
+                    "scheduler_direct" if streamed else "scheduler_tools",
+                    response,
+                    latency_ms=latency_ms,
+                )
+                decision = self._decision_from_response(
+                    response, confirmed_course, iteration
+                )
+                if streamed and decision.finished and decision.assistant_reply:
+                    self.direct_reply_text = decision.assistant_reply
+                    self.direct_streamed = True
+                return decision
+
             response = await bound.ainvoke(self._messages)
         except Exception as exc:
             if isinstance(exc, QueryError):
@@ -542,8 +608,110 @@ class SchedulerAgent:
                 raise mapped from exc
             raise QueryError("MODEL_UNAVAILABLE", "会话调度服务暂时不可用，请稍后重试。") from exc
 
-        log_usage("scheduler_tools", response)
-        return self._decision_from_response(response, confirmed_course, iteration)
+        latency_ms = int((time.monotonic() - started_mono) * 1000)
+        log_usage("scheduler_tools", response, latency_ms=latency_ms)
+        decision = self._decision_from_response(response, confirmed_course, iteration)
+        if (
+            iteration == 1
+            and decision.finished
+            and not decision.actions
+            and not decision.rejected
+            and decision.assistant_reply
+        ):
+            self.direct_reply_text = decision.assistant_reply
+        return decision
+
+    @staticmethod
+    def _is_pure_concept_query(query: str) -> bool:
+        """零模型调用的保守纯概念答疑判定。
+
+        仅在明确询问学科概念/定义/原理/区别且不含任何工具动作信号时返回 True，
+        允许跳过工具绑定并逐块实时流式直出，既保证首字立即到达又不破坏工具门禁。
+        """
+
+        text = (query or "").strip()
+        if not text or len(text) > 120:
+            return False
+        tool_signals = (
+            "真题",
+            "试卷",
+            "卷子",
+            "来一道",
+            "出一道",
+            "找一道",
+            "练习",
+            "错题",
+            "记忆",
+            "PDF",
+            "pdf",
+            "讲义",
+            "资料",
+            "上传",
+            "第",
+            "答案",
+            "这道题",
+            "刚才那道",
+            "上一题",
+            "换一题",
+            "生成",
+            "笔记",
+            "图谱",
+            "删除",
+            "纠正",
+            "保存",
+            "复习计划",
+            "下载",
+        )
+        if any(sig in text for sig in tool_signals):
+            return False
+        if re.search(r"我|你|这|那|刚|上次|之前|前面|提交|作答|推导过程|根据|结合|查找|搜索|检索|再|顺便", text):
+            return False
+        subject = r"[A-Za-z0-9一-龥· ]{2,32}"
+        return bool(re.fullmatch(
+            rf"(?:什么是{subject}|(?:请)?(?:解释一下|解释下|如何理解|怎么理解){subject}|"
+            rf"{subject}(?:的定义是什么|是什么|有什么区别|的几何意义|的物理意义|是什么意思))[？?。]?",
+            text,
+        ))
+
+    async def _stream_pure_concept_direct(self, model: Any) -> tuple[Any, bool]:
+        """纯概念答疑免工具实时流式直出：收到首段立即推送给前端。"""
+
+        aggregated: Any = None
+        emitted = False
+        async for chunk in model.astream(self._messages):
+            aggregated = chunk if aggregated is None else aggregated + chunk
+            piece = chunk_text(chunk)
+            if piece and self._on_direct_delta is not None:
+                self._on_direct_delta(piece)
+                emitted = True
+        return aggregated, emitted
+
+    async def _invoke_or_stream_direct(self, bound: Any) -> tuple[Any, bool]:
+        """首轮流式探测：必须完整确认整段流无 tool_calls 后才推送正文。
+
+        防止模型“先输出正文、流尾再发 tool_calls”导致决策文字提前泄露给学生，
+        以及避免后续进入 finalize_stream 时出现 message_delta seq 重置冲突。
+        """
+
+        aggregated: Any = None
+        collected_pieces: list[str] = []
+        saw_tool_calls = False
+        async for chunk in bound.astream(self._messages):
+            aggregated = chunk if aggregated is None else aggregated + chunk
+            if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                saw_tool_calls = True
+                collected_pieces.clear()
+                continue
+            if saw_tool_calls:
+                continue
+            piece = chunk_text(chunk)
+            if piece:
+                collected_pieces.append(piece)
+        if not saw_tool_calls and collected_pieces and self._on_direct_delta is not None:
+            for piece in collected_pieces:
+                self._on_direct_delta(piece)
+            return aggregated, True
+        return aggregated, False
 
     # ------------------------------------------------------------------
     # 响应解析
@@ -747,8 +915,7 @@ class DynamicReviewGraph:
             return {"rounds": rounds, "pending": [], "last_rejected": 0}
 
         try:
-            decision: ScheduleDecision = await self._scheduler.plan(
-                state["query"],
+            plan_kwargs: dict[str, Any] = dict(
                 confirmed_course=state.get("confirmed_course"),
                 active_problem_text=state.get("active_problem_text"),
                 active_problem_status=state.get("active_problem_status"),
@@ -767,6 +934,15 @@ class DynamicReviewGraph:
                 has_attachments=bool(state.get("has_attachments")),
                 observations=list(state.get("observations") or []),
                 iteration=rounds,
+            )
+            plan_sig = inspect.signature(self._scheduler.plan)
+            if "allowed_tools" in plan_sig.parameters and getattr(
+                self._scheduler, "dynamic_tools", False
+            ):
+                plan_kwargs["allowed_tools"] = available_tool_names(dict(state))
+            decision: ScheduleDecision = await self._scheduler.plan(
+                state["query"],
+                **plan_kwargs,
             )
         except Exception as exc:
             # 第一次决策失败说明本轮无法开始；重决策失败则保留已执行结果，
@@ -887,6 +1063,15 @@ class DynamicReviewGraph:
             (item.get("details") or {}).get("waiting_user") for item in observations
         ):
             # 程序已经要求“等学生回答”，不再自行继续。
+            return "respond"
+        if (
+            not state.get("pending")
+            and observations
+            and observations[-1].get("action") == "search_questions"
+            and observations[-1].get("status") == "success"
+            and (observations[-1].get("details") or {}).get("single_card_fastpath") is True
+        ):
+            # R005：纯单题取卡且已确认恰好返回 1 张有效真题卡，跳过二次调度（1 次模型调用出卡）。
             return "respond"
         if int(state.get("rounds", 0)) < self._max_rounds:
             # 工具批次执行完就回到决策：模型可以根据真实结果决定下一步，

@@ -340,6 +340,18 @@ class ConversationService(
         ]
         materials = self._list_conversation_materials_safe(conversation_id)
 
+        pending_actions: list[Any] = []
+        if self._repository.owner_id:
+            with suppress(Exception):
+                from app.conversations.pending_actions import PendingActionService
+
+                pending_actions = [
+                    item.model_dump(mode="json")
+                    for item in PendingActionService(
+                        self._repository.db_path
+                    ).list_for_conversation(self._repository.owner_id, conversation_id)
+                ]
+
         return ConversationDetail(
             conversation=conversation,
             turns=turns,
@@ -350,6 +362,7 @@ class ConversationService(
             record=record_ref,
             records_by_root=records_by_root,
             materials=materials,
+            pending_actions=pending_actions,
         )
 
     def _material_service_instance(self) -> Any | None:

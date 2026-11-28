@@ -28,7 +28,20 @@ PUBLIC_ROUTES = {
     ("POST", "/api/auth/login"),
 }
 
-PRIVATE_ROUTES = {
+ADMIN_ROUTES = {
+    ("GET", "/api/admin/traces"),
+    ("GET", "/api/admin/metrics"),
+    ("GET", "/api/admin/traces/{conversation_id}/{request_id}"),
+    ("POST", "/api/admin/traces/{conversation_id}/{request_id}/bad-case"),
+    ("POST", "/api/admin/traces/{conversation_id}/{request_id}/export-eval"),
+}
+CONFIRMATION_ROUTES = {
+    ("GET", "/api/conversations/{conversation_id}/pending-actions"),
+    ("POST", "/api/conversations/{conversation_id}/pending-actions/{action_id}/confirm"),
+    ("POST", "/api/conversations/{conversation_id}/pending-actions/{action_id}/cancel"),
+    ("POST", "/api/conversations/{conversation_id}/turns/{request_id}/client-metrics"),
+}
+PRIVATE_ROUTES = ADMIN_ROUTES | CONFIRMATION_ROUTES | {
     ("GET", "/api/me"),
     ("POST", "/api/auth/logout"),
     ("POST", "/api/query"),
@@ -102,7 +115,7 @@ PRIVATE_ROUTES = {
 ALL_ROUTES = PUBLIC_ROUTES | PRIVATE_ROUTES
 
 # 每条私有路由必须在下面三类用例之一中真正执行；仅登记不算。
-OWNED_ROUTES = {
+OWNED_ROUTES = CONFIRMATION_ROUTES | {
     ("GET", "/api/conversations/{conversation_id}"),
     ("POST", "/api/conversations/{conversation_id}/turns"),
     ("POST", "/api/conversations/{conversation_id}/turns/{request_id}/reply"),
@@ -178,7 +191,7 @@ SESSION_ROUTES = {
 
 
 def test_private_routes_are_bound_to_cases() -> None:
-    assert set(PRIVATE_ROUTES) == OWNED_ROUTES | COLLECTION_ROUTES | SESSION_ROUTES
+    assert set(PRIVATE_ROUTES) == OWNED_ROUTES | COLLECTION_ROUTES | SESSION_ROUTES | ADMIN_ROUTES
     assert not (OWNED_ROUTES & COLLECTION_ROUTES)
     assert not (OWNED_ROUTES & SESSION_ROUTES)
     assert not (COLLECTION_ROUTES & SESSION_ROUTES)
@@ -231,6 +244,7 @@ def test_private_routes_require_login(anon_client: TestClient) -> None:
         if "/{request_id}" in path:
             path = path.replace("{request_id}", "11111111-1111-4111-8111-111111111111")
         path = path.replace("{conversation_id}", "11111111-1111-4111-8111-111111111111")
+        path = path.replace("{action_id}", "11111111-1111-4111-8111-111111111111")
         path = path.replace("{exercise_id}", "11111111-1111-4111-8111-111111111111")
         path = path.replace("{attachment_id}", "11111111-1111-4111-8111-111111111111")
         path = path.replace("{record_id}", "11111111-1111-4111-8111-111111111111")
@@ -424,6 +438,13 @@ def test_a_b_isolation_on_owned_routes(
         assert upload.status_code == 201, upload.text
         attachment = upload.json()["id"]
 
+        from app.conversations.pending_actions import PendingActionService
+        from app.tracing.repository import TraceRepository
+        card = PendingActionService(db).create(owner_id=a_user["id"], conversation_id=a_conversation,
+                                               turn_request_id=a_req, action_type="select_question",
+                                               title="选题", consequence="选中指定题目")
+        traces = TraceRepository(db)
+        traces.create_recorder(owner_id=a_user["id"], conversation_id=a_conversation, request_id=a_req)
         snapshot = owner_snapshot(db, a_user["id"])
         probes = [
             (("GET", "/api/conversations/{conversation_id}"), "GET", f"/api/conversations/{a_conversation}", None),
@@ -444,6 +465,16 @@ def test_a_b_isolation_on_owned_routes(
             (("DELETE", "/api/learning-memory/{kind}/{source_id}"), "DELETE", f"/api/learning-memory/exercise/{world['exercise']}", None),
         ]
         executed: set[tuple[str, str]] = set()
+        for method, template in CONFIRMATION_ROUTES:
+            path = template.format(conversation_id=a_conversation, request_id=a_req, action_id=card.id)
+            body = {"idempotency_key": "second-account"} if path.endswith("/confirm") else (
+                {"first_delta_ms": 999} if path.endswith("/client-metrics") else None
+            )
+            probes.append(((method, template), method, path, body))
+        for method, template in ADMIN_ROUTES:
+            path = template.format(conversation_id=a_conversation, request_id=a_req)
+            body = {"is_bad_case": True} if path.endswith("/bad-case") else None
+            assert b.request(method, path, headers=TEST_CSRF_HEADERS, json=body).status_code == 403
         for route_key, method, path, body in probes:
             executed.add(route_key)
             response = b.request(

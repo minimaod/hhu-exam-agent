@@ -10,6 +10,7 @@ import {
 import ConversationList from "./ConversationList";
 import ConversationMaterialPanel from "./ConversationMaterialPanel";
 import ConversationTurn from "./ConversationTurn";
+import { type ExecutionStep } from "./TurnSteps";
 import { type ExerciseDraftImage } from "./ExerciseCard";
 import ReviewWorkbench from "./ReviewWorkbench";
 import ReviewWorkbenchAsk from "./ReviewWorkbenchAsk";
@@ -40,12 +41,15 @@ import {
   type OutputKind,
 } from "../lib/materialsApi";
 import {
+  cancelPendingAction,
+  confirmPendingAction,
   ConversationsApiError,
   createConversation,
   createRequestId,
   getConversation,
   listConversations,
   regenerateTurnReply,
+  reportClientMetrics,
   revealExerciseSolution,
   stopConversationMaterialTurn,
   streamTurn,
@@ -266,6 +270,7 @@ export default function ConversationWorkspace({
   // mode 只由历史卡片上的明确对象操作（纠正/补充/新题）设置。
   const [mode, setMode] = useState<ComposerMode>("auto");
   const [streamDraft, setStreamDraft] = useState<StreamDraft | null>(null);
+  const [stepsByTurn, setStepsByTurn] = useState<Record<string, ExecutionStep[]>>({});
   const [regeneratingReplyId, setRegeneratingReplyId] = useState<string | null>(null);
   const [files, setFiles] = useState<PendingFile[]>([]);
   const [sourcePaperId, setSourcePaperId] = useState("");
@@ -1045,6 +1050,32 @@ export default function ConversationWorkspace({
       scrollToBottom("auto");
       let paperQueryActive = false;
       let triggeredMaterialProgress = false;
+      const submittedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+      let firstProgressMs: number | null = null;
+      let firstDeltaMs: number | null = null;
+      let metricsReported = false;
+      const measureFirstRender = () => {
+        if (metricsReported || firstDeltaMs !== null) return;
+        firstDeltaMs = -1;
+        const afterPaint = () => {
+          if (!isCurrentOperation(conversationId, sequence)) return;
+          const turn = document.querySelector(`[data-turn-request-id="${requestId}"] .turn-assistant`);
+          const content = turn?.querySelector(".assistant-prose, article, .lesson-sheet, [data-testid='pending-action-card']");
+          if (!content?.textContent?.trim()) {
+            firstDeltaMs = null;
+            return;
+          }
+          metricsReported = true;
+          const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+          firstDeltaMs = Math.max(0, Math.round(now - submittedAt));
+          void reportClientMetrics(conversationId, requestId, { firstProgressMs, firstDeltaMs });
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => requestAnimationFrame(afterPaint));
+        } else {
+          queueMicrotask(afterPaint);
+        }
+      };
       updateLive({
         requestId,
         stage: "starting",
@@ -1144,6 +1175,29 @@ export default function ConversationWorkspace({
             if (event.stage === "retrieving") {
               paperQueryActive = true;
             }
+            if (firstProgressMs === null) {
+              const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+              firstProgressMs = Math.max(0, Math.round(now - submittedAt));
+            }
+            setStepsByTurn((prev) => {
+              const list = (prev[requestId] ?? []).map((item) =>
+                item.status === "running" ? { ...item, status: "done" as const } : item,
+              );
+              const stepId = event.step_id || `${event.stage}-${list.length + 1}`;
+              const nextStep: ExecutionStep = {
+                id: stepId,
+                stage: event.stage,
+                message: event.message,
+                status: event.status ?? "running",
+                detail: event.detail ?? null,
+              };
+              const idx = list.findIndex((item) => item.id === stepId);
+              const updated =
+                idx >= 0
+                  ? [...list.slice(0, idx), nextStep, ...list.slice(idx + 1)]
+                  : [...list, nextStep];
+              return { ...prev, [requestId]: updated };
+            });
             updateLive({
               requestId,
               stage: event.stage,
@@ -1156,6 +1210,7 @@ export default function ConversationWorkspace({
             if (!isCurrentOperation(conversationId, sequence)) {
               return;
             }
+            const shouldMeasureFirstRender = firstDeltaMs === null && Boolean(event.delta);
             setStreamDraft((current) => {
               if (current && current.requestId !== requestId) {
                 return current;
@@ -1166,6 +1221,7 @@ export default function ConversationWorkspace({
                 paperQueryActive,
               };
             });
+            if (shouldMeasureFirstRender) measureFirstRender();
           },
         });
 
@@ -1189,6 +1245,17 @@ export default function ConversationWorkspace({
             turns: [...current.detail.turns.filter((turn) => turn.request_id !== requestId), confirmedTurn],
           } }
           : current);
+        measureFirstRender();
+        setStepsByTurn((prev) => {
+          const list = prev[requestId];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [requestId]: list.map((item) =>
+              item.status === "running" ? { ...item, status: "done" as const } : item,
+            ),
+          };
+        });
         setStreamDraft(null);
         updateLive(null);
         setNotice(null);
@@ -3035,6 +3102,28 @@ export default function ConversationWorkspace({
                             key={turn.request_id}
                             turn={turn}
                             liveProgress={turn.request_id === live?.requestId ? live.message : undefined}
+                            executionSteps={stepsByTurn[turn.request_id]}
+                            pendingActions={(detailState.detail.pending_actions ?? []).filter(
+                              (pa) => pa.turn_request_id === turn.request_id,
+                            )}
+                            onConfirmPendingAction={async (actionId, overrides) => {
+                              const cid = detailState.detail.conversation.id;
+                              try {
+                                await confirmPendingAction(cid, actionId, overrides, actionId);
+                              } catch (error) {
+                                if (error instanceof ConversationsApiError && error.status === 409) {
+                                  await loadDetail(cid, { preserveOnError: true });
+                                  throw new Error("确认未完成。请查看卡片状态，如资料缺页可调整缺页处理方式后重试。");
+                                }
+                                throw error;
+                              }
+                              await loadDetail(cid, { preserveOnError: true });
+                            }}
+                            onCancelPendingAction={async (actionId) => {
+                              const cid = detailState.detail.conversation.id;
+                              await cancelPendingAction(cid, actionId);
+                              await loadDetail(cid, { preserveOnError: true });
+                            }}
                             unsavedDraft={turn.request_id === draftTurn?.requestId && !!showDraftTurn}
                             questionOwners={questionPresentation.owners}
                             questionSnapshots={questionPresentation.snapshots}

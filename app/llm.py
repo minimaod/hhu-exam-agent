@@ -121,23 +121,28 @@ def map_provider_error(
     return None
 
 
-def log_usage(arg1: Any, arg2: Any = None) -> None:
+def log_usage(arg1: Any, arg2: Any = None, *, latency_ms: int | None = None) -> None:
     """记录模型调用 token 用量；支持 log_usage(response) 与 log_usage("action", response)。"""
+    from app.tracing.context import current_trace_recorder, extract_token_usage
+
     if arg2 is not None:
         action, response = str(arg1), arg2
     else:
         action, response = "default", arg1
-    metadata = getattr(response, "response_metadata", None) or {}
-    usage = getattr(response, "usage_metadata", None)
-    if not usage:
+    record = extract_token_usage(response)
+    recorder = current_trace_recorder()
+    if recorder is not None:
+        recorder.record_llm_call(action, record, latency_ms=latency_ms)
+    if not record.usage_reported:
         return
     logger.info(
-        "deepseek usage action=%s model=%s input_tokens=%s output_tokens=%s total_tokens=%s",
+        "deepseek usage action=%s model=%s input_tokens=%s output_tokens=%s cache_hit=%s cache_miss=%s",
         action,
-        metadata.get("model_name") or metadata.get("model") or "unknown",
-        usage.get("input_tokens"),
-        usage.get("output_tokens"),
-        usage.get("total_tokens"),
+        record.model or "unknown",
+        record.input_tokens,
+        record.output_tokens,
+        record.cache_hit_tokens,
+        record.cache_miss_tokens,
     )
 
 

@@ -6,6 +6,7 @@ export type AuthUser = {
   id: string;
   username: string;
   created_at: string;
+  is_admin?: boolean;
 };
 
 export class AuthApiError extends Error {

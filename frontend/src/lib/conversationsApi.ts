@@ -14,6 +14,7 @@ import {
 } from "./queryApi.ts";
 import { createSseParser } from "./sseParser.ts";
 import type { ConversationMaterialItem } from "./materialsApi.ts";
+import type { PendingActionView } from "../components/PendingActionCard";
 import { apiFetch } from "./apiFetch.ts";
 import {
   parseQuotaFailure,
@@ -435,6 +436,7 @@ export type ConversationDetail = {
   record: RecordRef | null;
   records_by_root?: Record<string, RecordRef>;
   materials?: ConversationMaterialItem[];
+  pending_actions?: PendingActionView[];
 };
 
 export type TurnProgressEvent = {
@@ -443,6 +445,9 @@ export type TurnProgressEvent = {
   request_id: string;
   stage: TurnStage;
   message: string;
+  step_id?: string | null;
+  status?: "running" | "done" | "failed";
+  detail?: string | null;
 };
 
 /**
@@ -1356,12 +1361,20 @@ export function parseTurnEvent(
     if (!isTurnStage(payload.stage) || typeof payload.message !== "string") {
       throw new ConversationsApiError("后端返回的进度事件格式不符合约定。");
     }
+    const rawStatus = payload.status;
+    const status =
+      rawStatus === "running" || rawStatus === "done" || rawStatus === "failed"
+        ? rawStatus
+        : undefined;
     return {
       type: "progress",
       conversation_id: conversationId,
       request_id: requestId,
       stage: payload.stage,
       message: payload.message,
+      step_id: typeof payload.step_id === "string" ? payload.step_id : undefined,
+      status,
+      detail: typeof payload.detail === "string" ? payload.detail : undefined,
     };
   }
 
@@ -1881,4 +1894,73 @@ export async function revealExerciseSolution(
     throw new ConversationsApiError("后端返回的练习解答格式不符合约定。");
   }
   return payload;
+}
+
+export async function reportClientMetrics(
+  conversationId: string,
+  requestId: string,
+  metrics: { firstProgressMs?: number | null; firstDeltaMs?: number | null },
+): Promise<void> {
+  try {
+    await apiFetch(
+      `${CONVERSATIONS_PATH}/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(requestId)}/client-metrics`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          first_progress_ms: metrics.firstProgressMs ?? null,
+          first_delta_ms: metrics.firstDeltaMs ?? null,
+        }),
+        cache: "no-store",
+      },
+    );
+  } catch {
+    // 客户端延迟上报失败不阻断学习流程。
+  }
+}
+
+export async function confirmPendingAction(
+  conversationId: string,
+  actionId: string,
+  overrides: Record<string, unknown>,
+  idempotencyKey?: string,
+): Promise<{ action: PendingActionView; replayed: boolean; message: string }> {
+  const response = await apiFetch(
+    `${CONVERSATIONS_PATH}/${encodeURIComponent(conversationId)}/pending-actions/${encodeURIComponent(actionId)}/confirm`,
+    {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        idempotency_key: idempotencyKey || createRequestId(),
+        overrides,
+      }),
+      cache: "no-store",
+    },
+  );
+  await ensureOk(response);
+  return (await readJson(response, "待确认动作执行结果")) as {
+    action: PendingActionView;
+    replayed: boolean;
+    message: string;
+  };
+}
+
+export async function cancelPendingAction(
+  conversationId: string,
+  actionId: string,
+): Promise<{ action: PendingActionView; replayed: boolean; message: string }> {
+  const response = await apiFetch(
+    `${CONVERSATIONS_PATH}/${encodeURIComponent(conversationId)}/pending-actions/${encodeURIComponent(actionId)}/cancel`,
+    {
+      method: "POST",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    },
+  );
+  await ensureOk(response);
+  return (await readJson(response, "取消待确认动作")) as {
+    action: PendingActionView;
+    replayed: boolean;
+    message: string;
+  };
 }

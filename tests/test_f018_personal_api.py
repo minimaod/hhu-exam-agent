@@ -454,13 +454,13 @@ def test_v12_to_v13_migration_preserves_usage_and_turns(tmp_path: Path) -> None:
         conn.close()
 
     report = migrate_database(db_path, backup_dir=tmp_path / "backups")
-    assert report.version == 13
+    assert report.version == schema.SCHEMA_VERSION
     assert report.already_migrated is False
     assert report.conversations == 1
 
     with sqlite3.connect(db_path) as check:
         check.row_factory = sqlite3.Row
-        assert check.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert check.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
         usage_row = check.execute("SELECT kind, billing_source FROM model_usage_events").fetchone()
         assert usage_row["kind"] == "model_request"
         assert usage_row["billing_source"] == "platform"
@@ -835,7 +835,7 @@ def test_v12_backup_migrate_and_restore_drill(tmp_path: Path) -> None:
         conn.close()
 
     report = migrate_database(db_path, backup_dir=tmp_path / "backups")
-    assert report.version == 13
+    assert report.version == schema.SCHEMA_VERSION
     assert report.backup_path is not None and report.backup_path.is_file()
 
     # 恢复到迁移前的 v12 备份并核对完整性与版本

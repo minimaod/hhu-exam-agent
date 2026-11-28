@@ -195,6 +195,8 @@ class SearchQuestionsArgs(_Strict):
     # 学生说“换一道/再来一道”：排除上一轮已经展示的题。
     exclude_previous: bool = False
     defer_answer: bool = False
+    # R005：学生单纯要一道题、无额外提示/追问时，找到单题后可直接结束并出卡。
+    return_card_only: bool = False
 
     @model_validator(mode="after")
     def _one_page_target(self) -> "SearchQuestionsArgs":
@@ -544,6 +546,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "defer_answer": {
                     "type": "boolean",
                     "description": "学生明确要求先自己做、暂不看答案时为 true",
+                },
+                "return_card_only": {
+                    "type": "boolean",
+                    "description": "学生只是单纯要一道题（如“来一道不定积分”）且没有附带提示、讲解或追问时为 true，找到单题后直接出卡结束",
                 },
             },
             required=("course",),
@@ -1064,8 +1070,13 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
 ACTION_TO_TOOL: dict[str, str] = {spec.action: spec.name for spec in TOOL_SPECS}
 
 
-def openai_tools() -> list[dict[str, Any]]:
-    """转成 bind_tools/OpenAI function-calling 需要的工具定义。"""
+def openai_tools(
+    *, allowed_names: frozenset[str] | set[str] | None = None
+) -> list[dict[str, Any]]:
+    """转成 bind_tools/OpenAI function-calling 需要的工具定义。
+
+    按 TOOL_SPECS 固定顺序输出，保证同组工具定义前缀稳定可复用。
+    """
 
     return [
         {
@@ -1077,6 +1088,7 @@ def openai_tools() -> list[dict[str, Any]]:
             },
         }
         for spec in TOOL_SPECS
+        if allowed_names is None or spec.name in allowed_names
     ]
 
 

@@ -363,7 +363,12 @@ async def test_unqualified_number_checks_whole_paper_after_single_type_page(
 
     assert result.business_status == "needs_input"
     assert "题型" in result.assistant_message
-    assert result.question_results == []
+    if action == "select_question":
+        assert {(item.question_type, item.number_label) for item in result.question_results} == {
+            ("fill", "5"), ("choice", "5"),
+        }
+    else:
+        assert result.question_results == []
     assert repository.get_active_question(cid) is None
     assert repository.get_active_problem(cid) is None
     assert tutor.explain_calls == []

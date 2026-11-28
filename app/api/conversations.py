@@ -65,12 +65,22 @@ from app.memory.service import LearningMemoryService
 from app.papers.service import PaperService, get_paper_service
 from app.querying.llm import DeepSeekUnderstanding
 from app.querying.service import SSE_HEADERS, QueryService
+from app.questions.errors import QuestionError
 from app.questions.models import QuestionCard
 from app.questions.runtime import QuestionRuntime
 from app.sse import encode_sse_event
 from app.streaming import ClosingStreamingResponse, DISCONNECT_POLL_SECONDS
+from app.conversations.pending_actions import (
+    PendingActionActionResponse,
+    PendingActionConfirmRequest,
+    PendingActionError,
+    PendingActionService,
+    PendingActionView,
+    memory_target_version,
+)
 from app.tutoring.llm import DeepSeekTutor
 from app.tutoring.models import Source
+from app.tracing.models import ClientMetricsRequest
 
 router = APIRouter(tags=["conversations"])
 logger = logging.getLogger(__name__)
@@ -1029,6 +1039,268 @@ def get_conversation_delete_impact(
     return _material_service(request, user).get_conversation_delete_impact(
         str(conversation_id)
     )
+
+
+@router.get(
+    "/conversations/{conversation_id}/pending-actions",
+    response_model=list[PendingActionView],
+    summary="列出会话中的待确认动作（支持刷新恢复）",
+)
+def list_pending_actions(
+    conversation_id: UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+) -> list[PendingActionView]:
+    store = getattr(request.app.state, "conversation_store", None)
+    db_path = getattr(store, "db_path", None)
+    if db_path is None or getattr(store, "error", None) is not None:
+        raise HTTPException(status_code=503, detail="本地学习数据暂时不可用。")
+    if ConversationRepository(db_path, owner_id=user.id).get_conversation(str(conversation_id)) is None:
+        raise HTTPException(status_code=404, detail="会话不存在。")
+    return PendingActionService(db_path).list_for_conversation(
+        user.id, str(conversation_id)
+    )
+
+
+@router.post(
+    "/conversations/{conversation_id}/pending-actions/{action_id}/confirm",
+    response_model=PendingActionActionResponse,
+    summary="幂等确认待确认动作（重验归属、版本与修改参数）",
+)
+async def confirm_pending_action(
+    conversation_id: UUID,
+    action_id: UUID,
+    payload: PendingActionConfirmRequest,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+    state: Annotated[
+        ConversationServiceState,
+        Depends(get_conversation_service_state),
+    ],
+) -> PendingActionActionResponse:
+    service = require_service(state)
+    db_path = service._repository.db_path
+    pa_svc = PendingActionService(db_path)
+
+    verified_card: QuestionCard | None = None
+
+    def _question_source(view: PendingActionView, params: dict) -> str:
+        option = next((item for item in view.options if item.id == params["question_id"]), None)
+        return str((option.meta if option else {}).get("source_request_id") or view.defaults.get("source_request_id") or "")
+
+    def _check_version(view: PendingActionView, params: dict) -> bool:
+        nonlocal verified_card
+        if view.action_type == "select_question":
+            source = _question_source(view, params)
+            try:
+                verified_card = service._resolve_question_card(str(conversation_id), source, str(params["question_id"]))
+            except QuestionError as exc:
+                if exc.status_code == 503:
+                    raise PendingActionError(503, exc.code, exc.message) from exc
+                return False
+            return True
+        if not view.target_version:
+            return False
+        if view.action_type == "material_generate" and params.get("material_id"):
+            mat_svc = _material_service(request, user)
+            try:
+                items = mat_svc.list_conversation_materials(str(conversation_id))
+                matched = next(
+                    (it for it in items if it.material.id == params["material_id"]),
+                    None,
+                )
+                if matched is None:
+                    return False
+                current_ver = f"{matched.material.id}:{matched.material.page_count}:{matched.material.file_sha256}"
+                if view.options:
+                    matched_opt = next((opt for opt in view.options if opt.id == params["material_id"]), None)
+                    expected_ver = (
+                        str(matched_opt.meta.get("target_version") or "")
+                        if matched_opt is not None
+                        else ""
+                    )
+                    if expected_ver:
+                        return current_ver == expected_ver
+                    return False
+                return current_ver == view.target_version
+            except (KeyError, ValueError):
+                return False
+        if view.action_type == "memory_mutate":
+            from app.memory.models import parse_entry_id
+
+            entry_id = str(params.get("entry_id") or "")
+            if view.target_ref and view.target_ref != entry_id and not view.options:
+                return False
+            parsed = parse_entry_id(entry_id)
+            if parsed is None:
+                return False
+            mem_svc = LearningMemoryService(db_path, owner_id=user.id)
+            entry = mem_svc._entry_view(entry_id)
+            option = next((item for item in view.options if item.id == entry_id), None)
+            return bool(entry and option and memory_target_version(entry) == option.meta.get("target_version"))
+        return True
+
+    async def _execute(view: PendingActionView, params: dict) -> dict:
+        if view.action_type == "memory_mutate":
+            from app.conversations.errors import (
+                MemoryCorrectionUnsupportedError,
+                MemoryEntryNotFoundError,
+            )
+            from app.memory.models import MemoryCorrectionRequest, parse_entry_id
+
+            mem_svc = LearningMemoryService(db_path, owner_id=user.id)
+            op = str(params.get("operation") or view.defaults.get("operation") or "delete")
+            entry_id = str(params["entry_id"])
+            parsed = parse_entry_id(entry_id)
+            if parsed is None:
+                raise PendingActionError(422, "INVALID_ENTRY_ID", "学习记忆条目标识格式无效。")
+            kind, source_id = parsed
+            try:
+                if op == "correct":
+                    req_model = MemoryCorrectionRequest(
+                        course=params.get("course"),
+                        knowledge_point=params.get("knowledge_point"),
+                        note=params.get("note"),
+                    )
+                    updated = mem_svc.correct(kind, source_id, req_model)
+                    return {
+                        "operation": "correct",
+                        "entry_id": entry_id,
+                        "message": f"已纠正学习记忆条目 {entry_id}。",
+                        "entry": updated.model_dump(mode="json") if hasattr(updated, "model_dump") else {},
+                    }
+                mem_svc.delete(kind, source_id, reason=params.get("reason"))
+                return {
+                    "operation": "delete",
+                    "entry_id": entry_id,
+                    "message": f"已从学习记忆和复习建议中移除条目 {entry_id}（原会话记录保留）。",
+                }
+            except MemoryEntryNotFoundError as exc:
+                raise PendingActionError(404, "MEMORY_ENTRY_NOT_FOUND", str(exc)) from exc
+            except MemoryCorrectionUnsupportedError as exc:
+                raise PendingActionError(422, "MEMORY_CORRECTION_UNSUPPORTED", str(exc)) from exc
+
+        if view.action_type == "material_generate":
+            mat_svc = _material_service(request, user)
+            material_id = str(params.get("material_id") or view.target_ref or "")
+            try:
+                artifact = await mat_svc.generate_or_get_artifact(
+                    material_id,
+                    start_page=int(params.get("start_page") or 1),
+                    end_page=int(params.get("end_page") or 1),
+                    course_hint=params.get("course_hint"),
+                    outputs=list(params.get("outputs") or ["notes"]),
+                    conversation_id=str(conversation_id),
+                    coverage_mode=params.get("coverage_mode", "full"),
+                )
+            except MaterialCoverageRequiredError as exc:
+                raise HTTPException(status_code=409, detail=exc.detail()) from exc
+            if artifact.status == "generating":
+                raise PendingActionError(409, "MATERIAL_IN_PROGRESS", "资料正在生成，请稍后重试以查看成果。")
+            outputs = list(params.get("outputs") or ["notes"])
+            receipt_turn = service.record_material_artifact_turn(str(conversation_id), artifact=artifact, outputs=outputs)
+            ready = all(getattr(artifact, f"{kind}_status", None) == "ready" for kind in outputs)
+            message = "复习成果已就绪" if ready else "部分或全部产物未完成，可在成果卡查看详情并重试"
+            return {
+                "artifact_id": artifact.id,
+                "material_id": artifact.material_id,
+                "request_id": receipt_turn,
+                "start_page": artifact.start_page,
+                "end_page": artifact.end_page,
+                "status": artifact.status,
+                "outputs": outputs,
+                "reused": bool(artifact.reused),
+                "message": f"《{artifact.title}》第 {artifact.start_page}–{artifact.end_page} 页：{message}。",
+            }
+
+        if view.action_type == "select_question":
+            qid = str(params["question_id"])
+            source = _question_source(view, params)
+            if verified_card is None or verified_card.question_id != qid:
+                raise PendingActionError(409, "QUESTION_TARGET_CHANGED", "题目已变化，请重新选择。")
+            selected_card = verified_card.model_copy(update={"selected": True})
+            selection = service._select_question_card(str(conversation_id), view.id, source, selected_card)
+            return {
+                "question_id": selected_card.question_id,
+                "selection_id": selection.id,
+                "question": selected_card.model_dump(mode="json"),
+                "message": f"已为你选中第 {selected_card.number_label} 题，可以直接作答或点击讲解。",
+            }
+
+        raise PendingActionError(422, "UNSUPPORTED_ACTION", "不支持的待确认动作类型。")
+
+    try:
+        return await pa_svc.confirm(
+            owner_id=user.id,
+            conversation_id=str(conversation_id),
+            action_id=str(action_id),
+            idempotency_key=payload.idempotency_key,
+            overrides=payload.overrides,
+            version_checker=_check_version,
+            executor=_execute,
+        )
+    except PendingActionError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.post(
+    "/conversations/{conversation_id}/pending-actions/{action_id}/cancel",
+    response_model=PendingActionActionResponse,
+    summary="取消待确认动作（取消后旧卡不可执行）",
+)
+def cancel_pending_action(
+    conversation_id: UUID,
+    action_id: UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+) -> PendingActionActionResponse:
+    store = getattr(request.app.state, "conversation_store", None)
+    db_path = getattr(store, "db_path", None)
+    if db_path is None or getattr(store, "error", None) is not None:
+        raise HTTPException(status_code=503, detail="本地学习数据暂时不可用。")
+    try:
+        return PendingActionService(db_path).cancel(
+            owner_id=user.id,
+            conversation_id=str(conversation_id),
+            action_id=str(action_id),
+        )
+    except PendingActionError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.post(
+    "/conversations/{conversation_id}/turns/{request_id}/client-metrics",
+    status_code=204,
+    summary="上报浏览器侧首进度与首字渲染延迟（R005 轻量 Trace）",
+)
+def report_client_metrics(
+    conversation_id: UUID,
+    request_id: UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+    payload: "ClientMetricsRequest",
+) -> Response:
+    from app.tracing.repository import TraceRepository
+
+    store = getattr(request.app.state, "conversation_store", None)
+    db_path = getattr(store, "db_path", None)
+    if db_path is not None and getattr(store, "error", None) is None:
+        updated = TraceRepository(db_path).update_client_metrics(
+            owner_id=user.id,
+            conversation_id=str(conversation_id),
+            request_id=str(request_id),
+            first_progress_ms=payload.first_progress_ms,
+            first_delta_ms=payload.first_delta_ms,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="轮次诊断记录不存在。")
+    return Response(status_code=204)
 
 
 @router.delete(

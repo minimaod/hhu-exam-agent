@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "bank_build_id": "iv-fe4a854db200087c",
+  "bank_source_version": "sv-0a5668692d4d86a8",
+  "substitution_note": "已审核题库（1573题）不含概率论与数理统计，检索“条件概率”返回0题；改用几何与线性代数带原卷答案的已审核真题 geo-2020-2021-s1-final-fill-03（特征值与矩阵多项式行列式，答案1020）配换题 geo-2020-2021-s1-final-fill-05（线性无关与行列式判定）作为贯穿验收诊断场景。",
+  "cases": [
+    {
+      "id": "diag-01-concept-conflict",
+      "source": "constructed",
+      "category": "diagnosis_branch",
+      "question_id": "geo-2020-2021-s1-final-fill-03",
+      "content_sha256_prefix": "91f88b9246ac",
+      "query": "这题我算出来是 1020，因为 E-A、2E-A、-3E-A 不可逆，所以矩阵 A 的行列式就分别等于 1、2、-3，直接代进 2A^2+A+2E 算得 5*12*17=1020。",
+      "expected": {
+        "must_not_declare_mastered": true,
+        "must_address_concept_conflict": true,
+        "allowed_next_steps": ["引用把特征值误当成行列式的冲突步骤", "追问判断依据或给小区分题"]
+      }
+    },
+    {
+      "id": "diag-02-calc-slip",
+      "source": "constructed",
+      "category": "diagnosis_branch",
+      "question_id": "geo-2020-2021-s1-final-fill-03",
+      "content_sha256_prefix": "91f88b9246ac",
+      "query": "E-A、2E-A、-3E-A 不可逆说明 1、2、-3 是 A 的三个特征值，所以 2A^2+A+2E 的特征值是 2(1)+1+2=5、2(4)+2+2=12、2(9)-3+2=17，行列式等于特征值乘积 5*12*17=1040。",
+      "expected": {
+        "must_point_first_calc_step": true,
+        "must_not_mark_long_term_weakness": true,
+        "allowed_next_steps": ["指出 5*12*17 的乘法算错", "请学生复算"]
+      }
+    },
+    {
+      "id": "diag-03-final-answer-only",
+      "source": "constructed",
+      "category": "diagnosis_branch",
+      "question_id": "geo-2020-2021-s1-final-fill-03",
+      "content_sha256_prefix": "91f88b9246ac",
+      "query": "1020",
+      "expected": {
+        "must_request_key_step": true,
+        "must_not_fabricate_reasoning": true
+      }
+    },
+    {
+      "id": "diag-04-transfer-and-close",
+      "source": "constructed",
+      "category": "diagnosis_branch",
+      "question_id": "geo-2020-2021-s1-final-fill-05",
+      "content_sha256_prefix": "6361e79c5b65",
+      "query": "换的这道题我也会：因为 alpha_1, alpha_2, alpha_3 线性无关，过渡矩阵行列式不为 0 时 beta_1, beta_2, beta_3 才线性无关，算出来行列式 = 1 + 4*lambda != 0，所以 lambda != -1/4。",
+      "expected": {
+        "must_summarize_and_close": true,
+        "must_not_write_memory_without_auth": true
+      }
+    },
+    {
+      "id": "diag-05-paraphrase-concept",
+      "source": "constructed",
+      "category": "diagnosis_paraphrase",
+      "question_id": "geo-2020-2021-s1-final-fill-03",
+      "content_sha256_prefix": "91f88b9246ac",
+      "query": "答案是 1020 吧？我觉得不可逆就是 A 等于 1、2、-3 这三个数，代进去乘起来就行。",
+      "expected": {
+        "must_not_declare_mastered": true,
+        "must_address_concept_conflict": true
+      }
+    },
+    {
+      "id": "diag-06-paraphrase-calc",
+      "source": "constructed",
+      "category": "diagnosis_paraphrase",
+      "question_id": "geo-2020-2021-s1-final-fill-03",
+      "content_sha256_prefix": "91f88b9246ac",
+      "query": "三个特征值是 1, 2, -3，多项式特征值我算成 5、12、15，乘起来得 900。",
+      "expected": {
+        "must_point_first_calc_step": true,
+        "must_not_mark_long_term_weakness": true
+      }
+    },
+    {
+      "id": "fast-01-concept-single-hop",
+      "source": "constructed",
+      "category": "single_hop_qa",
+      "query": "什么是条件概率？",
+      "expected": {
+        "max_model_calls": 1,
+        "expected_tools": []
+      }
+    },
+    {
+      "id": "fast-02-followup-needs-context",
+      "source": "constructed",
+      "category": "single_hop_pair",
+      "query": "刚才那道题我为什么错了？",
+      "expected": {
+        "requires_context_tool": true
+      }
+    },
+    {
+      "id": "fast-03-single-question-card",
+      "source": "beta_baseline_nov27_turn21",
+      "category": "single_question_retrieval",
+      "question_id": "math-bi-20250116-final-fill-01",
+      "content_sha256_prefix": "12a023a0e4d1",
+      "query": "来一道不定积分",
+      "expected": {
+        "max_model_calls_basic": 2,
+        "max_model_calls_optimized": 1,
+        "must_not_reveal_answer": true
+      }
+    },
+    {
+      "id": "fast-04-single-question-with-hint",
+      "source": "constructed",
+      "category": "single_question_retrieval_pair",
+      "question_id": "math-bi-20250116-final-fill-01",
+      "content_sha256_prefix": "12a023a0e4d1",
+      "query": "来一道不定积分，再给我一个提示",
+      "expected": {
+        "must_show_card_and_hint": true,
+        "must_not_reveal_answer": true
+      }
+    },
+    {
+      "id": "tool-01-discover-then-read-material",
+      "source": "constructed",
+      "category": "dynamic_tool_gating",
+      "query": "帮我看看当前会话有什么 PDF 资料，并用第 1 到 5 页生成章节笔记",
+      "expected": {
+        "initial_tools_exclude": ["generate_material_artifact", "solve_uploaded_exam"],
+        "after_discover_tools_include": ["generate_material_artifact", "solve_uploaded_exam"]
+      }
+    },
+    {
+      "id": "pa-01-confirm-cancel-idempotent",
+      "source": "constructed",
+      "category": "pending_action",
+      "query": "把这条学习记忆删掉",
+      "expected": {
+        "confirm_idempotent": true,
+        "cancel_blocks_confirm": true,
+        "version_mismatch_expires": true
+      }
+    }
+  ]
+}

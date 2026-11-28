@@ -397,7 +397,7 @@ def test_post_commit_check_reports_committed_v8(
     db = tmp_path / "study.sqlite3"
     build_v6(db)
     monkeypatch.setattr(
-        "app.auth.migrate._assert_v13",
+        "app.auth.migrate._assert_v14",
         lambda path: (_ for _ in ()).throw(ConversationStorageError("注入检查失败")),
     )
     with pytest.raises(MigrationCommittedCheckError):

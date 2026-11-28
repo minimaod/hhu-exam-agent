@@ -371,6 +371,7 @@ class ConversationDetail(BaseModel):
     record: RecordRef | None = None
     records_by_root: dict[str, RecordRef] = Field(default_factory=dict)
     materials: list[Any] = Field(default_factory=list)
+    pending_actions: list[Any] = Field(default_factory=list)
 
 
 class TurnProgressEvent(BaseModel):
@@ -379,6 +380,10 @@ class TurnProgressEvent(BaseModel):
     request_id: str
     stage: TurnStage
     message: str
+    # R005：可选步骤元数据，用于前端可折叠执行步骤条，向后兼容旧客户端。
+    step_id: str | None = None
+    status: Literal["running", "done", "failed"] = "running"
+    detail: str | None = None
 
 
 class TurnMessageDeltaEvent(BaseModel):

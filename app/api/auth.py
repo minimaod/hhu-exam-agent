@@ -47,10 +47,21 @@ class UserView(BaseModel):
     id: str
     username: str
     created_at: str
+    is_admin: bool = False
 
 
-def _view(user: User) -> UserView:
-    return UserView(id=user.id, username=user.username, created_at=user.created_at)
+def _view(user: User, config: AuthConfigState | None = None) -> UserView:
+    is_admin = (
+        config.is_admin(user_id=user.id, username=user.username)
+        if config is not None
+        else False
+    )
+    return UserView(
+        id=user.id,
+        username=user.username,
+        created_at=user.created_at,
+        is_admin=is_admin,
+    )
 
 
 def _set_cookie(
@@ -104,7 +115,7 @@ def register(
         session.token,
         max_age=config.session_ttl_days * 24 * 3600,
     )
-    return _view(user)
+    return _view(user, config)
 
 
 @router.post(
@@ -136,7 +147,7 @@ def login(
         session.token,
         max_age=config.session_ttl_days * 24 * 3600,
     )
-    return _view(user)
+    return _view(user, config)
 
 
 @router.post(
@@ -166,5 +177,8 @@ def logout(
 
 
 @router.get("/me", response_model=UserView, summary="当前登录用户")
-def me(user: Annotated[User, Depends(require_user)]) -> UserView:
-    return _view(user)
+def me(
+    user: Annotated[User, Depends(require_user)],
+    config: Annotated[AuthConfigState, Depends(get_auth_config)],
+) -> UserView:
+    return _view(user, config)

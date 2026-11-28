@@ -4,6 +4,7 @@ import ConversationWorkspace from "./components/ConversationWorkspace";
 import LearningMemory from "./components/LearningMemory";
 import MaterialWorkspace, { type MaterialStudyTarget } from "./components/MaterialWorkspace";
 import MistakeBook from "./components/MistakeBook";
+import AdminDiagnostics from "./components/AdminDiagnostics";
 import PaperCard from "./components/PaperCard";
 import PaperFilters from "./components/PaperFilters";
 import AuthPage, { type AuthMode } from "./auth/AuthPage";
@@ -23,8 +24,8 @@ import {
 } from "./lib/papersApi";
 import type { DownloadState, DownloadStates } from "./lib/display";
 
-type View = "conversations" | "materials" | "memory" | "mistakes" | "papers";
-type PrivateView = Exclude<View, "papers">;
+type View = "conversations" | "materials" | "memory" | "mistakes" | "papers" | "admin";
+type PrivateView = Exclude<View, "papers" | "admin">;
 
 const GUEST_ENTRY_KEY = "hhu-exam-review.guest-entry";
 const PRIVATE_VIEW_PROMPTS: Record<PrivateView, string> = {
@@ -273,7 +274,10 @@ function AppShell() {
   const handleNav = useCallback(
     (key: View) => {
       closeDrawer();
-      if (key !== "papers" && !user) {
+      if (key === "admin" && !user?.is_admin) {
+        return;
+      }
+      if (key !== "papers" && key !== "admin" && !user) {
         setGuestTarget(key);
         return;
       }
@@ -575,6 +579,19 @@ function AppShell() {
               {counts[key] !== undefined && <span className="rail-count" aria-hidden="true">{counts[key]}</span>}
             </button>
           ))}
+          {user?.is_admin && (
+            <button
+              type="button"
+              onClick={() => {
+                setView("admin");
+                setDrawerOpen(false);
+              }}
+              aria-current={currentView === "admin" ? "page" : undefined}
+              data-testid="nav-admin-diagnostics"
+            >
+              <span>诊断台</span>
+            </button>
+          )}
         </nav>
 
         <div className="rail-history" ref={setHistoryHost} />
@@ -686,6 +703,11 @@ function AppShell() {
                   onCountChange={reportMistakes}
                   onOpenConversation={openConversationFromMemory}
                 />
+              </div>
+            )}
+            {view === "admin" && user?.is_admin && (
+              <div className="stage-scroll">
+                <AdminDiagnostics />
               </div>
             )}
             {view === "papers" && (

@@ -769,8 +769,21 @@ def test_multi_pdf_clarification_explicit_target_and_deletion_boundaries(
         gen_row = next(
             r for r in res_ok["composite_results"] if r.get("action") == "generate_material_artifact"
         )
-        assert gen_row["status"] == "success"
-        assert gen_row["details"]["material_id"] == mid2
+        assert gen_row["status"] == "clarification" and calls == []
+        card = next(pa for pa in c_a.get(f"/api/conversations/{cid1}").json()["pending_actions"]
+                    if pa["turn_request_id"] == res_ok["request_id"])
+        endpoint = f"/api/conversations/{cid1}/pending-actions/{card['id']}/confirm"
+        params = {"idempotency_key": "confirm-pdf-2", "overrides": {}}
+        assert c_b.post(endpoint, headers=headers, json=params).status_code == 404
+        confirmed = c_a.post(endpoint, headers=headers, json=params)
+        assert confirmed.status_code == 200, confirmed.text
+        receipt = confirmed.json()["action"]["result"]
+        assert receipt["material_id"] == mid2 and receipt["outputs"] == ["notes"]
+        replay = c_a.post(endpoint, headers=headers, json=params).json()
+        assert replay["replayed"] and replay["action"]["result"] == receipt
+        turns = c_a.get(f"/api/conversations/{cid1}").json()["turns"]
+        assert turns[-1]["request_id"] == receipt["request_id"]
+        assert turns[-1]["composite_results"][0]["details"]["artifact_id"] == receipt["artifact_id"]
         assert calls == ["skeleton", "notes", "notes_review"]
 
         # 2. 移除当前会话关联（不删原 PDF 与成果，也不删普通会话消息）
@@ -1251,10 +1264,17 @@ def test_full_coverage_required_from_chat_and_api_until_recognition_finishes(
         events = [json.loads(line[6:]) for line in chat.text.splitlines() if line.startswith("data: ")]
         outcome = next(row for row in events[-1]["composite_results"] if row["action"] == "generate_material_artifact")
         assert outcome["status"] == "clarification"
-        assert outcome["details"]["code"] == "MATERIAL_COVERAGE_REQUIRED"
-        assert outcome["details"]["missing_pages"] == list(range(1, 10))
-        assert outcome["details"]["outputs"] == ["graph"] and "artifact_id" not in outcome["details"]
-        assert "识别并生成" in events[-1]["assistant_message"]
+        assert outcome["details"]["pending_confirmation"] and ocr_calls == [] and generation == []
+        card = next(pa for pa in alice.get(f"/api/conversations/{cid}").json()["pending_actions"]
+                    if pa["turn_request_id"] == events[-1]["request_id"])
+        endpoint = f"/api/conversations/{cid}/pending-actions/{card['id']}/confirm"
+        blocked = alice.post(endpoint, headers=headers, json={"idempotency_key": "coverage", "overrides": {}})
+        assert blocked.status_code == 409, blocked.text
+        issue = blocked.json()["detail"]
+        assert issue["code"] == "MATERIAL_COVERAGE_REQUIRED"
+        assert issue["missing_pages"] == list(range(1, 10))
+        assert "识别并生成" in issue["message"]
+        assert card["defaults"]["outputs"] == ["graph"] and "artifact_id" not in outcome["details"]
 
         normal = f"/api/materials/pdfs/{mid}/artifacts"
         session = f"/api/conversations/{cid}/materials/{mid}/generate"

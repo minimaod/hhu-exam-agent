@@ -37,7 +37,7 @@ from app.conversations.inputs import query_input
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 _STORAGE_MESSAGE = "本地学习数据暂时不可用，请稍后再试。"
 _UPGRADE_MESSAGE = "本地学习数据的结构版本不兼容，请保留原文件并联系维护者。"
@@ -1034,6 +1034,106 @@ _V13_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
     ),
     "personal_material_pages": (
         "ocr_billing_sourceisnullorocr_billing_sourcein('platform','personal')",
+    ),
+}
+
+# v14（R005）：轻量 Trace、事件时间线与 Pending Action 待确认动作表。
+_V14_COLUMNS: dict[str, tuple[str, ...]] = {
+    **_V13_COLUMNS,
+    "turn_traces": (
+        "id",
+        "owner_id",
+        "conversation_id",
+        "request_id",
+        "retry_of_request_id",
+        "attempt_no",
+        "billing_source",
+        "scenario_tag",
+        "status",
+        "failed_stage",
+        "error_code",
+        "model_calls",
+        "input_tokens",
+        "output_tokens",
+        "cache_hit_tokens",
+        "cache_miss_tokens",
+        "first_progress_ms",
+        "first_delta_ms",
+        "total_ms",
+        "is_bad_case",
+        "bad_case_note",
+        "expected_behavior",
+        "started_at",
+        "finished_at",
+    ),
+    "turn_trace_events": (
+        "id",
+        "trace_id",
+        "seq",
+        "event_type",
+        "name",
+        "status",
+        "reason_code",
+        "latency_ms",
+        "usage_json",
+        "public_meta_json",
+        "created_at",
+    ),
+    "pending_actions": (
+        "id",
+        "owner_id",
+        "conversation_id",
+        "turn_request_id",
+        "action_type",
+        "status",
+        "target_ref",
+        "target_version",
+        "payload_json",
+        "editable_fields_json",
+        "result_json",
+        "idempotency_key",
+        "created_at",
+        "resolved_at",
+    ),
+}
+_V14_TABLES = frozenset(_V14_COLUMNS)
+_V14_INDEXES = frozenset(
+    _V13_INDEXES
+    | {
+        "turn_traces_owner_started",
+        "turn_traces_conv_req",
+        "turn_trace_events_trace_seq",
+        "pending_actions_conv_status",
+        "pending_actions_owner_status",
+    }
+)
+_V14_PRIMARY_KEYS: dict[str, tuple[str, ...]] = {
+    **_V13_PRIMARY_KEYS,
+    "turn_traces": ("id",),
+    "turn_trace_events": ("id",),
+    "pending_actions": ("id",),
+}
+_V14_UNIQUE_SETS = {
+    *_V13_UNIQUE_SETS,
+    ("conversation_id", "request_id", "attempt_no"),
+}
+_V14_FOREIGN_KEYS = {
+    *_V13_FOREIGN_KEYS,
+    ("trace_id", "turn_traces", "id"),
+}
+_V14_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
+    **_V13_REQUIRED_CHECKS,
+    "turn_traces": (
+        "statusin('running','completed','failed','interrupted')",
+        "billing_sourceisnullorbilling_sourcein('platform','personal')",
+        "is_bad_casein(0,1)",
+    ),
+    "turn_trace_events": (
+        "event_typein('stage','llm_call','tool_call','pending_action')",
+    ),
+    "pending_actions": (
+        "action_typein('memory_mutate','material_generate','select_question')",
+        "statusin('pending','confirmed','cancelled','expired')",
     ),
 }
 
@@ -2359,6 +2459,120 @@ _V13_ALTER_CONVERSATION_TURNS = (
     *_V13_ALTER_MATERIAL_TABLES,
 )
 
+_TURN_TRACES = """
+CREATE TABLE IF NOT EXISTS turn_traces (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    retry_of_request_id TEXT,
+    attempt_no INTEGER NOT NULL DEFAULT 1,
+    billing_source TEXT
+        CHECK (billing_source IS NULL OR billing_source IN ('platform', 'personal')),
+    scenario_tag TEXT,
+    status TEXT NOT NULL
+        CHECK (status IN ('running', 'completed', 'failed', 'interrupted')),
+    failed_stage TEXT,
+    error_code TEXT,
+    model_calls INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_hit_tokens INTEGER,
+    cache_miss_tokens INTEGER,
+    first_progress_ms INTEGER,
+    first_delta_ms INTEGER,
+    total_ms INTEGER,
+    is_bad_case INTEGER NOT NULL DEFAULT 0 CHECK (is_bad_case IN (0, 1)),
+    bad_case_note TEXT,
+    expected_behavior TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE (conversation_id, request_id, attempt_no)
+)
+"""
+
+_TURN_TRACES_OWNER_STARTED = """
+CREATE INDEX IF NOT EXISTS turn_traces_owner_started
+    ON turn_traces(owner_id, started_at DESC)
+"""
+
+_TURN_TRACES_CONV_REQ = """
+CREATE INDEX IF NOT EXISTS turn_traces_conv_req
+    ON turn_traces(conversation_id, request_id, attempt_no DESC)
+"""
+
+_TURN_TRACE_EVENTS = """
+CREATE TABLE IF NOT EXISTS turn_trace_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id TEXT NOT NULL
+        REFERENCES turn_traces(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    event_type TEXT NOT NULL
+        CHECK (event_type IN ('stage', 'llm_call', 'tool_call', 'pending_action')),
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason_code TEXT,
+    latency_ms INTEGER,
+    usage_json TEXT,
+    public_meta_json TEXT,
+    created_at TEXT NOT NULL
+)
+"""
+
+_TURN_TRACE_EVENTS_TRACE_SEQ = """
+CREATE INDEX IF NOT EXISTS turn_trace_events_trace_seq
+    ON turn_trace_events(trace_id, seq ASC)
+"""
+
+_PENDING_ACTIONS = """
+CREATE TABLE IF NOT EXISTS pending_actions (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    turn_request_id TEXT NOT NULL,
+    action_type TEXT NOT NULL
+        CHECK (action_type IN ('memory_mutate', 'material_generate', 'select_question')),
+    status TEXT NOT NULL
+        CHECK (status IN ('pending', 'confirmed', 'cancelled', 'expired')),
+    target_ref TEXT,
+    target_version TEXT,
+    payload_json TEXT NOT NULL,
+    editable_fields_json TEXT NOT NULL,
+    result_json TEXT,
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+)
+"""
+
+_PENDING_ACTIONS_CONV_STATUS = """
+CREATE INDEX IF NOT EXISTS pending_actions_conv_status
+    ON pending_actions(conversation_id, status, created_at DESC)
+"""
+
+_PENDING_ACTIONS_OWNER_STATUS = """
+CREATE INDEX IF NOT EXISTS pending_actions_owner_status
+    ON pending_actions(owner_id, status, created_at DESC)
+"""
+
+_V14_NEW_STATEMENTS = (
+    _TURN_TRACES,
+    _TURN_TRACES_OWNER_STARTED,
+    _TURN_TRACES_CONV_REQ,
+    _TURN_TRACE_EVENTS,
+    _TURN_TRACE_EVENTS_TRACE_SEQ,
+    _PENDING_ACTIONS,
+    _PENDING_ACTIONS_CONV_STATUS,
+    _PENDING_ACTIONS_OWNER_STATUS,
+)
+
+_CREATE_V14_STATEMENTS = (
+    *_CREATE_V13_STATEMENTS,
+    *_V14_NEW_STATEMENTS,
+)
+
 
 def _v10_migration_statements() -> tuple[str, ...]:
     return _V10_MIGRATION_STATEMENTS
@@ -2406,28 +2620,35 @@ def initialize_database(
 
         if version == 0:
             if not objects:
-                _create_v13(connection)
+                _create_v14(connection)
+                _enable_wal(connection)
+            elif _is_compatible_v14(connection):
+                _adopt_version(connection, SCHEMA_VERSION)
                 _enable_wal(connection)
             elif _is_compatible_v13(connection):
-                _adopt_version(connection, SCHEMA_VERSION)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v12(connection):
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v11(connection):
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v10(connection):
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v9(connection):
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v8(connection):
                 _migrate_v8_to_v9(connection)
@@ -2435,6 +2656,7 @@ def initialize_database(
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v7(connection):
                 _migrate_v7_to_v8(connection)
@@ -2443,6 +2665,7 @@ def initialize_database(
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v6(connection):
                 _migrate_v6_to_v7(connection, _require_owner(migration_owner))
@@ -2452,6 +2675,7 @@ def initialize_database(
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v5(connection):
                 _migrate_v5_to_v6(connection)
@@ -2462,6 +2686,7 @@ def initialize_database(
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v4(connection):
                 _migrate_v4_to_v5(connection)
@@ -2473,6 +2698,7 @@ def initialize_database(
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v3(connection):
                 _migrate_v3_to_v4(connection)
@@ -2485,6 +2711,7 @@ def initialize_database(
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v2(connection):
                 _migrate_v2_to_v3(connection)
@@ -2498,6 +2725,7 @@ def initialize_database(
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             elif _is_compatible_v1(connection):
                 _migrate_v1_to_v2(connection)
@@ -2512,6 +2740,7 @@ def initialize_database(
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
                 _migrate_v12_to_v13(connection)
+                _migrate_v13_to_v14(connection)
                 _enable_wal(connection)
             else:
                 raise ConversationStorageError(_UNKNOWN_MESSAGE)
@@ -2530,6 +2759,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 2:
             if not _is_compatible_v2(connection):
@@ -2545,6 +2775,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 3:
             if not _is_compatible_v3(connection):
@@ -2559,6 +2790,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 4:
             if not _is_compatible_v4(connection):
@@ -2572,6 +2804,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 5:
             if not _is_compatible_v5(connection):
@@ -2584,6 +2817,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 6:
             if not _is_compatible_v6(connection):
@@ -2595,6 +2829,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 7:
             if not _is_compatible_v7(connection):
@@ -2605,6 +2840,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 8:
             if not _is_compatible_v8(connection):
@@ -2614,6 +2850,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 9:
             if not _is_compatible_v9(connection):
@@ -2622,6 +2859,7 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 10:
             if not _is_compatible_v10(connection):
@@ -2629,20 +2867,28 @@ def initialize_database(
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 11:
             if not _is_compatible_v11(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _migrate_v11_to_v12(connection)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == 12:
             if not _is_compatible_v12(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _migrate_v12_to_v13(connection)
+            _migrate_v13_to_v14(connection)
+            _enable_wal(connection)
+        elif version == 13:
+            if not _is_compatible_v13(connection):
+                raise ConversationStorageError(_UPGRADE_MESSAGE)
+            _migrate_v13_to_v14(connection)
             _enable_wal(connection)
         elif version == SCHEMA_VERSION:
-            if not _is_compatible_v13(connection):
+            if not _is_compatible_v14(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _enable_wal(connection)
         else:
@@ -3034,6 +3280,73 @@ def _is_compatible_v12(connection: sqlite3.Connection) -> bool:
             unique_sets=_V12_UNIQUE_SETS,
             foreign_keys=_V12_FOREIGN_KEYS,
             required_checks=_V12_REQUIRED_CHECKS,
+        )
+        and _has_partial_unique_index(
+            connection,
+            table="conversation_turns",
+            name="turns_one_running",
+            column="conversation_id",
+            where="wherestatus='running'",
+        )
+        and _has_partial_unique_index(
+            connection,
+            table="problems",
+            name="problems_one_active",
+            column="conversation_id",
+            where="whereactive=1",
+        )
+        and _has_partial_unique_index(
+            connection,
+            table="question_selections",
+            name="question_selections_one_active",
+            column="conversation_id",
+            where="whereactive=1",
+        )
+    )
+
+
+def _is_compatible_v14(connection: sqlite3.Connection) -> bool:
+    objects = _user_objects(connection)
+    if set(objects) != set(_V14_TABLES) | set(_V14_INDEXES):
+        return False
+    for name in (
+        "turns_one_running",
+        "problems_one_active",
+        "question_selections_one_active",
+        "users_username",
+        "invite_codes_code",
+        "login_sessions_token",
+        "login_sessions_user",
+        "conversations_owner",
+        "model_usage_user_day",
+        "model_usage_site_day",
+        "model_usage_source_day",
+        "user_active_turns_request",
+        "personal_materials_owner",
+        "material_review_guides_owner",
+        "material_guide_items_guide",
+        "material_artifacts_owner",
+        "material_quiz_questions_artifact",
+        "material_quiz_attempts_artifact",
+        "material_graph_notes_artifact",
+        "conversation_materials_conv",
+        "conversation_materials_mat",
+        "turn_traces_owner_started",
+        "turn_traces_conv_req",
+        "turn_trace_events_trace_seq",
+        "pending_actions_conv_status",
+        "pending_actions_owner_status",
+    ):
+        if objects.get(name) != "index":
+            return False
+    return (
+        _check_common(
+            connection,
+            columns=_V14_COLUMNS,
+            primary_keys=_V14_PRIMARY_KEYS,
+            unique_sets=_V14_UNIQUE_SETS,
+            foreign_keys=_V14_FOREIGN_KEYS,
+            required_checks=_V14_REQUIRED_CHECKS,
         )
         and _has_partial_unique_index(
             connection,
@@ -3516,6 +3829,37 @@ def _create_v7(connection: sqlite3.Connection) -> None:
         with suppress(sqlite3.Error):
             connection.rollback()
         raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+
+
+def _create_v14(connection: sqlite3.Connection) -> None:
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for statement in _CREATE_V14_STATEMENTS:
+            connection.execute(statement)
+        for statement in _V13_ALTER_MATERIAL_TABLES:
+            connection.execute(statement)
+        connection.execute("PRAGMA user_version = 14")
+        connection.commit()
+    except sqlite3.Error as exc:
+        with suppress(sqlite3.Error):
+            connection.rollback()
+        raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+
+
+def _migrate_v13_to_v14(connection: sqlite3.Connection) -> None:
+    """升级到 v14：追加轻量 Trace、事件时间线与 Pending Action 待确认表。"""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for statement in _V14_NEW_STATEMENTS:
+            connection.execute(statement)
+        connection.execute("PRAGMA user_version = 14")
+        connection.commit()
+    except sqlite3.Error as exc:
+        with suppress(sqlite3.Error):
+            connection.rollback()
+        logger.warning("本地学习数据库 v13→v14 迁移失败：%s", exc)
+        raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
 
 
 def _create_v13(connection: sqlite3.Connection) -> None:

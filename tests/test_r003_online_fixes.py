@@ -957,7 +957,7 @@ async def test_generating_quiz_returns_ready_notes_and_checks_output_coverage(
 
 @pytest.mark.anyio
 async def test_chat_material_outcome_reports_in_progress_instead_of_failed(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """复审补修 2：会话收到 status='generating' 的已有任务时，应展示正在生成中而非 GENERATE_FAILED。"""
     from app.conversations.graph import ActionPlan
@@ -1005,10 +1005,23 @@ async def test_chat_material_outcome_reports_in_progress_instead_of_failed(
     outcome = await _DummyLoop()._generate_material_artifact_outcome(
         prepared, action, ctx, lambda _s, _m: None  # type: ignore[arg-type]
     )
-    assert outcome.status == "success"
-    assert outcome.error_code is None
-    assert "正在生成中" in outcome.message
-    assert outcome.details.get("status") == "generating"
+    assert outcome.status == "clarification" and outcome.details["pending_confirmation"]
+    from uuid import UUID, uuid4
+    from fastapi import HTTPException
+    from app.api.conversations import confirm_pending_action
+    from app.conversations.pending_actions import PendingActionConfirmRequest, PendingActionService
+    loop = _DummyLoop()
+    loop._repository = ConversationRepository(db_path, owner_id="user-a")
+    prepared.request_id = str(uuid4())
+    loop._maybe_create_pending_action(prepared, action, outcome, ctx)
+    card_id = outcome.details["pending_action_id"]
+    monkeypatch.setattr("app.api.conversations._material_service", lambda *_: svc)
+    with pytest.raises(HTTPException) as running:
+        await confirm_pending_action(UUID(conv_a), UUID(card_id), PendingActionConfirmRequest(idempotency_key="running"),
+                                     None, SimpleNamespace(id="user-a"), SimpleNamespace(service=loop))
+    assert running.value.status_code == 409
+    assert running.value.detail["code"] == "MATERIAL_IN_PROGRESS"
+    assert PendingActionService(db_path).get_for_owner("user-a", conv_a, card_id).status == "pending"
 
 
 @pytest.mark.anyio

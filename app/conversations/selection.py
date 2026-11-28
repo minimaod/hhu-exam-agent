@@ -120,9 +120,22 @@ class SelectionMixin:
             conversation_id, request_id, source_turn, verified
         )
 
+    @staticmethod
+    def _candidate_options(cards: list[QuestionCard], source: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": card.question_id,
+                "label": f"第 {card.number_label} 题（{QUESTION_TYPE_LABELS.get(card.question_type, '题目')}）· {card.source.paper_title}",
+                "description": (card.statement or "")[:80],
+                "meta": {"source_request_id": source},
+            }
+            for card in cards
+        ]
+
     async def _resolve_question_selection(
         self, prepared: ExecuteTurn, ctx: _DynamicContext,
         parameters: dict[str, Any] | None = None, *, use_active: bool = False,
+        options: list[dict[str, Any]] | None = None,
     ) -> tuple[QuestionSelection | None, str | None]:
         """选题与讲解共用：本轮试卷约束 → 题型/题号 → 唯一性 → 来源校验。
 
@@ -216,6 +229,8 @@ class SelectionMixin:
                     return active, None
 
         if len(candidates) > 1:
+            if options is not None and source_turn:
+                options.extend(self._candidate_options(candidates, source_turn))
             return unresolved(self._target_ambiguity(candidates))
 
         # 当前页没有目标，按本轮已解析的卷与题号查找。题型未指定时，
@@ -225,10 +240,16 @@ class SelectionMixin:
             not candidates or wanted_type is None
         )
         if needs_lookup:
+            alternatives: list[QuestionCard] = []
             located, problem = await self._locate_question_by_number(
-                ctx, number, wanted_type, paper_id=paper_id
+                ctx, number, wanted_type, paper_id=paper_id, alternatives=alternatives
             )
             if located is None:
+                if alternatives and options is not None:
+                    ctx.question_results = alternatives
+                    ctx.question_source_turn = prepared.request_id
+                    options.extend(self._candidate_options(alternatives, prepared.request_id))
+                    return None, problem
                 return unresolved(problem)
             try:
                 selection = self._select_located_card(prepared, ctx, located)
@@ -268,11 +289,12 @@ class SelectionMixin:
             return await self._select_by_ref(
                 prepared, ctx, ref.strip(), action.parameters.get("question_type")
             )
-        selection, problem = await self._resolve_question_selection(prepared, ctx, action.parameters)
+        options: list[dict[str, Any]] = []
+        selection, problem = await self._resolve_question_selection(prepared, ctx, action.parameters, options=options)
         if selection is None:
             return self._action_result(prepared, ctx, ActionOutcome(
                 "select_question", "clarification", problem or "请说明要选哪一道题。",
-                needs_user=True,
+                details={"candidate_options": options}, needs_user=True,
             ))
         card = ctx.question_card
         assert card is not None
@@ -313,13 +335,18 @@ class SelectionMixin:
                     return self._action_result(prepared, ctx, ActionOutcome(
                         "select_question", "clarification", "请明确题型或题卡引用。", needs_user=True,
                     ))
+                alternatives: list[QuestionCard] = []
                 unique, problem = await self._locate_question_by_number(
-                    ctx, number, None, paper_id=entry.paper_id,
+                    ctx, number, None, paper_id=entry.paper_id, alternatives=alternatives,
                 )
                 if unique is None or unique.question_id != entry.question_id:
+                    if alternatives:
+                        ctx.question_results = alternatives
+                        ctx.question_source_turn = prepared.request_id
                     return self._action_result(prepared, ctx, ActionOutcome(
                         "select_question", "clarification", problem or "请明确题型或题卡引用。",
-                        {"ref": ref}, needs_user=True, error_code="AMBIGUOUS_TARGET",
+                        {"ref": ref, "candidate_options": self._candidate_options(alternatives, prepared.request_id)},
+                        needs_user=True, error_code="AMBIGUOUS_TARGET",
                     ))
                 question_type = unique.question_type
             # 同一卷同一题号出现在多个题型里，而学生原话没有限定题型：
@@ -388,7 +415,7 @@ class SelectionMixin:
         ctx: _DynamicContext,
         number: int,
         question_type: str | None,
-        *, paper_id: str | None = None,
+        *, paper_id: str | None = None, alternatives: list[QuestionCard] | None = None,
     ) -> tuple[QuestionCard | None, str | None]:
         """按原卷题号在已确定的那份试卷里定位一道题（与当前页无关）。"""
 
@@ -426,6 +453,8 @@ class SelectionMixin:
         if not result.cards:
             return None, f"这份试卷里没有第 {number} 题，请确认题号。"
         if len(result.cards) > 1:
+            if alternatives is not None:
+                alternatives.extend(result.cards)
             kinds = QUESTION_TYPE_LABELS
             types = "、".join(
                 dict.fromkeys(kinds.get(card.question_type, "题目") for card in result.cards)

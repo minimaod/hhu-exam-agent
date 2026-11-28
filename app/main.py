@@ -15,6 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import httpx
 
+from app.api.admin import router as admin_router
 from app.api.attachments import router as attachments_router
 from app.api.auth import router as auth_router
 from app.api.contributions import router as contributions_router
@@ -27,7 +28,7 @@ from app.api.model_settings import router as model_settings_router
 from app.api.papers import router as papers_router
 from app.api.query import router as query_router
 from app.api.usage import router as usage_router
-from app.auth.dependencies import require_user
+from app.auth.dependencies import require_admin, require_user
 from app.auth.service import AuthService, AuthSettings
 from app.config import (
     MaterialConfigState,
@@ -227,6 +228,9 @@ app.include_router(
 )
 app.include_router(
     contributions_router, prefix="/api", dependencies=[Depends(require_user)]
+)
+app.include_router(
+    admin_router, prefix="/api", dependencies=[Depends(require_admin)]
 )
 
 

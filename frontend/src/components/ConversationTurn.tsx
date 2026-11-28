@@ -17,6 +17,8 @@ import ExerciseCard, { type ExerciseDraftImage } from "./ExerciseCard";
 import ExerciseAttemptReceipt from "./ExerciseAttemptReceipt";
 import MathText from "./MathText";
 import ProblemCard from "./ProblemCard";
+import PendingActionCard, { type PendingActionView } from "./PendingActionCard";
+import TurnSteps, { type ExecutionStep } from "./TurnSteps";
 import QuestionCardView, { QuestionResultList, type QuestionAction } from "./QuestionCard";
 import QueryResult from "./QueryResult";
 import { turnBusinessStatus } from "../lib/conversationsApi";
@@ -35,6 +37,10 @@ export type ExerciseRole = "full" | "attempt" | "reference";
 type ConversationTurnProps = {
   turn: StoredTurn;
   liveProgress?: string;
+  executionSteps?: ExecutionStep[];
+  pendingActions?: PendingActionView[];
+  onConfirmPendingAction?: (actionId: string, overrides: Record<string, unknown>) => Promise<void> | void;
+  onCancelPendingAction?: (actionId: string) => Promise<void> | void;
   unsavedDraft?: boolean;
   downloads?: DownloadStates;
   onDownload: (paper: PaperItem) => void;
@@ -210,6 +216,10 @@ function usableSuggestions(
 export default function ConversationTurn({
   turn,
   liveProgress,
+  executionSteps,
+  pendingActions,
+  onConfirmPendingAction,
+  onCancelPendingAction,
   unsavedDraft = false,
   downloads,
   onDownload,
@@ -489,10 +499,28 @@ export default function ConversationTurn({
                 interrupted={unsavedDraft && turn.status === "interrupted"}
               />
             ))}
-          {!assistantText && unsavedDraft && (
+          {executionSteps && executionSteps.length > 0 && (
+            <TurnSteps steps={executionSteps} running={turn.status === "running" && !assistantText} />
+          )}
+
+          {!assistantText && unsavedDraft && (!(executionSteps && executionSteps.length > 0) || turn.status === "interrupted") && (
             <p role="status" className="text-sm text-slate-500">
               {turn.status === "interrupted" ? "回复已中断。" : liveProgress}
             </p>
+          )}
+
+          {pendingActions && pendingActions.length > 0 && onConfirmPendingAction && onCancelPendingAction && (
+            <div className="space-y-2">
+              {pendingActions.map((pa) => (
+                <PendingActionCard
+                  key={pa.id}
+                  action={pa}
+                  busy={busy}
+                  onConfirm={onConfirmPendingAction}
+                  onCancel={onCancelPendingAction}
+                />
+              ))}
+            </div>
           )}
 
           {/* 正文完整性单独提示：业务操作可能已经成功，只是这段话说得不完整 */}

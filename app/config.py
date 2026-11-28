@@ -150,7 +150,15 @@ class AuthConfigState:
     cookie_secure: bool = False
     session_ttl_days: int = DEFAULT_SESSION_TTL_DAYS
     allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
+    admin_owner_ids: frozenset[str] = frozenset()
+    admin_usernames: frozenset[str] = frozenset()
     error: str | None = None
+
+    def is_admin(self, *, user_id: str, username: str) -> bool:
+        if user_id and user_id in self.admin_owner_ids:
+            return True
+        norm = username.strip().lower()
+        return bool(norm and norm in self.admin_usernames)
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -184,10 +192,20 @@ def load_auth_config_state() -> AuthConfigState:
             if origins_raw
             else DEFAULT_ALLOWED_ORIGINS
         )
+        admin_ids_raw = source.get("HHU_ADMIN_OWNER_IDS")
+        admin_owner_ids = frozenset(
+            item.strip() for item in admin_ids_raw.split(",") if item.strip()
+        )
+        admin_users_raw = source.get("HHU_ADMIN_USERNAMES")
+        admin_usernames = frozenset(
+            item.strip().lower() for item in admin_users_raw.split(",") if item.strip()
+        )
         return AuthConfigState(
             cookie_secure=cookie_secure,
             session_ttl_days=ttl,
             allowed_origins=origins,
+            admin_owner_ids=admin_owner_ids,
+            admin_usernames=admin_usernames,
         )
     except (ValueError, QueryConfigError) as exc:
         return AuthConfigState(error=f"登录配置无效：{exc}")
