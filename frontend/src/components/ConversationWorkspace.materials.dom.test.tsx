@@ -504,8 +504,9 @@ test("「资料与成果」找回旧资料引用入当前会话，以及删除�
   fireEvent.click(await screen.findByRole("button", { name: /期末总复习/ }));
   await screen.findByText("静电场讲义.pdf");
 
-  // 1. 打开「资料与成果」找回旧资料并引用到当前会话
-  fireEvent.click(screen.getByRole("button", { name: "资料与成果" }));
+  // 1. 通过输入框「＋」→「从个人资料选择」找回旧资料并引用到当前会话
+  fireEvent.click(screen.getByRole("button", { name: "添加附件" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "从个人资料选择" }));
   await screen.findByText("高数历年笔记.pdf");
   expect(screen.getByText(/第 1–12 页（可回看）/)).toBeTruthy();
 
@@ -586,7 +587,7 @@ test("扫描 PDF 由用户触发识别，可对照原页并按需生成", async 
   expect(tools.closest("details")?.open).toBe(false);
   fireEvent.click(tools);
   const startOcr = await screen.findByRole("button", { name: "识别扫描页" });
-  expect(screen.getByText(/把|发送给 DeepSeek/)).toBeTruthy();
+  expect(screen.getByText(/共 2 页待识别/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "生成知识图谱" })).toBeNull();
   expect(submittedPages).toEqual([]);
 

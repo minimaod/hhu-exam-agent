@@ -10,6 +10,7 @@ SSE 帧交给 FastAPI 输出。参数错误和配置缺失在建立流之前返�
 """
 
 from typing import Annotated
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -22,6 +23,7 @@ from app.papers.service import PaperService, get_paper_service
 from app.querying.llm import DeepSeekUnderstanding
 from app.querying.service import SSE_HEADERS, QueryService
 from app.quota.transport import bind_actor
+from app.streaming import ClosingStreamingResponse
 
 router = APIRouter(tags=["query"])
 
@@ -73,32 +75,72 @@ async def query_papers(
     payload: QueryRequest,
     request: Request,
     config: Annotated[QueryConfigState, Depends(get_query_config)],
+    papers: Annotated[PaperService, Depends(get_paper_service)],
     service: Annotated[QueryService | None, Depends(get_query_service)],
     user: Annotated[User, Depends(require_user)],
 ) -> StreamingResponse:
     """返回 text/event-stream：progress 若干，最后一条 result 或 error。"""
 
-    if config.settings is None or service is None:
-        raise HTTPException(
-            status_code=503,
-            detail=config.error or "自然语言查询尚未配置。",
-        )
+    lease_registry = getattr(request.app.state, "lease_registry", None)
+    task_token = f"query:{uuid.uuid4()}"
+    if lease_registry is not None:
+        lease_registry.acquire_account_task(user.id, task_token)
 
-    usage_config = getattr(request.app.state, "usage_config", None)
-    usage_error = getattr(usage_config, "error", None)
-    if usage_error:
-        raise HTTPException(status_code=503, detail=usage_error)
-    gate = getattr(request.app.state, "usage_gate", None)
-    if gate is not None:
-        gate.ensure_available(user.id)
+    def _release_task() -> None:
+        if lease_registry is not None:
+            lease_registry.release_account_task(user.id, task_token)
+
+    try:
+        billing_source = "platform"
+        active_service = service
+        model_settings = getattr(request.app.state, "model_settings_service", None)
+        if model_settings is not None:
+            resolved = model_settings.resolve_for_user(
+                user.id, platform_config=config
+            )
+            billing_source = resolved.billing_source
+            if billing_source == "personal" or active_service is None:
+                active_service = QueryService(
+                    understand=DeepSeekUnderstanding(
+                        resolved.settings,
+                        http_async_client=getattr(
+                            request.app.state, "model_http_client", None
+                        ),
+                    ),
+                    papers=papers,
+                )
+
+        if active_service is None:
+            raise HTTPException(
+                status_code=503,
+                detail=config.error or "自然语言查询尚未配置。",
+            )
+
+        usage_config = getattr(request.app.state, "usage_config", None)
+        usage_error = getattr(usage_config, "error", None)
+        if usage_error:
+            raise HTTPException(status_code=503, detail=usage_error)
+        gate = getattr(request.app.state, "usage_gate", None)
+        if gate is not None:
+            if billing_source == "personal":
+                gate.ensure_available(user.id, billing_source="personal")
+            else:
+                gate.ensure_available(user.id)
+    except Exception:
+        _release_task()
+        raise
 
     async def encode_stream():
-        with bind_actor(user.id):
-            async for chunk in service.stream(payload.query, request):
-                yield chunk
+        try:
+            with bind_actor(user.id, billing_source=billing_source):
+                async for chunk in active_service.stream(payload.query, request):
+                    yield chunk
+        finally:
+            _release_task()
 
-    return StreamingResponse(
+    return ClosingStreamingResponse(
         encode_stream(),
+        on_close=_release_task,
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )

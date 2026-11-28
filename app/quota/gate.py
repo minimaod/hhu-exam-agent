@@ -40,10 +40,12 @@ class UsageLimits:
     model_requests: int
     site_requests: int
     images: int
+    personal_model_requests: int = 300
+    personal_key_verifications: int = 10
 
 
 class UsageGate:
-    """按登录账号检查并记录用量。"""
+    """按登录账号与计费来源检查并记录用量。"""
 
     def __init__(
         self,
@@ -57,6 +59,14 @@ class UsageGate:
         self._limits = limits
         self._unlimited_owner_id = unlimited_owner_id
         self._now = now_fn or (lambda: datetime.now(timezone.utc))
+
+    @property
+    def personal_model_limit(self) -> int:
+        return self._limits.personal_model_requests
+
+    @property
+    def personal_key_verify_limit(self) -> int:
+        return self._limits.personal_key_verifications
 
     # ------------------------------------------------------------------
     # 连接
@@ -104,26 +114,58 @@ class UsageGate:
     # ------------------------------------------------------------------
     # 模型请求
     # ------------------------------------------------------------------
-    def ensure_available(self, owner_id: str) -> None:
+    def ensure_available(
+        self, owner_id: str, *, billing_source: str = "platform"
+    ) -> None:
         """只读预检；真正的封顶仍由 acquire_model_request 的事务决定。"""
 
+        source = "personal" if billing_source == "personal" else "platform"
         now = self._now()
         connection = self._open()
         try:
-            self._check_model_limits(connection, owner_id, beijing_day(now).isoformat(), now)
+            self._check_model_limits(
+                connection,
+                owner_id,
+                beijing_day(now).isoformat(),
+                now,
+                billing_source=source,
+            )
         except sqlite3.Error as exc:
             raise QuotaStorageError() from exc
         finally:
             connection.close()
 
     def _check_model_limits(
-        self, connection: sqlite3.Connection, owner_id: str, day: str, now: datetime
+        self,
+        connection: sqlite3.Connection,
+        owner_id: str,
+        day: str,
+        now: datetime,
+        *,
+        billing_source: str = "platform",
     ) -> None:
+        if billing_source == "personal":
+            if owner_id == self._unlimited_owner_id:
+                return
+            personal_limit = self._limits.personal_model_requests
+            personal_used = self._count(
+                connection,
+                "owner_id = ? AND usage_date = ? AND billing_source = 'personal'",
+                (owner_id, day),
+            )
+            if personal_used >= personal_limit:
+                raise ModelQuotaExceeded(
+                    "personal", personal_limit, personal_used, next_reset_at(now)
+                )
+            return
+
         if owner_id == self._unlimited_owner_id:
             return
         user_limit = self._user_limit(connection, owner_id, day)
         user_used = self._count(
-            connection, "owner_id = ? AND usage_date = ?", (owner_id, day)
+            connection,
+            "owner_id = ? AND usage_date = ? AND billing_source = 'platform'",
+            (owner_id, day),
         )
         if user_used >= user_limit:
             raise ModelQuotaExceeded("user", user_limit, user_used, next_reset_at(now))
@@ -135,7 +177,9 @@ class UsageGate:
     def _site_count(self, connection: sqlite3.Connection, day: str) -> int:
         owner_id = self._unlimited_owner_id
         return self._count(
-            connection, "usage_date = ? AND (? IS NULL OR owner_id <> ?)", (day, owner_id, owner_id)
+            connection,
+            "usage_date = ? AND billing_source = 'platform' AND (? IS NULL OR owner_id <> ?)",
+            (day, owner_id, owner_id),
         )
 
     @staticmethod
@@ -155,9 +199,11 @@ class UsageGate:
         *,
         conversation_id: str | None = None,
         request_id: str | None = None,
+        billing_source: str = "platform",
     ) -> None:
         """发送前记账。事务失败时停止发送，不返回“放行”。"""
 
+        source = "personal" if billing_source == "personal" else "platform"
         connection = self._open()
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -165,13 +211,15 @@ class UsageGate:
             # 避免用前一天已满的额度拒绝新一天的第一条请求。
             now = self._now()
             day = beijing_day(now).isoformat()
-            self._check_model_limits(connection, owner_id, day, now)
+            self._check_model_limits(
+                connection, owner_id, day, now, billing_source=source
+            )
             connection.execute(
                 """
                 INSERT INTO model_usage_events (
                     owner_id, usage_date, created_at, kind,
-                    conversation_id, request_id
-                ) VALUES (?, ?, ?, 'model_request', ?, ?)
+                    conversation_id, request_id, billing_source
+                ) VALUES (?, ?, ?, 'model_request', ?, ?, ?)
                 """,
                 (
                     owner_id,
@@ -179,10 +227,68 @@ class UsageGate:
                     now.astimezone(timezone.utc).isoformat(),
                     conversation_id,
                     request_id,
+                    source,
                 ),
             )
             connection.commit()
         except (ModelQuotaExceeded, ImageQuotaExceeded):
+            connection.rollback()
+            raise
+        except sqlite3.Error as exc:
+            try:
+                connection.rollback()
+            except sqlite3.Error:
+                pass
+            raise QuotaStorageError() from exc
+        finally:
+            connection.close()
+
+    def personal_key_verify_used_today(self, owner_id: str) -> int:
+        now = self._now()
+        day = beijing_day(now).isoformat()
+        connection = self._open()
+        try:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM model_usage_events "
+                "WHERE kind = 'personal_key_verify' AND owner_id = ? AND usage_date = ?",
+                (owner_id, day),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+        except sqlite3.Error as exc:
+            raise QuotaStorageError() from exc
+        finally:
+            connection.close()
+
+    def acquire_personal_key_verify(self, owner_id: str) -> None:
+        """发送个人 API Key 验证请求前检查每日验证限流并记录。"""
+
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            now = self._now()
+            day = beijing_day(now).isoformat()
+            if owner_id != self._unlimited_owner_id:
+                limit = self._limits.personal_key_verifications
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM model_usage_events "
+                    "WHERE kind = 'personal_key_verify' AND owner_id = ? AND usage_date = ?",
+                    (owner_id, day),
+                ).fetchone()
+                used = int(row[0]) if row is not None else 0
+                if used >= limit:
+                    raise ModelQuotaExceeded(
+                        "personal_key_verify", limit, used, next_reset_at(now)
+                    )
+            connection.execute(
+                """
+                INSERT INTO model_usage_events (
+                    owner_id, usage_date, created_at, kind, billing_source
+                ) VALUES (?, ?, ?, 'personal_key_verify', 'personal')
+                """,
+                (owner_id, day, now.astimezone(timezone.utc).isoformat()),
+            )
+            connection.commit()
+        except ModelQuotaExceeded:
             connection.rollback()
             raise
         except sqlite3.Error as exc:
@@ -234,8 +340,16 @@ class UsageGate:
             unlimited = owner_id == self._unlimited_owner_id
             user_limit = None if unlimited else self._user_limit(connection, owner_id, day)
             image_limit = None if unlimited else self._user_image_limit(connection, owner_id, day)
+            personal_limit = None if unlimited else self._limits.personal_model_requests
             user_used = self._count(
-                connection, "owner_id = ? AND usage_date = ?", (owner_id, day)
+                connection,
+                "owner_id = ? AND usage_date = ? AND billing_source = 'platform'",
+                (owner_id, day),
+            )
+            personal_used = self._count(
+                connection,
+                "owner_id = ? AND usage_date = ? AND billing_source = 'personal'",
+                (owner_id, day),
             )
             site_exhausted = not unlimited and self._site_count(connection, day) >= self._limits.site_requests
             image_row = connection.execute(
@@ -248,17 +362,36 @@ class UsageGate:
                 "SELECT 1 FROM user_active_turns WHERE owner_id = ? LIMIT 1",
                 (owner_id,),
             ).fetchone()
+            settings_row = connection.execute(
+                "SELECT billing_mode, encrypted_api_key FROM user_model_settings WHERE owner_id = ?",
+                (owner_id,),
+            ).fetchone()
         except sqlite3.Error as exc:
             raise QuotaStorageError() from exc
         finally:
             connection.close()
+        billing_mode = (
+            "personal"
+            if settings_row is not None and settings_row["billing_mode"] == "personal"
+            else "platform"
+        )
+        has_personal_key = bool(
+            settings_row is not None and settings_row["encrypted_api_key"]
+        )
         return {
             "date": day,
             "reset_at": next_reset_at(now).isoformat(),
+            "billing_mode": billing_mode,
+            "has_personal_key": has_personal_key,
             "requests": {
                 "limit": user_limit,
                 "used": user_used,
                 "remaining": None if user_limit is None else max(0, user_limit - user_used),
+            },
+            "personal_requests": {
+                "limit": personal_limit,
+                "used": personal_used,
+                "remaining": None if personal_limit is None else max(0, personal_limit - personal_used),
             },
             "site_exhausted": site_exhausted,
             "images": {
@@ -276,11 +409,11 @@ class UsageGate:
         try:
             rows = connection.execute(
                 """
-                SELECT owner_id, kind, COUNT(*) AS used
+                SELECT owner_id, kind, billing_source, COUNT(*) AS used
                 FROM model_usage_events
                 WHERE usage_date = ?
-                GROUP BY owner_id, kind
-                ORDER BY owner_id, kind
+                GROUP BY owner_id, kind, billing_source
+                ORDER BY owner_id, kind, billing_source
                 """,
                 (target,),
             ).fetchall()
@@ -296,12 +429,25 @@ class UsageGate:
         users: dict[str, dict[str, int]] = {}
         for row in rows:
             bucket = users.setdefault(
-                str(row["owner_id"]), {"model_request": 0, "image_upload": 0}
+                str(row["owner_id"]),
+                {
+                    "platform_model_request": 0,
+                    "personal_model_request": 0,
+                    "image_upload": 0,
+                    "personal_key_verify": 0,
+                },
             )
-            bucket[str(row["kind"])] = int(row["used"])
-        total_models = sum(item["model_request"] for item in users.values())
-        unlimited_models = users.get(self._unlimited_owner_id or "", {}).get("model_request", 0)
-        site_models = total_models - unlimited_models
+            kind = str(row["kind"])
+            source = str(row["billing_source"])
+            if kind == "model_request":
+                key = "personal_model_request" if source == "personal" else "platform_model_request"
+                bucket[key] += int(row["used"])
+            elif kind in bucket:
+                bucket[kind] += int(row["used"])
+        total_platform_models = sum(item["platform_model_request"] for item in users.values())
+        total_personal_models = sum(item["personal_model_request"] for item in users.values())
+        unlimited_models = users.get(self._unlimited_owner_id or "", {}).get("platform_model_request", 0)
+        site_models = total_platform_models - unlimited_models
         site_images = sum(item["image_upload"] for item in users.values())
         return {
             "date": target,
@@ -315,12 +461,19 @@ class UsageGate:
                 "unlimited_model_requests": unlimited_models,
                 "images": site_images,
             },
+            "personal": {
+                "model_requests": total_personal_models,
+                "daily_limit": self._limits.personal_model_requests,
+            },
             "users": [
                 {
                     "owner_id": owner_id,
-                    "model_requests": item["model_request"],
+                    "model_requests": item["platform_model_request"],
+                    "personal_model_requests": item["personal_model_request"],
+                    "personal_key_verifications": item["personal_key_verify"],
                     "images": item["image_upload"],
                     "limit": None if owner_id == self._unlimited_owner_id else self._limits.model_requests,
+                    "personal_limit": None if owner_id == self._unlimited_owner_id else self._limits.personal_model_requests,
                     "image_limit": None if owner_id == self._unlimited_owner_id else self._limits.images,
                 }
                 for owner_id, item in sorted(users.items())

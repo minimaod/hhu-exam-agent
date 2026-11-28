@@ -36,6 +36,7 @@ from app.materials.exampass_adapter import (
 )
 from app.materials.pdf_parser import ParsedPage
 from app.querying.errors import QueryError
+from app.quota.errors import QuotaError
 from app.tutoring.prompts import parse_json_object
 
 EXAMPASS_RULE_VERSION = "exampass-v4"
@@ -458,6 +459,8 @@ class DeepSeekExamPassGenerator:
         )
         try:
             response = await model.ainvoke(messages)
+        except QuotaError:
+            raise
         except Exception as exc:
             mapped = map_provider_error(exc)
             if mapped is not None:

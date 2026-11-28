@@ -54,7 +54,7 @@ def test_empty_db_creates_v11_and_accepts_new_question_types(tmp_path: Path) -> 
     conn = _connect(db_path)
     try:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
-        assert schema._is_compatible_v12(conn)
+        assert schema._is_compatible_v13(conn)
         conn.execute(
             "INSERT INTO users (id, username, username_normalized, password_hash, created_at) "
             "VALUES ('u1', 'bob', 'bob', 'hash', '2026-11-18T00:00:00Z')"
@@ -102,7 +102,7 @@ def test_v10_migrates_to_v11_preserving_existing_selections(tmp_path: Path) -> N
     conn = _connect(db_path)
     try:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
-        assert schema._is_compatible_v12(conn)
+        assert schema._is_compatible_v13(conn)
         old = conn.execute(
             "SELECT id, question_id, question_type FROM question_selections WHERE id = 'sel-old'"
         ).fetchone()

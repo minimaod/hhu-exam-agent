@@ -23,12 +23,14 @@ export type QueryKind = "found" | "empty" | "clarification" | "unsupported";
 export type QueryErrorCode =
   | "MODEL_UNAVAILABLE"
   | "MODEL_AUTH_FAILED"
+  | "MODEL_BALANCE_INSUFFICIENT"
   | "MODEL_RATE_LIMITED"
   | "MODEL_TIMEOUT"
   | "MODEL_RESPONSE_INVALID"
   | "CATALOG_UNAVAILABLE"
   | "QUERY_FAILED"
   | "MODEL_QUOTA_EXCEEDED"
+  | "PERSONAL_MODEL_QUOTA_EXCEEDED"
   | "IMAGE_QUOTA_EXCEEDED"
   | "QUOTA_STORAGE_UNAVAILABLE";
 
@@ -106,12 +108,14 @@ function isQueryErrorCode(value: unknown): value is QueryErrorCode {
   return (
     value === "MODEL_UNAVAILABLE" ||
     value === "MODEL_AUTH_FAILED" ||
+    value === "MODEL_BALANCE_INSUFFICIENT" ||
     value === "MODEL_RATE_LIMITED" ||
     value === "MODEL_TIMEOUT" ||
     value === "MODEL_RESPONSE_INVALID" ||
     value === "CATALOG_UNAVAILABLE" ||
     value === "QUERY_FAILED" ||
     value === "MODEL_QUOTA_EXCEEDED" ||
+    value === "PERSONAL_MODEL_QUOTA_EXCEEDED" ||
     value === "IMAGE_QUOTA_EXCEEDED" ||
     value === "QUOTA_STORAGE_UNAVAILABLE"
   );

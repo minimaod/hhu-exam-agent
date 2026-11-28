@@ -77,6 +77,7 @@ from app.conversations.turn_types import (
 )
 from app.images import ATTACHMENTS_ROOT
 from app.mistakes.models import RecordCorrectionEvent
+from app.model_settings.errors import PersonalApiError
 from app.mistakes.service import CorrectionInput, MistakeRecordService
 from app.papers.service import PaperService
 from app.querying.service import QueryService
@@ -145,12 +146,29 @@ class ConversationService(
         usage_error: str | None = None,
         lease_registry: LeaseRegistry | None = None,
         allow_unscoped: bool = False,
+        billing_source: str = "platform",
+        credential_version: int = 0,
+        billing_error: Exception | None = None,
+        model_settings_service: Any | None = None,
+        platform_config: Any | None = None,
+        apply_model_settings: Callable[[Any], None] | None = None,
     ) -> None:
         if repository.owner_id is None and not allow_unscoped:
             raise ConversationStorageError(
                 "缺少用户身份，不能创建业务会话服务。"
             )
         self._repository = repository
+        self._billing_source = "personal" if billing_source == "personal" else "platform"
+        self._credential_version = credential_version
+        self._billing_error = billing_error
+        self._model_settings_service = model_settings_service
+        self._platform_config = platform_config
+        self._apply_model_settings = apply_model_settings
+        self._model_context_frozen = False
+        if hasattr(self._repository, "set_turn_billing"):
+            self._repository.set_turn_billing(
+                self._billing_source, self._credential_version
+            )
         self._make_query = make_query
         self._query_error = query_error
         self._make_tutor = make_tutor
@@ -184,6 +202,80 @@ class ConversationService(
     @property
     def records(self) -> MistakeRecordService | None:
         return self._records
+
+    @property
+    def billing_source(self) -> str:
+        return self._billing_source
+
+    def raise_if_billing_error(self) -> None:
+        if self._billing_error is not None:
+            raise self._billing_error
+
+    def freeze_model_context(self, *, allow_platform_missing: bool = False) -> None:
+        """在已持有账号执行占用的前提下，冻结本次任务的计费来源与凭据快照。"""
+
+        if self._model_context_frozen:
+            return
+        if self._model_settings_service is None or self._repository.owner_id is None:
+            self.raise_if_billing_error()
+            self._model_context_frozen = True
+            return
+        try:
+            resolved = self._model_settings_service.resolve_for_user(
+                self._repository.owner_id,
+                platform_config=self._platform_config,
+            )
+        except ConversationQueryUnavailableError:
+            if not allow_platform_missing:
+                raise
+            # 平台密钥缺失时先允许完成附件/题目归属校验（保持跨账号 404 语义），
+            # 真正需要调用模型时再由 _require_tutor/_require_query 抛 503。
+            self._billing_source = "platform"
+            self._credential_version = 0
+            if self._apply_model_settings is not None:
+                self._apply_model_settings(None)
+            self._make_query = None
+            self._make_tutor = None
+            self._make_router = None
+            self._make_exercise_agent = None
+            self._make_scheduler = None
+            self._make_reply = None
+            self._make_auth_verifier = None
+            self._model_context_frozen = True
+            return
+        self._billing_source = resolved.billing_source
+        self._credential_version = resolved.credential_version
+        if hasattr(self._repository, "set_turn_billing"):
+            self._repository.set_turn_billing(
+                self._billing_source, self._credential_version
+            )
+        if self._apply_model_settings is not None:
+            self._apply_model_settings(resolved.settings)
+        self._model_context_frozen = True
+
+    def _verify_recovery_billing(self, conversation_id: str, origin_request_id: str) -> None:
+        if self._model_settings_service is None or self._repository.owner_id is None:
+            self.raise_if_billing_error()
+            self._model_context_frozen = True
+            return
+        origin_source, origin_ver = self._repository.get_turn_billing(
+            conversation_id, origin_request_id
+        )
+        resolved = self._model_settings_service.verify_recovery_billing(
+            self._repository.owner_id,
+            expected_billing_source=origin_source,
+            expected_credential_version=origin_ver,
+            platform_config=self._platform_config,
+        )
+        self._billing_source = resolved.billing_source
+        self._credential_version = resolved.credential_version
+        if hasattr(self._repository, "set_turn_billing"):
+            self._repository.set_turn_billing(
+                self._billing_source, self._credential_version
+            )
+        if self._apply_model_settings is not None:
+            self._apply_model_settings(resolved.settings)
+        self._model_context_frozen = True
 
     def get_active_problem(self, conversation_id: str) -> ProblemRecord | None:
         return self._repository.get_active_problem(conversation_id)
@@ -489,8 +581,6 @@ class ConversationService(
                     raise ConversationConflictError("回复模型尚未配置。")
                 if self._usage_error:
                     raise ConversationQueryUnavailableError(self._usage_error)
-                if self._quota is not None and owner is not None:
-                    self._quota.ensure_available(owner)
         lease_token = str(uuid.uuid4())
         if owner is not None:
             self._repository.acquire_reply_lease(
@@ -499,16 +589,29 @@ class ConversationService(
         if self._lease_registry is not None:
             self._lease_registry.prepare(lease_token)
             self._lease_registry.mark_started(lease_token, asyncio.current_task())
-        actor_context = (
-            bind_actor(
-                owner,
-                request_id=f"reply:{request_id}",
-                conversation_id=conversation_id,
-            )
-            if owner is not None
-            else nullcontext()
-        )
+            if owner is not None:
+                self._lease_registry.acquire_account_task(owner, lease_token)
         try:
+            if paper_lookup is None and lesson_reply is None:
+                # 取得账号占用后再核对并冻结本次重生成的计费来源与凭据快照。
+                self._verify_recovery_billing(conversation_id, request_id)
+                if self._quota is not None and owner is not None:
+                    if self._billing_source == "personal":
+                        self._quota.ensure_available(
+                            owner, billing_source="personal"
+                        )
+                    else:
+                        self._quota.ensure_available(owner)
+            actor_context = (
+                bind_actor(
+                    owner,
+                    request_id=f"reply:{request_id}",
+                    conversation_id=conversation_id,
+                    billing_source=self._billing_source,
+                )
+                if owner is not None
+                else nullcontext()
+            )
             if paper_lookup is not None:
                 text = paper_lookup
                 meta = {"mode": "clarification", "reason": "paper_lookup", "deltas": 0}
@@ -521,6 +624,12 @@ class ConversationService(
                     text, meta = await self._stream_reply(self._make_reply(), material)
         finally:
             self._release_lease(lease_token)
+        if meta.get("error_message"):
+            code = meta["reason"]
+            raise PersonalApiError(
+                code, meta["error_message"],
+                status_code=402 if code == "MODEL_BALANCE_INSUFFICIENT" else 422,
+            )
         if not text:
             raise ConversationConflictError("这次仍然没能生成回复，请稍后再试。")
         if legacy_public_only:
@@ -553,8 +662,11 @@ class ConversationService(
         """SSE 前获取账号占用；准备失败也保留可重试释放的登记。"""
         self._sweep_orphans()
         token = str(uuid.uuid4())
+        owner = self._repository.owner_id
         if self._lease_registry is not None:
             self._lease_registry.prepare(token)
+            if owner is not None:
+                self._lease_registry.acquire_account_task(owner, token)
         try:
             self._repository.acquire_correction_lease(record_id, request_id, token)
         except BaseException:
@@ -580,7 +692,11 @@ class ConversationService(
         try:
             if self._records is None or self._repository.owner_id is None:
                 raise ConversationStorageError("错题记录服务不可用。")
-            with bind_actor(self._repository.owner_id, request_id=request_id):
+            with bind_actor(
+                self._repository.owner_id,
+                request_id=request_id,
+                billing_source=self._billing_source,
+            ):
                 async with aclosing(self._records.corrections(
                     record_id, request_id, correction, request
                 )) as events:
@@ -594,10 +710,16 @@ class ConversationService(
 
         if not self._may_use_model(data):
             return
+        self.freeze_model_context(allow_platform_missing=True)
         if self._usage_error:
             raise ConversationQueryUnavailableError(self._usage_error)
         if self._quota is not None and self._repository.owner_id is not None:
-            self._quota.ensure_available(self._repository.owner_id)
+            if self._billing_source == "personal":
+                self._quota.ensure_available(
+                    self._repository.owner_id, billing_source="personal"
+                )
+            else:
+                self._quota.ensure_available(self._repository.owner_id)
 
     @staticmethod
     def _may_use_model(data: TurnInput) -> bool:
@@ -633,6 +755,7 @@ class ConversationService(
         登记，否则数据库里的占用再也没有人负责回收。
         """
 
+        owner = self._repository.owner_id
         try:
             self._repository.release_turn_slot(token)
         except Exception:
@@ -641,9 +764,13 @@ class ConversationService(
             )
             if self._lease_registry is not None:
                 self._lease_registry.mark_release_pending(token)
+                if owner is not None:
+                    self._lease_registry.release_account_task(owner, token)
             return False
         if self._lease_registry is not None:
             self._lease_registry.finish(token)
+            if owner is not None:
+                self._lease_registry.release_account_task(owner, token)
         return True
 
     def _discard_lease(self, token: str) -> None:
@@ -662,10 +789,13 @@ class ConversationService(
         self._sweep_orphans()
         token = str(uuid.uuid4())
         self._current_lease_token = token
+        owner = self._repository.owner_id
         if self._lease_registry is not None:
-            # 先登记，再尝试写数据库占用；这样“占用已写入、随后准备失败且
-            # 首次释放也失败”时，下一次请求能凭登记重试回收。
+            # 先登记账号级执行占用，再读取并冻结凭据快照与写数据库占用，
+            # 防止配置修改在读凭据与写占用之间的窗口期切入。
             self._lease_registry.prepare(token)
+            if owner is not None:
+                self._lease_registry.acquire_account_task(owner, token)
         try:
             if data.retry_of is not None:
                 prepared = self._prepare_retry(conversation_id, data)
@@ -683,6 +813,8 @@ class ConversationService(
                 )
                 if self._lease_registry is not None:
                     self._lease_registry.mark_release_pending(token)
+                    if owner is not None:
+                        self._lease_registry.release_account_task(owner, token)
                 held = False
             else:
                 if held:
@@ -692,6 +824,8 @@ class ConversationService(
                         )
                 if self._lease_registry is not None:
                     self._lease_registry.finish(token)
+                    if owner is not None:
+                        self._lease_registry.release_account_task(owner, token)
             raise
 
         if isinstance(prepared, ExecuteTurn):
@@ -854,6 +988,7 @@ class ConversationService(
         )
         if recovered.material_workbench_view:
             recovered = replace(recovered, workbench_source=self._resolve_workbench_source(conversation_id, recovered))
+        self._verify_recovery_billing(conversation_id, origin.request_id)
         self._precheck_quota(recovered)
         if _is_dynamic_recovery(origin.recovery):
             turn = self._repository.start_turn(conversation_id, request.request_id, origin.query,
@@ -1029,6 +1164,7 @@ class ConversationService(
                 owner,
                 request_id=prepared.request_id,
                 conversation_id=prepared.conversation_id,
+                billing_source=self._billing_source,
             )
             if owner is not None
             else nullcontext()

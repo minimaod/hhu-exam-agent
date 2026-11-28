@@ -620,12 +620,9 @@ describe("ConversationWorkspace 异步隔离", () => {
 
     await screen.findByText("待补充过程");
     expect(screen.getByText(/评价认为解题过程还需要补充/)).toBeTruthy();
-    const solutionInput = screen.getByLabelText(
-      "解题步骤 / 推导思路（选填）",
-    ) as HTMLTextAreaElement;
-    expect(solutionInput.value).toBe("");
-    fireEvent.change(solutionInput, {
-      target: { value: "y' = 2x" },
+    const answerInput = screen.getByLabelText("最终答案") as HTMLInputElement;
+    fireEvent.change(answerInput, {
+      target: { value: "2x" },
     });
     expect(
       screen.getByRole("button", { name: "补充并重新评价" }),

@@ -226,7 +226,7 @@ describe("会话轮次的展示修正", () => {
     expect(container.textContent).not.toContain("paper-internal-id");
   });
 
-  test("失败原因直接可见，错误码收进诊断信息", () => {
+  test("失败原因直接可见，不暴露内部错误码", () => {
     renderTurn({
       turn: turn({
         status: "failed",
@@ -236,9 +236,7 @@ describe("会话轮次的展示修正", () => {
     });
 
     expect(screen.getByText("模型响应超时，请重试。")).toBeTruthy();
-    expect(screen.getByText("诊断信息")).toBeTruthy();
-    const code = screen.getByText("错误码：MODEL_TIMEOUT");
-    expect(code.closest("details")).not.toBeNull();
+    expect(screen.queryByText(/MODEL_TIMEOUT/)).toBeNull();
   });
 
   test("动作结果整段被叙事包含时只保留叙事，仍标明未完成", () => {

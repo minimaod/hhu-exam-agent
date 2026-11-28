@@ -152,6 +152,8 @@ type ConversationWorkspaceProps = {
     materialStudyMode?: "explain" | "exercise" | "evaluate";
   } | null;
   onPrefillConsumed?: () => void;
+  usageRefreshKey?: number;
+  onOpenModelSettings?: () => void;
 };
 
 const STORAGE_KEY = "hhu-exam-review.current-conversation";
@@ -239,6 +241,8 @@ export default function ConversationWorkspace({
   onLearningChanged,
   prefillDraft = null,
   onPrefillConsumed,
+  usageRefreshKey = 0,
+  onOpenModelSettings,
 }: ConversationWorkspaceProps) {
   const activeStorageKey = storageKey ?? STORAGE_KEY;
   const [listState, setListState] = useState<ListState>({ phase: "loading" });
@@ -637,7 +641,7 @@ export default function ConversationWorkspace({
     const controller = new AbortController();
     void refreshUsage(controller.signal);
     return () => controller.abort();
-  }, [refreshUsage]);
+  }, [refreshUsage, usageRefreshKey]);
 
   useEffect(() => {
     if (!usage) return;
@@ -2904,7 +2908,7 @@ export default function ConversationWorkspace({
   return (
     <section className="conversation-workspace" aria-labelledby="conversation-heading">
       {rail?.history && createPortal(conversationList, rail.history)}
-      {rail?.usage && createPortal(<UsageNotice usage={usage} error={usageError} placement={dockAvailable ? "summary" : "all"} />, rail.usage)}
+      {rail?.usage && createPortal(<UsageNotice usage={usage} error={usageError} placement={dockAvailable ? "summary" : "all"} onOpenModelSettings={onOpenModelSettings} onUsageChanged={() => void refreshUsage()} />, rail.usage)}
 
       <header className="context-header">
         <div className="context-path">
@@ -2914,19 +2918,16 @@ export default function ConversationWorkspace({
               {sidebarOpen ? "收起会话列表" : "会话列表"}
             </button>
           )}
-          <h2 id="conversation-heading">{confirmedCourse ?? "学习会话"}</h2>
-          <span aria-hidden="true">/</span>
-          <h3>{currentConversation?.title ?? "新建学习会话"}</h3>
+          {confirmedCourse ? (
+            <>
+              <h2 id="conversation-heading">{confirmedCourse}</h2>
+              <span aria-hidden="true">/</span>
+              <h3>{currentConversation?.title ?? "新建学习会话"}</h3>
+            </>
+          ) : (
+            <h2 id="conversation-heading">{currentConversation?.title ?? "新建学习会话"}</h2>
+          )}
         </div>
-        {dockAvailable && (
-          <button
-            type="button"
-            className="quiet-button"
-            onClick={() => setLibraryOpen(true)}
-          >
-            资料与成果
-          </button>
-        )}
       </header>
 
       <div className={`conversation-body ${!rail && sidebarOpen ? "conversation-body--with-list" : ""}`}>
@@ -3146,7 +3147,7 @@ export default function ConversationWorkspace({
                 <TurnComposer
                   notices={
                     <>
-                      <UsageNotice usage={usage} error={usageError} placement={rail ? "warnings" : "all"} />
+                      <UsageNotice usage={usage} error={usageError} placement={rail ? "warnings" : "all"} onOpenModelSettings={onOpenModelSettings} onUsageChanged={() => void refreshUsage()} />
                       {activeMaterialProgress.map((item) => {
                         const outputNames = (item.outputs ?? []).map((out) =>
                           out === "notes" ? "章节笔记" : out === "quiz" ? "章节测试" : "知识图谱",

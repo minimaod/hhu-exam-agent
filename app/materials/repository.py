@@ -116,6 +116,7 @@ class ArtifactAcquireResult:
     output_sources: dict[OutputKind, ArtifactOutputSource] = field(default_factory=dict)
     generation_outputs: tuple[OutputKind, ...] | None = None
     generation_course_hint: str | None = None
+    output_billing: dict[str, tuple[str, int | None]] = field(default_factory=dict)
 
 
 _VALID_OUTPUTS: tuple[OutputKind, ...] = ("notes", "quiz", "graph")
@@ -166,19 +167,35 @@ def _read_notes_checkpoint(raw: object) -> dict[str, object] | None:
     return None
 
 
+def _read_artifact_billing(raw: object) -> dict[str, tuple[str, int | None]]:
+    data = json.loads(str(raw)) if raw else None
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: (value[0], value[1])
+        for key, value in (data.get("output_billing") or {}).items()
+        if key in _VALID_OUTPUTS and isinstance(value, list) and len(value) == 2
+        and value[0] in {"platform", "personal"}
+        and (value[1] is None or isinstance(value[1], int))
+    }
+
+
 def _write_artifact_coverage(
     warnings: list[str],
     coverage: ArtifactCoverage | None,
     *,
     notes_checkpoint: dict[str, object] | None = None,
+    output_billing: dict[str, tuple[str, int | None]] | None = None,
 ) -> str:
-    if coverage is None and notes_checkpoint is None:
+    if coverage is None and notes_checkpoint is None and not output_billing:
         return json.dumps(warnings, ensure_ascii=False)
     data: dict[str, object] = {"warnings": warnings}
     if coverage is not None:
         data["input"] = coverage.model_dump()
     if notes_checkpoint is not None:
         data["notes_checkpoint"] = notes_checkpoint
+    if output_billing:
+        data["output_billing"] = output_billing
     return json.dumps(data, ensure_ascii=False)
 
 
@@ -573,6 +590,101 @@ class MaterialRepository:
                 )
                 for r in rows
             ]
+
+    def get_guide_billing(self, guide_id: str) -> tuple[str | None, int | None]:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT billing_source, credential_version FROM material_review_guides WHERE id = ? AND owner_id = ?",
+                (guide_id, self._owner_id),
+            ).fetchone()
+        if row is None:
+            return None, None
+        return (
+            str(row["billing_source"]) if row["billing_source"] is not None else None,
+            int(row["credential_version"]) if row["credential_version"] is not None else None,
+        )
+
+    def set_guide_billing(
+        self, guide_id: str, billing_source: str, credential_version: int
+    ) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE material_review_guides SET billing_source = ?, credential_version = ? WHERE id = ? AND owner_id = ?",
+                (billing_source, credential_version, guide_id, self._owner_id),
+            )
+
+    def set_artifact_billing(
+        self,
+        artifact_id: str,
+        generation_token: str,
+        output_billing: dict[str, tuple[str, int | None]],
+    ) -> bool:
+        with self._write() as conn:
+            if not self._is_active_artifact_token(
+                conn, artifact_id=artifact_id, generation_token=generation_token
+            ):
+                return False
+            row = conn.execute(
+                "SELECT coverage_warnings_json FROM material_artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            raw = row["coverage_warnings_json"]
+            warnings, coverage = _read_artifact_coverage(raw)
+            conn.execute(
+                """
+                UPDATE material_artifacts
+                SET coverage_warnings_json = ?, billing_source = NULL, credential_version = NULL
+                WHERE id = ?
+                """,
+                (_write_artifact_coverage(
+                    warnings, coverage, notes_checkpoint=_read_notes_checkpoint(raw),
+                    output_billing=output_billing,
+                ), artifact_id),
+            )
+            return True
+
+    def get_pages_ocr_billing(
+        self, material_id: str, page_numbers: list[int]
+    ) -> dict[int, tuple[str | None, int | None]]:
+        if not page_numbers:
+            return {}
+        placeholders = ",".join("?" for _ in page_numbers)
+        with self._read() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT page_no, ocr_billing_source, ocr_credential_version
+                FROM personal_material_pages
+                WHERE material_id = ? AND page_no IN ({placeholders})
+                """,
+                (material_id, *page_numbers),
+            ).fetchall()
+        return {
+            int(r["page_no"]): (
+                str(r["ocr_billing_source"]) if r["ocr_billing_source"] is not None else None,
+                int(r["ocr_credential_version"]) if r["ocr_credential_version"] is not None else None,
+            )
+            for r in rows
+        }
+
+    def set_pages_ocr_billing(
+        self,
+        material_id: str,
+        page_numbers: list[int],
+        billing_source: str,
+        credential_version: int,
+    ) -> None:
+        if not page_numbers:
+            return
+        placeholders = ",".join("?" for _ in page_numbers)
+        with self._write() as conn:
+            conn.execute(
+                f"""
+                UPDATE personal_material_pages
+                SET ocr_billing_source = ?, ocr_credential_version = ?
+                WHERE material_id = ? AND page_no IN ({placeholders})
+                """,
+                (billing_source, credential_version, material_id, *page_numbers),
+            )
 
     def acquire_guide_generation(
         self,
@@ -1918,7 +2030,7 @@ class MaterialRepository:
                 """
                 SELECT a.id, a.material_id, a.status, a.current_step, a.conversation_id,
                        a.course_hint, a.skeleton_json, a.notes_html, a.graph_tree_json,
-                       a.coverage_warnings_json, a.requested_outputs_json,
+                       a.coverage_warnings_json, a.requested_outputs_json, a.billing_source, a.credential_version,
                        a.notes_status, a.quiz_status, a.graph_status, a.updated_at
                 FROM material_artifacts a
                 JOIN personal_materials m ON m.id = a.material_id AND m.owner_id = a.owner_id
@@ -2209,6 +2321,17 @@ class MaterialRepository:
                 existing_notes_checkpoint = _read_notes_checkpoint(
                     existing["coverage_warnings_json"]
                 )
+                output_billing = _read_artifact_billing(existing["coverage_warnings_json"])
+                legacy_source = existing["billing_source"]
+                for output, status in cur_status.items():
+                    if status != "failed":
+                        continue
+                    if legacy_source is not None:
+                        output_billing.setdefault(
+                            output, (str(legacy_source), existing["credential_version"])
+                        )
+                    elif output == "notes" and existing_notes_checkpoint is not None:
+                        output_billing.setdefault(output, ("platform", None))
                 q_rows = conn.execute(
                     "SELECT * FROM material_quiz_questions WHERE artifact_id = ? ORDER BY sort_order ASC",
                     (art_id,),
@@ -2336,6 +2459,7 @@ class MaterialRepository:
                     output_sources={key: src for key, src in ready_sources.items() if src.artifact_id != art_id},
                     generation_outputs=target_outputs,
                     generation_course_hint=target_hint or None,
+                    output_billing=output_billing,
                 )
 
             if conversation_id is not None:
@@ -2538,7 +2662,8 @@ class MaterialRepository:
                 """,
                 (
                     _write_artifact_coverage(
-                        warnings, coverage, notes_checkpoint=checkpoint
+                        warnings, coverage, notes_checkpoint=checkpoint,
+                        output_billing=_read_artifact_billing(row["coverage_warnings_json"]),
                     ),
                     now,
                     artifact_id,
@@ -2602,7 +2727,8 @@ class MaterialRepository:
                 """,
                 (
                     _write_artifact_coverage(
-                        warnings, coverage, notes_checkpoint=checkpoint
+                        warnings, coverage, notes_checkpoint=checkpoint,
+                        output_billing=_read_artifact_billing(row["coverage_warnings_json"]),
                     ),
                     now,
                     artifact_id,
@@ -2640,7 +2766,14 @@ class MaterialRepository:
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (notes_html, next_step, _write_artifact_coverage(warnings, coverage), now, artifact_id),
+                (
+                    notes_html, next_step,
+                    _write_artifact_coverage(
+                        warnings, coverage,
+                        output_billing=_read_artifact_billing(row["coverage_warnings_json"]),
+                    ),
+                    now, artifact_id,
+                ),
             )
             return True
 
@@ -2816,7 +2949,20 @@ class MaterialRepository:
                     graph_st,
                     graph_st,
                     graph_st,
-                    _write_artifact_coverage(coverage_warnings, coverage),
+                    _write_artifact_coverage(
+                        coverage_warnings, coverage,
+                        notes_checkpoint=(
+                            _read_notes_checkpoint(cur_row["coverage_warnings_json"])
+                            if notes_st != "ready" else None
+                        ),
+                        output_billing={
+                            output: billing
+                            for output, billing in _read_artifact_billing(
+                                cur_row["coverage_warnings_json"]
+                            ).items()
+                            if output not in mark_outputs_ready
+                        },
+                    ),
                     now,
                     artifact_id,
                 ),

@@ -124,13 +124,10 @@ describe("练习卡片：尝试历史与订正/补充", () => {
     fireEvent.change(screen.getByLabelText("最终答案"), {
       target: { value: "3" },
     });
-    fireEvent.change(screen.getByLabelText("解题步骤 / 推导思路（选填）"), {
-      target: { value: "换一种方法再算。" },
-    });
     fireEvent.click(
       screen.getByRole("button", { name: "提交订正并重新评价" }),
     );
-    expect(onSubmit).toHaveBeenCalledWith(id, "3", "换一种方法再算。", "correction");
+    expect(onSubmit).toHaveBeenCalledWith(id, "3", "", "correction");
   });
 
   test("待补充时隐藏参考答案，提交带 supplement 并保留原答案", () => {
@@ -164,14 +161,11 @@ describe("练习卡片：尝试历史与订正/补充", () => {
     fireEvent.change(screen.getByLabelText("最终答案"), {
       target: { value: "1" },
     });
-    fireEvent.change(screen.getByLabelText("解题步骤 / 推导思路（选填）"), {
-      target: { value: "补充：先做等价无穷小代换。" },
-    });
     fireEvent.click(screen.getByRole("button", { name: "补充并重新评价" }));
     expect(onSubmit).toHaveBeenCalledWith(
       id,
       "1",
-      "补充：先做等价无穷小代换。",
+      "",
       "supplement",
     );
   });

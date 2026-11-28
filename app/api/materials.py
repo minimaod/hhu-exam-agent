@@ -66,40 +66,55 @@ def _material_service(request: Request, user: User) -> MaterialService:
     usage_error = getattr(usage_config, "error", None)
     query_config = get_query_config(request)
     http_client = getattr(request.app.state, "model_http_client", None)
+    model_settings = getattr(request.app.state, "model_settings_service", None)
 
-    def _generator_factory() -> DeepSeekGuideGenerator:
+    def _resolve_context():
+        if model_settings is not None:
+            return model_settings.resolve_for_user(
+                user.id, platform_config=query_config
+            )
         if query_config.settings is None or query_config.error is not None:
             raise MaterialStorageError(query_config.error or "模型配置不可用。")
+        from app.model_settings.models import ResolvedModelContext
+
+        return ResolvedModelContext(
+            billing_source="platform",
+            credential_version=0,
+            settings=query_config.settings,
+        )
+
+    def _generator_factory(settings=None) -> DeepSeekGuideGenerator:
+        active = settings or _resolve_context().settings
         return DeepSeekGuideGenerator(
-            query_config.settings,
+            active,
             http_async_client=http_client,
         )
 
-    def _exampass_factory() -> DeepSeekExamPassGenerator:
-        if query_config.settings is None or query_config.error is not None:
-            raise MaterialStorageError(query_config.error or "模型配置不可用。")
+    def _exampass_factory(settings=None) -> DeepSeekExamPassGenerator:
+        active = settings or _resolve_context().settings
         return DeepSeekExamPassGenerator(
-            query_config.settings,
+            active,
             http_async_client=http_client,
         )
 
-    def _evaluator_factory() -> DeepSeekExerciseAgent:
-        if query_config.settings is None or query_config.error is not None:
-            raise MaterialStorageError(query_config.error or "模型配置不可用。")
+    def _evaluator_factory(settings=None) -> DeepSeekExerciseAgent:
+        active = settings or _resolve_context().settings
         return DeepSeekExerciseAgent(
-            query_config.settings,
+            active,
             http_async_client=http_client,
         )
 
-    def _ocr_factory() -> MaterialOcr:
-        if query_config.settings is None or query_config.error is not None or http_client is None:
-            raise MaterialStorageError(query_config.error or "扫描页识别服务暂时不可用。")
-        return MaterialOcr(query_config.settings, http_client=http_client)
+    def _ocr_factory(settings=None) -> MaterialOcr:
+        if http_client is None:
+            raise MaterialStorageError("扫描页识别服务暂时不可用。")
+        active = settings or _resolve_context().settings
+        return MaterialOcr(active, http_client=http_client)
 
-    def _exam_solver_factory() -> ExamSolver:
-        if query_config.settings is None or query_config.error is not None or http_client is None:
-            raise MaterialStorageError(query_config.error or "试卷解答服务暂时不可用。")
-        return ExamSolver(query_config.settings, http_client=http_client)
+    def _exam_solver_factory(settings=None) -> ExamSolver:
+        if http_client is None:
+            raise MaterialStorageError("试卷解答服务暂时不可用。")
+        active = settings or _resolve_context().settings
+        return ExamSolver(active, http_client=http_client)
 
     repo = MaterialRepository(store.db_path, owner_id=user.id)
     return MaterialService(
@@ -107,11 +122,13 @@ def _material_service(request: Request, user: User) -> MaterialService:
         config=config,
         usage_gate=usage_gate,
         usage_error=usage_error,
+        lease_registry=getattr(request.app.state, "lease_registry", None),
         guide_generator_factory=_generator_factory,
         exampass_generator_factory=_exampass_factory,
         evaluator_factory=_evaluator_factory,
         ocr_factory=_ocr_factory,
         exam_solver_factory=_exam_solver_factory,
+        resolve_model_context=_resolve_context,
     )
 
 

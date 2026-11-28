@@ -269,9 +269,6 @@ async def correct_record(
         solution_text=payload.solution_text,
     )
     records.validate_correction(str(record_id), correction)
-    if not records.tutoring_available():
-        raise TutoringUnavailableError("辅导模型尚未配置。")
-
     request_input = records.correction_input(correction)
 
     replay = records.find_correction_replay(
@@ -302,10 +299,21 @@ async def correct_record(
     gate = getattr(request.app.state, "usage_gate", None)
     if gate is None:
         raise ConversationQueryUnavailableError("用量限制尚未配置。")
-    gate.ensure_available(user.id)
+    # 先拿账号级占用，再在占用保护内冻结本次纠错的计费来源与凭据快照。
     lease_token = service.prepare_record_correction(
         str(record_id), str(payload.request_id)
     )
+    try:
+        service.freeze_model_context()
+        if not records.tutoring_available():
+            raise TutoringUnavailableError("辅导模型尚未配置。")
+        if service.billing_source == "personal":
+            gate.ensure_available(user.id, billing_source="personal")
+        else:
+            gate.ensure_available(user.id)
+    except Exception:
+        service.release_record_correction(lease_token)
+        raise
 
     async def encode_corrections():
         async with aclosing(service.stream_record_correction(

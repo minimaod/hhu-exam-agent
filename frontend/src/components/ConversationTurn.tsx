@@ -447,7 +447,7 @@ export default function ConversationTurn({
               </span>
             )}
             <span className="turn-meta">
-              第 {turn.seq} 轮 · {formatDateTime(turn.started_at)}
+              {formatDateTime(turn.started_at)}
             </span>
           </div>
           {turn.retryable === true && (
@@ -641,7 +641,7 @@ export default function ConversationTurn({
 
                     {confirmCoverage && (
                       <div className="space-y-2">
-                        <p>每个待识别页会将原页图片发送给 DeepSeek，预计每页使用 1 次模型请求。识别完成后继续生成。</p>
+                        <p>存在待识别的扫描页面，识别完成后继续生成复习内容。</p>
                         <div className="flex flex-wrap gap-2">
                           <button type="button" className="quiet-button" disabled={busy}
                             onClick={() => confirmCoverage("recognize")}>
@@ -922,15 +922,9 @@ export default function ConversationTurn({
             )}
 
           {turn.status === "failed" && turn.error && (
-            <div>
-              <p className="break-words text-sm leading-6 text-rose-800">
-                {turn.error.message}
-              </p>
-              <details className="mt-1 text-xs text-rose-500">
-                <summary className="cursor-pointer">诊断信息</summary>
-                <p className="mt-1">错误码：{turn.error.code}</p>
-              </details>
-            </div>
+            <p className="break-words text-sm leading-6 text-rose-800">
+              {turn.error.message}
+            </p>
           )}
 
           {turn.status === "interrupted" && (

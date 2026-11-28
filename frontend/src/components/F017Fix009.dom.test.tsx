@@ -1108,7 +1108,8 @@ describe("F017 Fix-009：学习记忆公式、会话计数与 PDF 成果交互",
     await waitFor(() => {
       expect(generateUrls).toEqual([`/api/conversations/${cidB}/materials/${mid}/generate`]);
     });
-    fireEvent.click(screen.getByRole("button", { name: "资料与成果" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加附件" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "从个人资料选择" }));
     fireEvent.click(await screen.findByRole("button", { name: /打开第.*页成果/ }));
     const reader = await screen.findByRole("dialog", { name: "复习工作台" });
     fireEvent.click(within(reader).getByRole("button", { name: "测试" }));

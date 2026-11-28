@@ -71,7 +71,7 @@ def test_empty_db_creates_v9(tmp_path: Path) -> None:
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         assert version == schema.SCHEMA_VERSION
-        assert schema._is_compatible_v12(conn)
+        assert schema._is_compatible_v13(conn)
     finally:
         conn.close()
 
@@ -85,7 +85,7 @@ def test_v8_migrates_to_v9_preserving_data(tmp_path: Path) -> None:
     conn = _connect(db_path)
     try:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
-        assert schema._is_compatible_v12(conn)
+        assert schema._is_compatible_v13(conn)
         row = conn.execute(
             "SELECT id, title, owner_id FROM conversations WHERE id = 'c1'"
         ).fetchone()
@@ -101,7 +101,7 @@ def test_v7_migrates_through_v8_to_v9(tmp_path: Path) -> None:
     conn = _connect(db_path)
     try:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
-        assert schema._is_compatible_v12(conn)
+        assert schema._is_compatible_v13(conn)
     finally:
         conn.close()
 
@@ -124,7 +124,7 @@ def test_v6_requires_owner_and_migrates_to_v9(tmp_path: Path) -> None:
     conn = _connect(db_path)
     try:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
-        assert schema._is_compatible_v12(conn)
+        assert schema._is_compatible_v13(conn)
     finally:
         conn.close()
 

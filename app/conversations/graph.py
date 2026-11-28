@@ -394,12 +394,22 @@ class SchedulerAgent:
         ]
         last_chunk: Any = None
         finish_reason: str | None = None
-        async for chunk in model.astream(messages):
-            last_chunk = chunk
-            finish_reason = chunk_finish_reason(chunk) or finish_reason
-            piece = chunk_text(chunk)
-            if piece:
-                yield piece
+        try:
+            async for chunk in model.astream(messages):
+                last_chunk = chunk
+                finish_reason = chunk_finish_reason(chunk) or finish_reason
+                piece = chunk_text(chunk)
+                if piece:
+                    yield piece
+        except (QuotaError, QueryError):
+            raise
+        except Exception as exc:
+            if isinstance(exc.__cause__, QuotaError):
+                raise exc.__cause__
+            mapped = map_provider_error(exc)
+            if mapped is not None:
+                raise mapped from None
+            raise
         self.last_finish_reason = finish_reason
         self.last_chunk = last_chunk
         if last_chunk is not None:

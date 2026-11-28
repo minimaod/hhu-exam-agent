@@ -27,8 +27,10 @@ from app.conversations.turn_types import (
 )
 from app.question_bank.models import QUESTION_TYPE_LABELS
 from app.questions.models import QuestionCard
+from app.querying.errors import QueryError
 from app.querying.models import ResultEvent
 from app.quota.errors import QuotaError
+from app.quota.transport import current_billing_source
 
 logger = logging.getLogger("app.conversations.service")
 
@@ -303,9 +305,24 @@ class NarrationMixin:
         except QuotaError:
             # 额度错误必须成为终止错误事件，不能伪装成普通正文失败。
             raise
-        except Exception:
-            logger.warning("最终回复生成失败", exc_info=True)
+        except Exception as exc:
             text = "".join(pieces).strip()
+            if (
+                isinstance(exc, QueryError)
+                and current_billing_source() == "personal"
+                and exc.code in {"MODEL_AUTH_FAILED", "MODEL_BALANCE_INSUFFICIENT"}
+            ):
+                notice = ("\n\n" if text else "") + exc.message
+                meta.update(
+                    mode="incomplete" if text else "fallback",
+                    reason=exc.code,
+                    error_message=exc.message,
+                    deltas=seq + 1,
+                    text=text + notice,
+                )
+                yield notice
+                return
+            logger.warning("最终回复生成失败", exc_info=True)
             if text:
                 meta.update(mode="incomplete", reason="stream_error", deltas=seq, text=text)
             else:

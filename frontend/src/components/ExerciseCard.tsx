@@ -757,35 +757,12 @@ export default function ExerciseCard({
             </p>
           )}
           <div>
-            <label
-              htmlFor={`ans-${exercise.id}`}
-              className="block text-xs font-medium text-slate-600"
-            >
-              最终答案
-            </label>
-            <input
-              id={`ans-${exercise.id}`}
-              ref={answerRef}
-              type="text"
-              value={answerInput}
-              onChange={(e) => {
-                setAnswerInput(e.target.value);
-                onDraftChange?.({ answer: e.target.value, solution: solutionInput });
-              }}
-              onPaste={handlePaste}
-              placeholder="请输入最终答案，例如：x = 2 或 1/2"
-              disabled={busy}
-              className="field-control"
-            />
-          </div>
-
-          <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label
-                htmlFor={`sol-${exercise.id}`}
+                htmlFor={`ans-${exercise.id}`}
                 className="block text-xs font-medium text-slate-600"
               >
-                解题步骤 / 推导思路（选填）
+                最终答案
               </label>
               <button
                 type="button"
@@ -805,15 +782,17 @@ export default function ExerciseCard({
                 onChange={handleFileChange}
               />
             </div>
-            <textarea
-              id={`sol-${exercise.id}`}
-              rows={3}
-              value={solutionInput}
+            <input
+              id={`ans-${exercise.id}`}
+              ref={answerRef}
+              type="text"
+              value={answerInput}
               onChange={(e) => {
-                setSolutionInput(e.target.value);
-                onDraftChange?.({ answer: answerInput, solution: e.target.value });
+                setAnswerInput(e.target.value);
+                onDraftChange?.({ answer: e.target.value, solution: solutionInput });
               }}
               onPaste={handlePaste}
+              placeholder="请输入最终答案，例如：x = 2 或 1/2"
               disabled={busy}
               className="field-control"
             />

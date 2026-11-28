@@ -29,15 +29,6 @@ const RANGES = [
   { days: 90, label: "近 90 天" },
 ];
 
-/** 课程归属来源；未知时显示“课程待确认”，不能默认算进某门课。 */
-const COURSE_SOURCE_LABELS: Record<string, string> = {
-  user: "你手动指定",
-  paper: "按试卷归属",
-  problem: "按题目归属",
-  conversation: "按会话科目",
-  unknown: "课程待确认",
-};
-
 function entryCourseText(entry: MemoryEntry): string {
   if (entry.course) {
     return entry.course;
@@ -343,8 +334,6 @@ export default function LearningMemory({ onOpenConversation, onCountChange }: Pr
                 {view.counts.pending_course > 0 &&
                   ` · 课程待确认 ${view.counts.pending_course} 条`}
                 {view.counts.excluded > 0 && ` · 已移除 ${view.counts.excluded} 条`}
-                {view.counts.excluded_evaluation > 0 &&
-                  ` · 评价已排除 ${view.counts.excluded_evaluation} 条`}
               </p>
             </div>
 
@@ -381,7 +370,6 @@ export default function LearningMemory({ onOpenConversation, onCountChange }: Pr
                       <div><dt>看答案后作答</dt><dd>{group.after_reveal_count}</dd></div>
                       {group.unclear_count > 0 && <div><dt>是否独立待确认</dt><dd>{group.unclear_count}</dd></div>}
                       {group.earlier_wrong_count > 0 && <div><dt>更早做错</dt><dd>{group.earlier_wrong_count}</dd></div>}
-                      {group.excluded_evaluation_count > 0 && <div><dt>评价已排除</dt><dd>{group.excluded_evaluation_count}</dd></div>}
                       {group.no_attempt_count > 0 && <div><dt>尚未作答</dt><dd>{group.no_attempt_count}</dd></div>}
                     </dl>
                   </article>
@@ -405,11 +393,6 @@ export default function LearningMemory({ onOpenConversation, onCountChange }: Pr
                       {memoryVerdictLabel(entry.verdict)}
                     </span>
                     <span className="text-slate-500">{entryCourseText(entry)}</span>
-                    {entry.course && (
-                      <span className="text-slate-400">
-                        {COURSE_SOURCE_LABELS[entry.course_source] ?? "课程待确认"}
-                      </span>
-                    )}
                     <span className="text-slate-400">
                       {formatDateTime(entry.recorded_at)}
                     </span>

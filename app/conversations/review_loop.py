@@ -76,6 +76,7 @@ from app.conversations.turn_types import (
 from app.memory.models import parse_entry_id
 from app.querying.errors import QueryError
 from app.quota.errors import QuotaError, quota_of
+from app.quota.transport import current_billing_source
 from app.questions.errors import QuestionError
 from app.streaming import (
     SENTINEL,
@@ -185,6 +186,12 @@ def _rejections_fixed_later(observations: list[dict[str, Any]]) -> set[int]:
                 resolved.add(index)
                 break
     return resolved
+
+def _terminal_personal_error(error: QueryError) -> bool:
+    return current_billing_source() == "personal" and error.code in {
+        "MODEL_AUTH_FAILED", "MODEL_BALANCE_INSUFFICIENT",
+    }
+
 
 class ReviewLoopMixin:
     """动态调度的一轮执行、动作守卫和结果合成。"""
@@ -792,15 +799,20 @@ class ReviewLoopMixin:
                 )
             return
         except QueryError as exc:
-            queue.put_nowait(
-                self._failure_event(
-                    prepared,
-                    exc.code,
-                    exc.message,
-                    state,
+            if state.saved:
+                queue.put_nowait(TurnErrorEvent(
+                    conversation_id=prepared.conversation_id,
+                    request_id=prepared.request_id,
+                    code=exc.code,
+                    message=exc.message,
+                    saved=True,
+                ))
+            else:
+                queue.put_nowait(self._failure_event(
+                    prepared, exc.code, exc.message, state,
                     quota=quota_of(exc),
-                )
-            )
+                    saved=bool((getattr(ctx, "recovery", None) or {}).get("business_saved")),
+                ))
             return
         except Exception:
             logger.exception("动态复习调度执行失败")
@@ -1002,7 +1014,7 @@ class ReviewLoopMixin:
             mode = "truncated"
             reason = "length"
         except QueryError as exc:
-            if isinstance(exc, QuotaError):
+            if isinstance(exc, QuotaError) or _terminal_personal_error(exc):
                 raise
             logger.warning("终局回复不可用：%s", exc.code)
             mode = "fallback" if not pieces else "incomplete"
@@ -1337,7 +1349,7 @@ class ReviewLoopMixin:
         except (ConversationConflictError, ProblemNotFoundError, ProblemNotReadyError) as exc:
             outcome = ActionOutcome(action.action, "failed", str(exc), error_code="BUSINESS_REJECTED", needs_user=True)
         except QueryError as exc:
-            if isinstance(exc, QuotaError):
+            if isinstance(exc, QuotaError) or _terminal_personal_error(exc):
                 raise
             outcome = ActionOutcome(action.action, "failed", exc.message, error_code=exc.code, retryable=exc.code in RECOVERABLE_CODES)
         except QuestionError as exc:
@@ -2431,6 +2443,8 @@ class ReviewLoopMixin:
         except QuotaError:
             raise
         except QueryError as exc:
+            if _terminal_personal_error(exc):
+                raise
             return ActionOutcome(name, "failed", exc.message, error_code=exc.code, retryable=True)
 
         sections: list[str] = []

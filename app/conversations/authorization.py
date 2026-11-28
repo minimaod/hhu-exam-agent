@@ -17,6 +17,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from app.conversations.basis import PROTECTED_ACTIONS
+from app.llm import map_provider_error
+from app.quota.errors import QuotaError
+from app.quota.transport import current_billing_source
 
 _CLAUSE_SPLIT = re.compile(r"[，,。！？?!；;\n]+")
 
@@ -273,8 +276,16 @@ class DeepSeekAuthVerifier:
             verdict = str(data.get("verdict") or "").strip()
             if verdict in {"explicit_request", "clarify_needed", "not_requested"}:
                 return verdict  # type: ignore[return-value]
-        except Exception:
-            # 语义复核失败时必须保守拒绝，绝不默认放行写入。
+        except QuotaError:
+            raise
+        except Exception as exc:
+            if current_billing_source() == "personal":
+                error = map_provider_error(exc)
+                if error is not None and error.code in {
+                    "MODEL_AUTH_FAILED", "MODEL_BALANCE_INSUFFICIENT",
+                }:
+                    raise error from None
+            # 语义复核失败时保守拒绝写入。
             return "not_requested"
         return "not_requested"
 

@@ -20,6 +20,7 @@ from openai import (
 
 from app.config import DeepSeekSettings
 from app.querying.errors import QueryError
+from app.quota.transport import current_billing_source
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,12 @@ RATE_LIMIT_MESSAGE = "模型服务当前限流，请稍后重试。"
 UNAVAILABLE_MESSAGE = "模型服务暂时不可用，请稍后重试。"
 TIMEOUT_MESSAGE = "模型响应超时，请重试。"
 INVALID_MESSAGE = "模型返回的内容不符合约定，请重试。"
+
+PERSONAL_AUTH_MESSAGE = "个人 DeepSeek API Key 无效或已失效，已停止请求且不会切换至平台额度；请在「模型服务」中更换或切回平台体验额度。"
+PERSONAL_BALANCE_MESSAGE = "个人 DeepSeek 账户余额不足，已停止请求且不会切换至平台额度；请充值后重试或主动切回平台体验额度。"
+PERSONAL_RATE_LIMIT_MESSAGE = "个人 DeepSeek API 当前触发供应商限流，请稍后重试（不会自动切换至平台额度）。"
+PERSONAL_TIMEOUT_MESSAGE = "个人 DeepSeek API 响应超时，请重试（不会自动切换至平台额度）。"
+PERSONAL_UNAVAILABLE_MESSAGE = "个人 DeepSeek API 暂时不可用，请稍后重试（不会自动切换至平台额度）。"
 
 
 def build_chat_model(
@@ -63,23 +70,54 @@ def build_chat_model(
     )
 
 
-def map_provider_error(exc: Exception) -> QueryError | None:
+def map_provider_error(
+    exc: Exception, *, billing_source: str | None = None
+) -> QueryError | None:
     """把供应商异常转成安全业务错误；无法归类时返回 None。"""
 
+    source = billing_source or current_billing_source()
+    personal = source == "personal"
+
     if isinstance(exc, AuthenticationError):
-        return QueryError("MODEL_AUTH_FAILED", AUTH_MESSAGE)
+        return QueryError(
+            "MODEL_AUTH_FAILED",
+            PERSONAL_AUTH_MESSAGE if personal else AUTH_MESSAGE,
+        )
     if isinstance(exc, RateLimitError):
-        return QueryError("MODEL_RATE_LIMITED", RATE_LIMIT_MESSAGE)
+        return QueryError(
+            "MODEL_RATE_LIMITED",
+            PERSONAL_RATE_LIMIT_MESSAGE if personal else RATE_LIMIT_MESSAGE,
+        )
     if isinstance(exc, APITimeoutError):
-        return QueryError("MODEL_TIMEOUT", TIMEOUT_MESSAGE)
+        return QueryError(
+            "MODEL_TIMEOUT",
+            PERSONAL_TIMEOUT_MESSAGE if personal else TIMEOUT_MESSAGE,
+        )
     if isinstance(exc, APIConnectionError):
-        return QueryError("MODEL_UNAVAILABLE", UNAVAILABLE_MESSAGE)
+        return QueryError(
+            "MODEL_UNAVAILABLE",
+            PERSONAL_UNAVAILABLE_MESSAGE if personal else UNAVAILABLE_MESSAGE,
+        )
     if isinstance(exc, APIStatusError):
         if exc.status_code == 401:
-            return QueryError("MODEL_AUTH_FAILED", AUTH_MESSAGE)
+            return QueryError(
+                "MODEL_AUTH_FAILED",
+                PERSONAL_AUTH_MESSAGE if personal else AUTH_MESSAGE,
+            )
+        if exc.status_code == 402:
+            return QueryError(
+                "MODEL_BALANCE_INSUFFICIENT",
+                PERSONAL_BALANCE_MESSAGE if personal else UNAVAILABLE_MESSAGE,
+            )
         if exc.status_code == 429:
-            return QueryError("MODEL_RATE_LIMITED", RATE_LIMIT_MESSAGE)
-        return QueryError("MODEL_UNAVAILABLE", UNAVAILABLE_MESSAGE)
+            return QueryError(
+                "MODEL_RATE_LIMITED",
+                PERSONAL_RATE_LIMIT_MESSAGE if personal else RATE_LIMIT_MESSAGE,
+            )
+        return QueryError(
+            "MODEL_UNAVAILABLE",
+            PERSONAL_UNAVAILABLE_MESSAGE if personal else UNAVAILABLE_MESSAGE,
+        )
     return None
 
 

@@ -89,16 +89,14 @@ function CodeBlocks({
           <h5 className="text-xs font-medium text-emerald-800">{label}</h5>
           {items.map((block) => (
             <div key={block.block_id ?? block.text.slice(0, 40)}>
-              <div className="mb-1 flex flex-wrap gap-2 text-xs text-emerald-700">
-                {block.name ? <span>{block.name}</span> : null}
-                {block.kind && block.kind !== "main" ? <span>类型：{({ helper: "辅助函数", function: "函数", example: "示例" } as Record<string, string>)[block.kind] ?? "参考代码"}</span> : null}
-                {block.pages?.length || block.page != null ? (
-                  <span>{pageLabel(block.pages) ?? `第 ${block.page} 页`}</span>
-                ) : null}
-                {block.depends_on?.length ? (
-                  <span>依赖：{block.depends_on.join("、")}</span>
-                ) : null}
-              </div>
+              {(block.name || block.pages?.length || block.page != null) ? (
+                <div className="mb-1 flex flex-wrap gap-2 text-xs text-emerald-700">
+                  {block.name ? <span>{block.name}</span> : null}
+                  {block.pages?.length || block.page != null ? (
+                    <span>{pageLabel(block.pages) ?? `第 ${block.page} 页`}</span>
+                  ) : null}
+                </div>
+              ) : null}
               <pre className="overflow-x-auto rounded-lg bg-slate-900 px-3 py-2 text-xs leading-6 text-slate-100">
                 {block.text}
               </pre>
@@ -140,15 +138,6 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
   const blocks = card.code_blocks ?? [];
   const examples = card.code_examples ?? [];
   const solutions = card.independent_solutions ?? [];
-  const statementPage = card.source_url ? card.pages.statement[0] : undefined;
-  const hasPageLinks = Boolean(card.source_url && (statementPage !== undefined || card.pages.answer.length));
-  const showSourceDetails = hasPageLinks || card.source.may_show_answer;
-  const paperFallback = statementPage === undefined && card.source.download_url ? (
-    <a className="text-river underline-offset-2 hover:underline"
-      href={card.source.download_url} target="_blank" rel="noreferrer">
-      查看原卷
-    </a>
-  ) : null;
   return (
     <article id={`question-${identity}`} className="lesson-sheet min-w-0">
       <header className="sheet-meta mb-3">
@@ -173,16 +162,20 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
             </ul>
           ) : null}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-          <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5">
-            {STATE_LABELS[card.answer.state]}
-          </span>
-          {card.review.stale ? (
-            <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-700">
-              题目内容已变化
-            </span>
-          ) : null}
-        </div>
+        {(card.answer.state !== "original" || card.review.stale) ? (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+            {card.answer.state !== "original" ? (
+              <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5">
+                {STATE_LABELS[card.answer.state]}
+              </span>
+            ) : null}
+            {card.review.stale ? (
+              <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-700">
+                题目内容已变化
+              </span>
+            ) : null}
+          </div>
+        ) : null}
       </header>
 
       <div className="min-w-0 space-y-3 overflow-x-auto">
@@ -266,7 +259,7 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
               htmlFor={`q-ans-${groupId}`}
               className="block text-xs font-medium text-slate-600"
             >
-              你的答案
+              最终答案
             </label>
             <input
               id={`q-ans-${groupId}`}
@@ -274,22 +267,29 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
               value={draftAnswer}
               onChange={(event) => setDraftAnswer(event.target.value)}
               disabled={busy}
-              placeholder="输入你的答案，提交后帮你核对"
-              aria-label="输入你的答案"
+              placeholder="请输入最终答案，例如：x = 2 或 1/2"
+              aria-label="最终答案"
               className="field-control"
             />
           </div>
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <button
               type="submit"
               disabled={busy || !draftAnswer.trim()}
               className="primary-button disabled:opacity-50"
             >
-              提交核对
+              提交作答并评价
             </button>
-            <span className="text-xs text-slate-400">
-              也可以直接在下方输入框发送文字或点 + 上传手写照片作答。
-            </span>
+            {onAction ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onAction(card.answer.available && !revealed ? "view" : "explain", card)}
+                className="text-xs text-slate-500 underline decoration-slate-300 hover:text-indigo-600 disabled:opacity-40"
+              >
+                {card.answer.available && !revealed ? "不会做？查看参考答案" : "不会做？讲解这道题"}
+              </button>
+            ) : null}
           </div>
         </form>
       ) : null}
@@ -342,65 +342,6 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
           </button>
         </div>
       ) : null}
-
-      <div className="mt-3 space-y-1.5 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
-        {(pageLabel(card.pages.statement) || pageLabel(card.pages.answer) || (!showSourceDetails && paperFallback)) ? (
-          <div className="flex flex-wrap items-center gap-2">
-            {pageLabel(card.pages.statement) ? (
-              <span className="text-slate-400">
-                题面{pageLabel(card.pages.statement)}
-              </span>
-            ) : null}
-            {pageLabel(card.pages.answer) ? (
-              <span className="text-slate-400">
-                答案{pageLabel(card.pages.answer)}
-              </span>
-            ) : null}
-            {!showSourceDetails && paperFallback}
-          </div>
-        ) : null}
-
-        {showSourceDetails ? (
-          <details className="pt-0.5">
-            <summary className="cursor-pointer select-none text-xs text-slate-500 hover:text-slate-700">
-              原卷与答案页（点击展开）
-            </summary>
-            <div className="mt-1.5 space-y-1.5">
-              {hasPageLinks || paperFallback ? (
-                <nav className="flex flex-wrap gap-3 text-river" aria-label="原始来源页">
-                  {paperFallback}
-                  {statementPage !== undefined ? (
-                    <a href={`${card.source_url}&kind=statement&page=${statementPage}&download=true`}
-                      className="underline underline-offset-2">下载原卷</a>
-                  ) : null}
-                  {card.source_url && (["statement", "answer"] as const).flatMap((kind) =>
-                    card.pages[kind].map((page) => (
-                      <a key={`${kind}-${page}`} target="_blank" rel="noreferrer"
-                        className="underline underline-offset-2"
-                        href={`${card.source_url}&kind=${kind}&page=${page}#page=${page}`}>
-                        查看{kind === "statement" ? "题面" : "答案"}原页 · 第 {page} 页
-                      </a>
-                    )),
-                  )}
-                </nav>
-              ) : null}
-              {card.source.may_show_answer ? (
-                <p className="text-amber-700">
-                  原卷可能包含答案页。{hasPageLinks && "打开题目原页会记录本题已查看含答案原卷。"}建议先自己作答。
-                </p>
-              ) : null}
-            </div>
-          </details>
-        ) : null}
-
-        {card.source_views?.length ? (
-          <p>
-            已查看原卷来源：{card.source_views.map((view) =>
-              `${view.kind === "statement" ? "题面" : "答案"}第 ${view.page} 页（${new Date(view.viewed_at).toLocaleString("zh-CN")}）`,
-            ).join("；")}
-          </p>
-        ) : null}
-      </div>
 
       {revealed ? (
         <details data-question-answer className="lesson-disclosure">
@@ -461,10 +402,6 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
             <p className="mt-2 text-xs text-emerald-700">{card.answer_detail.note}</p>
           ) : null}
         </details>
-      ) : card.answer.state === "missing" ? (
-        <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">
-          这份原卷没有提供参考答案，可以让我先讲解，再一起核对。
-        </p>
       ) : null}
     </article>
   );

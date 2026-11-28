@@ -121,7 +121,8 @@ describe("QuestionCardView", () => {
         card={card({ answer: { state: "missing", available: false } })}
       />,
     );
-    expect(screen.getByText(/没有提供参考答案/)).toBeTruthy();
+    expect(screen.getByText("原卷未提供答案")).toBeTruthy();
+    expect(screen.queryByText(/这份原卷没有提供参考答案/)).toBeNull();
   });
 
   test("编程题答案渲染代码块而不是参考代码占位符", () => {
@@ -161,7 +162,7 @@ describe("QuestionCardView", () => {
     const code = screen.getByText(/def solve\(\):/);
     expect(code.textContent).toContain("    return 1");
     expect(screen.getByText("print(solve())")).toBeTruthy();
-    expect(screen.getByText(/依赖：b1/)).toBeTruthy();
+    expect(screen.queryByText(/依赖：b1/)).toBeNull();
     expect(screen.queryByText("[参考代码]")).toBeNull();
   });
 
@@ -184,7 +185,7 @@ describe("QuestionCardView", () => {
     expect(screen.getByText(/题图加载失败，可打开原卷第 1 页核对/)).toBeTruthy();
   });
 
-  test("展示题面/答案页码、知识点状态与含答案提醒", () => {
+  test("展示知识点标签并隐藏冗余底部原卷与页码区块", () => {
     render(
       <QuestionCardView
         card={card({
@@ -194,11 +195,10 @@ describe("QuestionCardView", () => {
         })}
       />,
     );
-    expect(screen.getByText(/题面第 1 页/)).toBeTruthy();
-    expect(screen.getByText(/答案第 2 页/)).toBeTruthy();
     expect(screen.getByText("循环")).toBeTruthy();
     expect(screen.queryByText(/（候选）/)).toBeNull();
-    expect(screen.getByText(/原卷可能包含答案页/)).toBeTruthy();
+    expect(screen.queryByText(/题面第 1 页/)).toBeNull();
+    expect(screen.queryByText("原卷与答案页（点击展开）")).toBeNull();
   });
 });
 
@@ -231,36 +231,24 @@ describe("QuestionResultList", () => {
   });
 });
 
-test("来源页链接绑定版本与物理页，查看事实可在刷新后显示", () => {
-  render(<QuestionCardView card={card({
-    source_url: "/api/conversations/c/questions/q/source?build=iv-old",
-    source_views: [{ kind: "answer", page: 2, viewed_at: "2026-10-27T10:00:00+08:00", may_show_answer: true }],
-  })} />);
-  expect(screen.getByRole("link", { name: "查看题面原页 · 第 1 页" }).getAttribute("href"))
-    .toBe("/api/conversations/c/questions/q/source?build=iv-old&kind=statement&page=1#page=1");
-  expect(screen.getByRole("link", { name: "查看答案原页 · 第 2 页" }).getAttribute("href"))
-    .toContain("kind=answer&page=2#page=2");
-  expect(screen.getByText(/已查看原卷来源：答案第 2 页/)).toBeTruthy();
-});
-
-test.each([
-  { sourceUrl: null, statementPages: [1], answerPages: [2], warning: true },
-  { sourceUrl: "/api/conversations/c/questions/q/source?build=iv-old", statementPages: [], answerPages: [], warning: false },
-  { sourceUrl: null, statementPages: [], answerPages: [], warning: false },
-])("缺少可用题面页入口时仍能打开原卷 %j", ({ sourceUrl, statementPages, answerPages, warning }) => {
-  const original = card();
-  const downloadUrl = "/api/papers/p1/download";
-  render(<QuestionCardView card={card({
-    source_url: sourceUrl,
-    pages: { statement: statementPages, answer: answerPages },
-    source: { ...original.source, download_url: downloadUrl, may_show_answer: warning },
-  })} />);
-  const summary = screen.queryByText("原卷与答案页（点击展开）");
-  if (summary) fireEvent.click(summary);
-  const links = screen.getAllByRole("link", { name: "查看原卷" });
-  expect(links).toHaveLength(1);
-  expect(links[0].getAttribute("href")).toBe(downloadUrl);
-  expect(Boolean(screen.queryByText(/原卷可能包含答案页/))).toBe(warning);
+test("非选择题作答区与变式统一，隐藏底部原卷与答案页冗余折叠块", () => {
+  const onAction = vi.fn();
+  render(
+    <QuestionCardView
+      card={card({
+        question_type: "fill",
+        options: [],
+        source_url: "/api/conversations/c/questions/q/source?build=iv-old",
+        source_views: [{ kind: "answer", page: 2, viewed_at: "2026-10-27T10:00:00+08:00", may_show_answer: true }],
+      })}
+      onAction={onAction}
+    />,
+  );
+  expect(screen.queryByText("原卷与答案页（点击展开）")).toBeNull();
+  expect(screen.queryByText(/已查看原卷来源/)).toBeNull();
+  fireEvent.change(screen.getByLabelText("最终答案"), { target: { value: "42" } });
+  fireEvent.click(screen.getByRole("button", { name: "提交作答并评价" }));
+  expect(onAction).toHaveBeenCalledWith("answer", expect.objectContaining({ question_type: "fill" }), "42");
 });
 
 test("理工科解答题、证明题与判断题标签及 LaTeX 公式正常渲染", () => {

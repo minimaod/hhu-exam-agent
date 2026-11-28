@@ -29,6 +29,23 @@ class LeaseRegistry:
     reclaim_seconds: float = DEFAULT_RECLAIM_SECONDS
     clock: Callable[[], float] = time.monotonic
     _leases: dict[str, _LeaseState] = field(default_factory=dict)
+    _account_tasks: dict[str, set[str]] = field(default_factory=dict)
+
+    def acquire_account_task(self, owner_id: str, token: str) -> None:
+        """登记账号级进程内执行占用（供 /query、资料评价/OCR/解答及会话共享互斥）。"""
+
+        self._account_tasks.setdefault(owner_id, set()).add(token)
+
+    def release_account_task(self, owner_id: str, token: str) -> None:
+        tokens = self._account_tasks.get(owner_id)
+        if not tokens:
+            return
+        tokens.discard(token)
+        if not tokens:
+            self._account_tasks.pop(owner_id, None)
+
+    def has_active_account_task(self, owner_id: str) -> bool:
+        return bool(self._account_tasks.get(owner_id))
 
     def prepare(self, token: str) -> None:
         self._leases[token] = _LeaseState(created_at=self.clock())

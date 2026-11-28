@@ -20,8 +20,10 @@ from typing import Any
 
 from app.config import DeepSeekSettings
 from app.conversations.tools import public_details
-from app.llm import build_chat_model, log_usage
+from app.llm import build_chat_model, log_usage, map_provider_error
+from app.querying.errors import QueryError
 from app.question_bank.models import QUESTION_TYPE_LABELS
+from app.quota.errors import QuotaError
 
 logger = logging.getLogger(__name__)
 
@@ -426,18 +428,28 @@ class StreamingReply:
         buffer = ""
         last_chunk: Any = None
         finish_reason: str | None = None
-        async for chunk in model.astream(messages):
-            last_chunk = chunk
-            finish_reason = chunk_finish_reason(chunk) or finish_reason
-            piece = chunk_text(chunk)
-            if not piece:
-                continue
-            buffer += piece
-            while True:
-                segment, buffer = _take_segment(buffer)
-                if segment is None:
-                    break
-                yield segment
+        try:
+            async for chunk in model.astream(messages):
+                last_chunk = chunk
+                finish_reason = chunk_finish_reason(chunk) or finish_reason
+                piece = chunk_text(chunk)
+                if not piece:
+                    continue
+                buffer += piece
+                while True:
+                    segment, buffer = _take_segment(buffer)
+                    if segment is None:
+                        break
+                    yield segment
+        except (QuotaError, QueryError, ReplyTruncated):
+            raise
+        except Exception as exc:
+            if isinstance(exc.__cause__, QuotaError):
+                raise exc.__cause__
+            mapped = map_provider_error(exc)
+            if mapped is not None:
+                raise mapped from None
+            raise
         if buffer:
             yield buffer
         if last_chunk is not None:

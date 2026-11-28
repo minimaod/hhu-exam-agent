@@ -21,10 +21,17 @@ _REQUEST_ID: ContextVar[str | None] = ContextVar(
 _CONVERSATION_ID: ContextVar[str | None] = ContextVar(
     "hhu_quota_conversation_id", default=None
 )
+_BILLING_SOURCE: ContextVar[str] = ContextVar(
+    "hhu_quota_billing_source", default="platform"
+)
 
 
 def current_actor() -> str | None:
     return _ACTOR.get()
+
+
+def current_billing_source() -> str:
+    return _BILLING_SOURCE.get()
 
 
 def set_actor(owner_id: str | None) -> None:
@@ -39,17 +46,21 @@ def bind_actor(
     *,
     request_id: str | None = None,
     conversation_id: str | None = None,
+    billing_source: str = "platform",
 ) -> AsyncIterator[None]:
-    """在流式生成器/`/reply` 内绑定当前账号；worker 任务会继承该上下文。"""
+    """在流式生成器/`/reply` 内绑定当前账号与计费来源；worker 任务会继承该上下文。"""
 
+    source = "personal" if billing_source == "personal" else "platform"
     tokens = [
         _ACTOR.set(owner_id),
         _REQUEST_ID.set(request_id),
         _CONVERSATION_ID.set(conversation_id),
+        _BILLING_SOURCE.set(source),
     ]
     try:
         yield
     finally:
+        _BILLING_SOURCE.reset(tokens[3])
         _CONVERSATION_ID.reset(tokens[2])
         _REQUEST_ID.reset(tokens[1])
         _ACTOR.reset(tokens[0])
@@ -77,6 +88,7 @@ class QuotaTransport(httpx.AsyncBaseTransport):
             owner_id,
             conversation_id=_CONVERSATION_ID.get(),
             request_id=_REQUEST_ID.get(),
+            billing_source=current_billing_source(),
         )
         return await self._inner.handle_async_request(request)
 

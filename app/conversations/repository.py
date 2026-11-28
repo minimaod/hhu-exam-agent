@@ -676,6 +676,35 @@ class ConversationRepository:
             ).fetchone()
         return row is not None
 
+    def set_turn_billing(
+        self, billing_source: str | None, credential_version: int | None
+    ) -> None:
+        self._default_billing_source = billing_source
+        self._default_credential_version = credential_version
+
+    def get_turn_billing(
+        self, conversation_id: str, request_id: str
+    ) -> tuple[str | None, int | None]:
+        """读取指定轮次记录的计费来源与凭据版本（历史行返回 None）。"""
+
+        with self._read() as connection:
+            row = connection.execute(
+                """
+                SELECT t.billing_source, t.credential_version
+                FROM conversation_turns t
+                JOIN conversations c ON c.id = t.conversation_id
+                WHERE t.conversation_id = ? AND t.request_id = ?
+                """
+                + (" AND c.owner_id = ?" if self._owner_id is not None else ""),
+                (conversation_id, request_id)
+                + ((self._owner_id,) if self._owner_id is not None else ()),
+            ).fetchone()
+        if row is None:
+            return None, None
+        source = str(row["billing_source"]) if row["billing_source"] is not None else None
+        version = int(row["credential_version"]) if row["credential_version"] is not None else None
+        return source, version
+
     def start_turn(
         self,
         conversation_id: str,
@@ -687,11 +716,23 @@ class ConversationRepository:
         attachments: Sequence[tuple[str, str]] = (),
         lease_token: str | None = None,
         workbench_source: WorkbenchSource | None = None,
+        billing_source: str | None = None,
+        credential_version: int | None = None,
     ) -> Turn:
         """原子接受一轮输入：分配序号、绑定附件、更新标题/时间、写入 running。"""
 
         now = _now()
         canonical = input_json or query_input(query)
+        effective_billing_source = (
+            billing_source
+            if billing_source is not None
+            else getattr(self, "_default_billing_source", None)
+        )
+        effective_credential_version = (
+            credential_version
+            if credential_version is not None
+            else getattr(self, "_default_credential_version", None)
+        )
 
         with self._write() as connection:
             conversation = connection.execute(
@@ -725,8 +766,9 @@ class ConversationRepository:
                     """
                     INSERT INTO conversation_turns (
                         conversation_id, request_id, seq, query, status,
-                        kind, input_json, started_at, output_json
-                    ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)
+                        kind, input_json, started_at, output_json,
+                        billing_source, credential_version
+                    ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         conversation_id,
@@ -738,6 +780,8 @@ class ConversationRepository:
                         now,
                         json.dumps({"_recovery": {"workbench_source": workbench_source.model_dump()}}, ensure_ascii=False)
                         if workbench_source else None,
+                        effective_billing_source,
+                        effective_credential_version,
                     ),
                 )
             except sqlite3.IntegrityError as exc:

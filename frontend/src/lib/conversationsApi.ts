@@ -1168,6 +1168,7 @@ function isTurnErrorCode(value: unknown): value is TurnErrorCode {
   return (
     value === "MODEL_UNAVAILABLE" ||
     value === "MODEL_AUTH_FAILED" ||
+    value === "MODEL_BALANCE_INSUFFICIENT" ||
     value === "MODEL_RATE_LIMITED" ||
     value === "MODEL_TIMEOUT" ||
     value === "MODEL_RESPONSE_INVALID" ||
@@ -1179,6 +1180,7 @@ function isTurnErrorCode(value: unknown): value is TurnErrorCode {
     value === "QUESTION_BANK_UNAVAILABLE" ||
     value === "STORAGE_UNAVAILABLE" ||
     value === "MODEL_QUOTA_EXCEEDED" ||
+    value === "PERSONAL_MODEL_QUOTA_EXCEEDED" ||
     value === "IMAGE_QUOTA_EXCEEDED" ||
     value === "QUOTA_STORAGE_UNAVAILABLE" ||
     value === "TURN_IN_PROGRESS"

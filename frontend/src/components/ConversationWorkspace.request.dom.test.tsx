@@ -143,7 +143,6 @@ describe("真实工作区 → streamTurn → fetch 请求链路", () => {
   test("失败后练习与主输入草稿按会话隔离，返回原会话仍可编辑", async () => {
     await open({ fail: true });
     fireEvent.change(screen.getByLabelText("最终答案"), { target: { value: "A 卡片答案" } });
-    fireEvent.change(screen.getByLabelText("解题步骤 / 推导思路（选填）"), { target: { value: "A 卡片过程" } });
     fireEvent.change(screen.getByRole("textbox", { name: "学习指令" }), { target: { value: "A 主输入答案" } });
     fireEvent.click(screen.getByRole("button", { name: "提交作答并评价" }));
     await screen.findByRole("alert");
@@ -155,7 +154,6 @@ describe("真实工作区 → streamTurn → fetch 请求链路", () => {
     fireEvent.click(screen.getByRole("button", { name: /请求链路 A/ }));
     await screen.findByRole("heading", { name: "请求链路 A" });
     expect((screen.getByLabelText("最终答案") as HTMLInputElement).value).toBe("A 卡片答案");
-    expect((screen.getByLabelText("解题步骤 / 推导思路（选填）") as HTMLTextAreaElement).value).toBe("A 卡片过程");
     expect((screen.getByRole("textbox", { name: "学习指令" }) as HTMLTextAreaElement).value).toBe("A 主输入答案");
   });
   test.each(["failed", "partial"])("%s 结果保留草稿，重试只引用原轮次", async (status) => {
@@ -178,19 +176,16 @@ describe("真实工作区 → streamTurn → fetch 请求链路", () => {
     await screen.findByText("未完成");
     expect(screen.queryByRole("button", { name: "重试未完成步骤" })).toBeNull();
   });
-  test.each([true, false])("卡片过程独立发送、保存、显示与刷新；填写答案=%s", async (withAnswer) => {
+  test("卡片最终答案独立发送、保存与刷新，不影响主输入区", async () => {
     const state = await open();
-    if (withAnswer) fireEvent.change(screen.getByLabelText("最终答案"), { target: { value: "[10,20]" } });
-    fireEvent.change(screen.getByLabelText("解题步骤 / 推导思路（选填）"), { target: { value: "y 与 x 引用同一列表，+= 原地修改。" } });
+    fireEvent.change(screen.getByLabelText("最终答案"), { target: { value: "[10,20]" } });
     fireEvent.change(screen.getByRole("textbox", { name: "学习指令" }), { target: { value: "主输入区旧过程" } });
     fireEvent.click(screen.getByRole("button", { name: "提交作答并评价" }));
     await waitFor(() => expect(state.requests).toHaveLength(1));
-    expect(state.requests[0]).toMatchObject({ kind: "exercise", exercise_id: eid, solution_text: "y 与 x 引用同一列表，+= 原地修改。" });
-    expect(state.requests[0].student_answer).toBe(withAnswer ? "[10,20]" : undefined);
-    await screen.findAllByText("解题步骤：");
+    expect(state.requests[0]).toMatchObject({ kind: "exercise", exercise_id: eid, student_answer: "[10,20]" });
     expect((screen.getByRole("textbox", { name: "学习指令" }) as HTMLTextAreaElement).value).toBe("主输入区旧过程");
     await state.refresh();
-    expect(screen.getAllByText(/y 与 x 引用同一列表/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/\[10,20\]/).length).toBeGreaterThan(0);
   });
 
   test("主输入框发送普通请求，无附加答案过程抽屉", async () => {
@@ -256,10 +251,9 @@ describe("真实工作区 → streamTurn → fetch 请求链路", () => {
     });
     expect(screen.queryByText(/参考解答与推导/)).toBeNull();
     fireEvent.change(screen.getByLabelText("最终答案"), { target: { value: "1" } });
-    fireEvent.change(screen.getByLabelText("解题步骤 / 推导思路（选填）"), { target: { value: "补充步骤" } });
     fireEvent.click(screen.getByRole("button", { name: "补充并重新评价" }));
     await waitFor(() => expect(state.requests).toHaveLength(1));
-    expect(state.requests[0]).toMatchObject({ attempt_kind: "supplement", solution_text: "补充步骤" });
+    expect(state.requests[0]).toMatchObject({ attempt_kind: "supplement", student_answer: "1" });
   });
 
   test("409 后详情读取失败，告警与草稿仍保留，恢复记录后可继续", async () => {

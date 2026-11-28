@@ -10,6 +10,7 @@ import AuthPage, { type AuthMode } from "./auth/AuthPage";
 import { AuthProvider, storageKeyFor, useAuth } from "./auth/AuthContext";
 import UserMenu from "./auth/UserMenu";
 import ContributeModal from "./components/ContributeModal";
+import ModelSettingsModal from "./components/ModelSettingsModal";
 import { fetchMemoryCourses } from "./lib/memoryApi";
 import { listMistakeRecords } from "./lib/mistakesApi";
 import { fetchHealth, HealthCheckError } from "./lib/healthApi";
@@ -169,6 +170,8 @@ function AppShell() {
     null,
   );
   const [contributeOpen, setContributeOpen] = useState(false);
+  const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
+  const [usageRefreshKey, setUsageRefreshKey] = useState(0);
 
   const openAuth = useCallback((mode: AuthMode, nextView: PrivateView | null = null) => {
     setAuthMode(mode);
@@ -608,7 +611,10 @@ function AppShell() {
               <span className="theme-switch-arrow" aria-hidden="true">⇄</span>
             </span>
           </button>
-          <UserMenu onLogin={() => openAuth("login")} onRegister={() => openAuth("register")} />
+          <UserMenu
+            onLogin={() => openAuth("login")}
+            onRegister={() => openAuth("register")}
+          />
           <SiteFooterLinks />
         </div>
       </aside>
@@ -629,6 +635,11 @@ function AppShell() {
               onLearningChanged={refreshLearningCounts}
               prefillDraft={prefillDraft}
               onPrefillConsumed={() => setPrefillDraft(null)}
+              usageRefreshKey={usageRefreshKey}
+              onOpenModelSettings={() => {
+                closeDrawer();
+                setModelSettingsOpen(true);
+              }}
             />
           </div>
         )}
@@ -817,6 +828,13 @@ function AppShell() {
       </nav>
       {user && contributeOpen && (
         <ContributeModal onClose={() => setContributeOpen(false)} />
+      )}
+      {user && (
+        <ModelSettingsModal
+          open={modelSettingsOpen}
+          onClose={() => setModelSettingsOpen(false)}
+          onChanged={() => setUsageRefreshKey((k) => k + 1)}
+        />
       )}
     </div>
   );

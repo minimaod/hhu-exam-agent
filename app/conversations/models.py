@@ -308,6 +308,7 @@ class Turn(BaseModel):
                     self.error is not None
                     and self.error.code in {
                         "MODEL_QUOTA_EXCEEDED",
+                        "PERSONAL_MODEL_QUOTA_EXCEEDED",
                         "QUOTA_STORAGE_UNAVAILABLE",
                     }
                 )

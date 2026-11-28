@@ -17,7 +17,7 @@ class QuotaError(QueryError):
 
 
 class ModelQuotaExceeded(QuotaError):
-    """个人或全站模型请求额度已满。"""
+    """个人、全站或个人 API 保护上限模型请求额度已满。"""
 
     def __init__(
         self,
@@ -30,12 +30,26 @@ class ModelQuotaExceeded(QuotaError):
         self.limit = limit
         self.used = used
         self.reset_at = reset_at
-        label = "你的" if scope == "user" else "全站的"
-        message = (
-            f"{label}今日模型请求额度已用完（{used}/{limit}），"
-            f"北京时间 {reset_at:%m月%d日 %H:%M} 重置。"
-        )
-        super().__init__("MODEL_QUOTA_EXCEEDED", message)
+        if scope == "personal":
+            code = "PERSONAL_MODEL_QUOTA_EXCEEDED"
+            message = (
+                f"你的个人 API 今日请求已达到本站保护上限（{used}/{limit}），"
+                f"北京时间 {reset_at:%m月%d日 %H:%M} 重置。"
+            )
+        elif scope == "personal_key_verify":
+            code = "PERSONAL_KEY_VERIFY_QUOTA_EXCEEDED"
+            message = (
+                f"今日个人 API 密钥验证次数已达上限（{used}/{limit}），"
+                f"北京时间 {reset_at:%m月%d日 %H:%M} 重置。"
+            )
+        else:
+            code = "MODEL_QUOTA_EXCEEDED"
+            label = "你的" if scope == "user" else "全站的"
+            message = (
+                f"{label}今日模型请求额度已用完（{used}/{limit}），"
+                f"北京时间 {reset_at:%m月%d日 %H:%M} 重置。"
+            )
+        super().__init__(code, message)
 
     def quota(self) -> dict[str, object]:
         return {

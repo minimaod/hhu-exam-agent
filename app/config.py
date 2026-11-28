@@ -4,13 +4,19 @@
 读取时环境变量优先；.env 的值不会写回 os.environ。
 """
 
+from __future__ import annotations
+
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 from uuid import UUID
 
 from dotenv import dotenv_values
+
+if TYPE_CHECKING:
+    from app.security.crypto import ApiKeyCipher
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -194,6 +200,8 @@ def load_auth_config_state() -> AuthConfigState:
 DEFAULT_MODEL_DAILY_LIMIT = 30
 DEFAULT_SITE_DAILY_LIMIT = 500
 DEFAULT_IMAGE_DAILY_LIMIT = 20
+DEFAULT_PERSONAL_MODEL_DAILY_LIMIT = 300
+DEFAULT_PERSONAL_KEY_VERIFY_DAILY_LIMIT = 10
 
 
 @dataclass(frozen=True)
@@ -201,6 +209,8 @@ class UsageConfigState:
     model_requests: int = DEFAULT_MODEL_DAILY_LIMIT
     site_requests: int = DEFAULT_SITE_DAILY_LIMIT
     images: int = DEFAULT_IMAGE_DAILY_LIMIT
+    personal_model_requests: int = DEFAULT_PERSONAL_MODEL_DAILY_LIMIT
+    personal_key_verifications: int = DEFAULT_PERSONAL_KEY_VERIFY_DAILY_LIMIT
     unlimited_owner_id: str | None = None
     error: str | None = None
 
@@ -240,9 +250,98 @@ def load_usage_config_state() -> UsageConfigState:
                 "HHU_IMAGE_DAILY_LIMIT",
                 DEFAULT_IMAGE_DAILY_LIMIT,
             ),
+            personal_model_requests=_parse_limit(
+                source.get("HHU_PERSONAL_MODEL_DAILY_LIMIT"),
+                "HHU_PERSONAL_MODEL_DAILY_LIMIT",
+                DEFAULT_PERSONAL_MODEL_DAILY_LIMIT,
+            ),
+            personal_key_verifications=_parse_limit(
+                source.get("HHU_PERSONAL_KEY_VERIFY_DAILY_LIMIT"),
+                "HHU_PERSONAL_KEY_VERIFY_DAILY_LIMIT",
+                DEFAULT_PERSONAL_KEY_VERIFY_DAILY_LIMIT,
+            ),
         )
     except (ValueError, QueryConfigError) as exc:
         return UsageConfigState(error=f"用量配置无效：{exc}")
+
+
+# ---------------------------------------------------------------------------
+# F018：个人 API 加密与模型基础配置
+# ---------------------------------------------------------------------------
+
+DEFAULT_ENCRYPTION_KEY_ID = "k1"
+PERSONAL_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+PERSONAL_DEEPSEEK_MODEL = "deepseek-flash"
+
+
+@dataclass(frozen=True)
+class PersonalApiConfigState:
+    """个人 API 所需的加密主密钥与锁定的官方 DeepSeek 接口地址/已验证模型。
+
+    个人密钥绝不继承平台的 DEEPSEEK_BASE_URL / DEEPSEEK_MODEL，避免将学生密钥
+    发送至非官方或非 HTTPS 地址。
+    """
+
+    cipher: ApiKeyCipher | None = None
+    base_url: str = PERSONAL_DEEPSEEK_BASE_URL
+    model: str = PERSONAL_DEEPSEEK_MODEL
+    error: str | None = None
+    provider_error: str | None = None
+
+
+def load_personal_api_config_state() -> PersonalApiConfigState:
+    """读取个人 API 加密配置；个人模式固定走官方 HTTPS 地址与已验证模型。"""
+
+    from app.security.crypto import ApiKeyCipher, KeyCryptoError, decode_master_key
+
+    source = _SettingsSource(ENV_FILE)
+
+    try:
+        raw_primary = source.get("HHU_API_KEY_ENCRYPTION_KEY")
+        if not raw_primary:
+            return PersonalApiConfigState(
+                cipher=None,
+                base_url=PERSONAL_DEEPSEEK_BASE_URL,
+                model=PERSONAL_DEEPSEEK_MODEL,
+                error="服务端尚未配置个人 API 加密主密钥（HHU_API_KEY_ENCRYPTION_KEY）。",
+                provider_error=None,
+            )
+        key_id = source.get("HHU_API_KEY_ENCRYPTION_KEY_ID", DEFAULT_ENCRYPTION_KEY_ID) or DEFAULT_ENCRYPTION_KEY_ID
+        keys: dict[str, bytes] = {
+            key_id: decode_master_key(raw_primary, name="HHU_API_KEY_ENCRYPTION_KEY")
+        }
+        fallback_raw = source.get("HHU_API_KEY_ENCRYPTION_FALLBACK_KEYS")
+        if fallback_raw:
+            for item in fallback_raw.split(","):
+                entry = item.strip()
+                if not entry:
+                    continue
+                if ":" not in entry:
+                    raise KeyCryptoError(
+                        "HHU_API_KEY_ENCRYPTION_FALLBACK_KEYS 条目必须为 key_id:base64key 格式。"
+                    )
+                fb_id, fb_key = entry.split(":", 1)
+                fb_id = fb_id.strip()
+                if not fb_id or fb_id in keys:
+                    raise KeyCryptoError("HHU_API_KEY_ENCRYPTION_FALLBACK_KEYS 中存在空或重复的 key_id。")
+                keys[fb_id] = decode_master_key(
+                    fb_key, name=f"HHU_API_KEY_ENCRYPTION_FALLBACK_KEYS[{fb_id}]"
+                )
+        return PersonalApiConfigState(
+            cipher=ApiKeyCipher(primary_key_id=key_id, keys=keys),
+            base_url=PERSONAL_DEEPSEEK_BASE_URL,
+            model=PERSONAL_DEEPSEEK_MODEL,
+            error=None,
+            provider_error=None,
+        )
+    except (KeyCryptoError, QueryConfigError) as exc:
+        return PersonalApiConfigState(
+            cipher=None,
+            base_url=PERSONAL_DEEPSEEK_BASE_URL,
+            model=PERSONAL_DEEPSEEK_MODEL,
+            error=f"个人 API 加密配置无效：{exc}",
+            provider_error=None,
+        )
 
 
 # ---------------------------------------------------------------------------

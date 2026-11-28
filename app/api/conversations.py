@@ -8,7 +8,7 @@ import asyncio
 import logging
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
-from typing import Annotated, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 from uuid import UUID, uuid4
 
 import anyio
@@ -228,15 +228,32 @@ def get_conversation_service_state(
         )
     repository = ConversationRepository(state.db_path).scoped(user.id)
 
-    settings = config.settings
     client = getattr(request.app.state, "model_http_client", None)
     quota = getattr(request.app.state, "usage_gate", None)
     usage_config = getattr(request.app.state, "usage_config", None)
     usage_error = getattr(usage_config, "error", None)
-    if usage_error:
-        # 额度配置无效时不创建任何真实模型适配器，避免绕过记账。
-        settings = None
+    model_settings = getattr(request.app.state, "model_settings_service", None)
     lease_registry = getattr(request.app.state, "lease_registry", None)
+
+    # 凭据在取得账号执行占用后才冻结写入 active_settings[0]；依赖注入阶段不提前解密。
+    active_settings: list[Any] = [None if usage_error else config.settings]
+
+    def _apply_settings(resolved_settings: Any) -> None:
+        active_settings[0] = None if usage_error else resolved_settings
+
+    def _current_settings():
+        current = active_settings[0]
+        if current is None:
+            from app.conversations.errors import ConversationQueryUnavailableError
+
+            raise ConversationQueryUnavailableError(
+                usage_error or config.error or "会话所需的模型尚未配置。"
+            )
+        return current
+
+    can_bind_models = (not usage_error) and (
+        config.settings is not None or model_settings is not None
+    )
     make_query: Callable[[], QueryService] | None = None
     make_tutor: Callable[[], DeepSeekTutor] | None = None
     make_router: Callable[[], DeepSeekIntentRouter] | None = None
@@ -244,35 +261,35 @@ def get_conversation_service_state(
     make_scheduler: Callable[[], SchedulerAgent] | None = None
     make_reply: Callable[[], StreamingReply] | None = None
     make_auth_verifier: Callable[[], Any] | None = None
-    if settings is not None:
+    if can_bind_models:
 
         def _make_query() -> QueryService:
             return QueryService(
                 understand=DeepSeekUnderstanding(
-                    settings, http_async_client=client
+                    _current_settings(), http_async_client=client
                 ),
                 papers=papers,
             )
 
         def _make_tutor() -> DeepSeekTutor:
-            return DeepSeekTutor(settings, http_async_client=client)
+            return DeepSeekTutor(_current_settings(), http_async_client=client)
 
         def _make_router() -> DeepSeekIntentRouter:
-            return DeepSeekIntentRouter(settings, http_async_client=client)
+            return DeepSeekIntentRouter(_current_settings(), http_async_client=client)
 
         def _make_exercise_agent() -> DeepSeekExerciseAgent:
-            return DeepSeekExerciseAgent(settings, http_async_client=client)
+            return DeepSeekExerciseAgent(_current_settings(), http_async_client=client)
 
         def _make_scheduler() -> SchedulerAgent:
-            return SchedulerAgent(settings, http_async_client=client)
+            return SchedulerAgent(_current_settings(), http_async_client=client)
 
         def _make_reply() -> StreamingReply:
-            return StreamingReply(settings, http_async_client=client)
+            return StreamingReply(_current_settings(), http_async_client=client)
 
         def _make_auth_verifier():
             from app.conversations.authorization import DeepSeekAuthVerifier
 
-            return DeepSeekAuthVerifier(settings, http_async_client=client)
+            return DeepSeekAuthVerifier(_current_settings(), http_async_client=client)
 
         make_query = _make_query
         make_tutor = _make_tutor
@@ -316,6 +333,12 @@ def get_conversation_service_state(
             quota=quota,
             usage_error=usage_error,
             lease_registry=lease_registry,
+            billing_source="platform",
+            credential_version=0,
+            billing_error=None,
+            model_settings_service=model_settings,
+            platform_config=config,
+            apply_model_settings=_apply_settings,
         ),
         error=None,
     )

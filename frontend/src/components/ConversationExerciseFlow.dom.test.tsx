@@ -225,9 +225,6 @@ describe("练习展示：一张题目主卡 + 每次作答回执", () => {
     await waitFor(() => expect(document.activeElement).toBe(answerInput));
 
     fireEvent.change(answerInput, { target: { value: "5" } });
-    fireEvent.change(screen.getByLabelText("解题步骤 / 推导思路（选填）"), {
-      target: { value: "重新推导。" },
-    });
     fireEvent.click(screen.getByRole("button", { name: "提交订正并重新评价" }));
 
     await waitFor(() => {
@@ -237,7 +234,6 @@ describe("练习展示：一张题目主卡 + 每次作答回执", () => {
           query: "5",
           exerciseId: "exercise-1",
           studentAnswer: "5",
-          solutionText: "重新推导。",
           attemptKind: "correction",
         }),
       );

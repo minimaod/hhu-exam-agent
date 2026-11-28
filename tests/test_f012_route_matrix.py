@@ -66,6 +66,7 @@ PRIVATE_ROUTES = {
     ("GET", "/api/materials/pdfs/{material_id}/file"),
     ("POST", "/api/materials/pdfs/{material_id}/readability"),
     ("POST", "/api/materials/pdfs/{material_id}/ocr"),
+    ("GET", "/api/materials/pdfs/{material_id}/progress"),
     ("POST", "/api/materials/pdfs/{material_id}/guides"),
     ("GET", "/api/materials/guides/{guide_id}"),
     ("GET", "/api/materials/pdfs/{material_id}/pages/{page_no}"),
@@ -92,6 +93,10 @@ PRIVATE_ROUTES = {
     ("GET", "/api/conversations/{conversation_id}/delete-impact"),
     ("DELETE", "/api/conversations/{conversation_id}"),
     ("POST", "/api/contributions"),
+    ("GET", "/api/model-settings"),
+    ("PUT", "/api/model-settings/personal-key"),
+    ("PATCH", "/api/model-settings/mode"),
+    ("DELETE", "/api/model-settings/personal-key"),
 }
 
 ALL_ROUTES = PUBLIC_ROUTES | PRIVATE_ROUTES
@@ -120,6 +125,7 @@ OWNED_ROUTES = {
     ("GET", "/api/materials/pdfs/{material_id}/file"),
     ("POST", "/api/materials/pdfs/{material_id}/readability"),
     ("POST", "/api/materials/pdfs/{material_id}/ocr"),
+    ("GET", "/api/materials/pdfs/{material_id}/progress"),
     ("POST", "/api/materials/pdfs/{material_id}/guides"),
     ("GET", "/api/materials/guides/{guide_id}"),
     ("GET", "/api/materials/pdfs/{material_id}/pages/{page_no}"),
@@ -164,6 +170,10 @@ SESSION_ROUTES = {
     ("GET", "/api/me"),
     ("GET", "/api/usage/today"),
     ("POST", "/api/contributions"),
+    ("GET", "/api/model-settings"),
+    ("PUT", "/api/model-settings/personal-key"),
+    ("PATCH", "/api/model-settings/mode"),
+    ("DELETE", "/api/model-settings/personal-key"),
 }
 
 
@@ -198,8 +208,8 @@ def collect_api_operations(application: FastAPI) -> set[tuple[str, str]]:
 
 def test_actual_route_matrix_matches_plan() -> None:
     actual = collect_api_operations(app)
-    assert len(actual) == 65
     assert actual == ALL_ROUTES
+    assert len(actual) == len(ALL_ROUTES)
 
 
 def test_hidden_route_is_seen_and_reported_missing() -> None:
@@ -521,6 +531,7 @@ def test_a_b_isolation_on_owned_routes(
                         ("GET", f"/api/materials/pdfs/{a_mid}/file", None),
                         ("POST", f"/api/materials/pdfs/{a_mid}/readability", {"start_page": 1, "end_page": 1}),
                         ("POST", f"/api/materials/pdfs/{a_mid}/ocr", {"pages": [1]}),
+                        ("GET", f"/api/materials/pdfs/{a_mid}/progress", None),
                         ("POST", f"/api/materials/pdfs/{a_mid}/guides", {"start_page": 1, "end_page": 1}),
                         ("GET", f"/api/materials/guides/{fake_gid}", None),
                         ("GET", f"/api/materials/pdfs/{a_mid}/pages/1", None),
@@ -555,6 +566,7 @@ def test_a_b_isolation_on_owned_routes(
                             ("GET", "/api/materials/pdfs/{material_id}/file"),
                             ("POST", "/api/materials/pdfs/{material_id}/readability"),
                             ("POST", "/api/materials/pdfs/{material_id}/ocr"),
+                            ("GET", "/api/materials/pdfs/{material_id}/progress"),
                             ("POST", "/api/materials/pdfs/{material_id}/guides"),
                             ("GET", "/api/materials/guides/{guide_id}"),
                             ("GET", "/api/materials/pdfs/{material_id}/pages/{page_no}"),
@@ -648,6 +660,25 @@ def test_a_b_isolation_on_owned_routes(
             data={"course": "   ", "year": "2024"},
             files={"file": ("exam.pdf", b"%PDF-1.4\n", "application/pdf")},
         ).status_code == 422
+        session_executed.add(("GET", "/api/model-settings"))
+        assert a.get("/api/model-settings").status_code == 200
+        session_executed.add(("PUT", "/api/model-settings/personal-key"))
+        assert a.put(
+            "/api/model-settings/personal-key",
+            json={"api_key": "short"},
+            headers=TEST_CSRF_HEADERS,
+        ).status_code == 422
+        session_executed.add(("PATCH", "/api/model-settings/mode"))
+        assert a.patch(
+            "/api/model-settings/mode",
+            json={"mode": "platform"},
+            headers=TEST_CSRF_HEADERS,
+        ).status_code == 200
+        session_executed.add(("DELETE", "/api/model-settings/personal-key"))
+        assert a.delete(
+            "/api/model-settings/personal-key",
+            headers=TEST_CSRF_HEADERS,
+        ).status_code == 200
         session_executed.add(("POST", "/api/auth/logout"))
         assert a.post("/api/auth/logout", headers=TEST_CSRF_HEADERS).status_code == 204
         assert a.get("/api/me").status_code == 401

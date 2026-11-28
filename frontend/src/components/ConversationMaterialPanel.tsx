@@ -187,7 +187,7 @@ export default function ConversationMaterialPanel({
               )}
               {!requiresCheck && pendingPages.length > 0 && (
                 <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
-                  <p>待识别 {pendingPages.length} 页，预计 {pendingPages.length} 次模型请求。每批最多将 8 页图片发送给 DeepSeek，并保存结果。</p>
+                  <p>共 {pendingPages.length} 页待识别，识别完成后即可生成复习内容。</p>
                   <button
                     type="button"
                     className="quiet-button mt-1"
@@ -210,7 +210,7 @@ export default function ConversationMaterialPanel({
               )}
               {!requiresCheck && failedPages.length > 0 && (
                 <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
-                  <p>第 {failedPages.join("、")} 页识别失败。重试会将这些页的图片发送给 DeepSeek，预计 {failedPages.length} 次模型请求。</p>
+                  <p>第 {failedPages.join("、")} 页识别失败，可重新识别这些页面。</p>
                   <button
                     type="button"
                     className="quiet-button mt-1"

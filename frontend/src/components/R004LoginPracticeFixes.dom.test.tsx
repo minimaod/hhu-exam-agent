@@ -141,8 +141,8 @@ describe("R004 登录与做题体验返修", () => {
     expect(header?.textContent).toContain("2024-2025 高等数学期末试卷");
     expect(header?.textContent).toContain("微分中值定理");
 
-    const input = screen.getByLabelText("输入你的答案");
-    const submitBtn = screen.getByRole("button", { name: "提交核对" });
+    const input = screen.getByLabelText("最终答案");
+    const submitBtn = screen.getByRole("button", { name: "提交作答并评价" });
     expect(
       input.compareDocumentPosition(submitBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
@@ -154,11 +154,11 @@ describe("R004 登录与做题体验返修", () => {
     expect(screen.getByRole("button", { name: "生成一道变式" })).toBeTruthy();
   });
 
-  it("5. 练习卡步骤框首次打开为空且不显示冗余占位提示文字", () => {
+  it("5. 练习卡移除解题步骤大文本框，保留最终答案输入框与上传过程图按钮", () => {
     render(<ExerciseCard exercise={makeExercise()} onSubmitAnswer={vi.fn()} />);
-    const textarea = screen.getByLabelText("解题步骤 / 推导思路（选填）") as HTMLTextAreaElement;
-    expect(textarea.value).toBe("");
-    expect(textarea.getAttribute("placeholder")).toBeNull();
+    expect(screen.queryByLabelText("解题步骤 / 推导思路（选填）")).toBeNull();
+    const input = screen.getByLabelText("最终答案") as HTMLInputElement;
+    expect(input.value).toBe("");
     expect(screen.getByRole("button", { name: "＋ 上传过程图" })).toBeTruthy();
   });
 

@@ -145,7 +145,7 @@ describe("F017 体验修复前端回归", () => {
     );
 
     // 粘贴图片触发 onAddImages
-    fireEvent.paste(screen.getByLabelText("解题步骤 / 推导思路（选填）"), {
+    fireEvent.paste(screen.getByLabelText("最终答案"), {
       clipboardData: { items: [{ kind: "file", getAsFile: () => pngFile }] },
     });
     expect(onAddImages).toHaveBeenCalledWith("ex-1", [pngFile]);

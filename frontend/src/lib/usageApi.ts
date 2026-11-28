@@ -2,7 +2,7 @@
 
 import { apiFetch } from "./apiFetch.ts";
 
-export type QuotaScope = "user" | "site" | "image";
+export type QuotaScope = "user" | "site" | "image" | "personal" | "personal_key_verify";
 
 export type QuotaInfo = {
   scope: QuotaScope;
@@ -20,7 +20,10 @@ type DailyUsage = {
 export type UsageSnapshot = {
   date: string;
   reset_at: string;
+  billing_mode?: "platform" | "personal";
+  has_personal_key?: boolean;
   requests: DailyUsage;
+  personal_requests?: DailyUsage;
   site_exhausted: boolean;
   images: DailyUsage;
   active_turn: boolean;
@@ -39,7 +42,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function parseQuotaInfo(value: unknown): QuotaInfo | null {
   if (!isRecord(value)) return null;
   const scope = value.scope;
-  if (scope !== "user" && scope !== "site" && scope !== "image") return null;
+  if (
+    scope !== "user" &&
+    scope !== "site" &&
+    scope !== "image" &&
+    scope !== "personal" &&
+    scope !== "personal_key_verify"
+  ) {
+    return null;
+  }
   if (
     typeof value.limit !== "number" ||
     !Number.isInteger(value.limit) ||
@@ -87,10 +98,21 @@ function parseUsage(payload: unknown): UsageSnapshot {
   ) {
     throw new Error("后端返回的用量格式不符合约定。");
   }
+  const billingMode =
+    payload.billing_mode === "personal" || payload.billing_mode === "platform"
+      ? payload.billing_mode
+      : undefined;
+  const hasPersonalKey =
+    typeof payload.has_personal_key === "boolean" ? payload.has_personal_key : undefined;
+  const personalRequests =
+    payload.personal_requests !== undefined ? parseDailyUsage(payload.personal_requests) ?? undefined : undefined;
   return {
     date: payload.date,
     reset_at: payload.reset_at,
+    ...(billingMode !== undefined ? { billing_mode: billingMode } : {}),
+    ...(hasPersonalKey !== undefined ? { has_personal_key: hasPersonalKey } : {}),
     requests,
+    ...(personalRequests ? { personal_requests: personalRequests } : {}),
     site_exhausted: payload.site_exhausted,
     images,
     active_turn: payload.active_turn,
@@ -159,8 +181,14 @@ export function formatResetTime(resetAt: string): string {
 }
 
 export function quotaBlocksRequests(usage: UsageSnapshot | null): boolean {
+  if (!usage) return false;
+  if (usage.billing_mode === "personal") {
+    if (!usage.has_personal_key) return true;
+    const personal = usage.personal_requests;
+    return Boolean(personal && personal.remaining !== null && personal.remaining <= 0);
+  }
   return Boolean(
-    usage && ((usage.requests.remaining !== null && usage.requests.remaining <= 0) || usage.site_exhausted),
+    (usage.requests.remaining !== null && usage.requests.remaining <= 0) || usage.site_exhausted,
   );
 }
 
@@ -169,6 +197,16 @@ export function quotaBlocksImages(usage: UsageSnapshot | null): boolean {
 }
 
 export function quotaReason(usage: UsageSnapshot): string | null {
+  if (usage.billing_mode === "personal") {
+    if (!usage.has_personal_key) {
+      return "当前已选择个人 API 模式，但尚未配置个人密钥，请前往「模型服务」配置或主动切回平台体验额度";
+    }
+    const personal = usage.personal_requests;
+    if (personal && personal.remaining !== null && personal.remaining <= 0) {
+      return `你的个人 API 今日请求已达到本站保护上限（${personal.limit} 次）`;
+    }
+    return null;
+  }
   if (usage.requests.remaining !== null && usage.requests.remaining <= 0) {
     return `你今天的 ${usage.requests.limit} 次模型请求已用完`;
   }

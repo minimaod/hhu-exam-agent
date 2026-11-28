@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import httpx
 
@@ -22,6 +23,7 @@ from app.api.health import router as health_router
 from app.api.materials import router as materials_router
 from app.api.memory import router as memory_router
 from app.api.mistakes import router as mistakes_router
+from app.api.model_settings import router as model_settings_router
 from app.api.papers import router as papers_router
 from app.api.query import router as query_router
 from app.api.usage import router as usage_router
@@ -32,8 +34,12 @@ from app.config import (
     load_auth_config_state,
     load_config_state,
     load_contribution_config_state,
+    load_personal_api_config_state,
     load_usage_config_state,
 )
+from app.model_settings.errors import PersonalApiError
+from app.model_settings.repository import ModelSettingsRepository
+from app.model_settings.service import ModelSettingsService
 from app.contributions.errors import (
     ContributionInvalidError,
     ContributionParseTimeoutError,
@@ -99,16 +105,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.query_config = load_config_state()
     app.state.auth_config = load_auth_config_state()
     app.state.usage_config = load_usage_config_state()
+    app.state.personal_api_config = load_personal_api_config_state()
     app.state.material_config = MaterialConfigState()
     app.state.contribution_config = load_contribution_config_state()
     app.state.conversation_store = build_store_state()
     app.state.question_runtime = build_question_runtime()
     app.state.usage_gate = None
     app.state.model_http_client = None
+    app.state.model_settings_service = None
     app.state.lease_registry = LeaseRegistry()
     store = app.state.conversation_store
     auth_config = app.state.auth_config
     usage_config = app.state.usage_config
+    personal_api_config = app.state.personal_api_config
     app.state.auth_service = None
 
     if store.db_path is not None and store.error is None:
@@ -129,12 +138,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 model_requests=usage_config.model_requests,
                 site_requests=usage_config.site_requests,
                 images=usage_config.images,
+                personal_model_requests=usage_config.personal_model_requests,
+                personal_key_verifications=usage_config.personal_key_verifications,
             ),
             unlimited_owner_id=usage_config.unlimited_owner_id,
         )
         app.state.model_http_client = httpx.AsyncClient(
             transport=QuotaTransport(app.state.usage_gate),
             timeout=None,
+        )
+    if store.db_path is not None and store.error is None:
+        from app.materials.service import MaterialService
+
+        app.state.model_settings_service = ModelSettingsService(
+            ModelSettingsRepository(store.db_path),
+            personal_config=personal_api_config,
+            usage_gate=app.state.usage_gate,
+            lease_registry=app.state.lease_registry,
+            active_task_checker=lambda owner_id: (
+                app.state.lease_registry.has_active_account_task(owner_id)
+                or MaterialService.has_active_in_memory_task(owner_id)
+            ),
         )
     if (
         store.db_path is not None
@@ -194,6 +218,9 @@ app.include_router(
 )
 app.include_router(
     usage_router, prefix="/api", dependencies=[Depends(require_user)]
+)
+app.include_router(
+    model_settings_router, prefix="/api", dependencies=[Depends(require_user)]
 )
 app.include_router(
     materials_router, prefix="/api", dependencies=[Depends(require_user)]
@@ -503,6 +530,44 @@ async def handle_quota_storage(
         status_code=503,
         content={"detail": exc.message, "code": exc.code},
     )
+
+
+@app.exception_handler(PersonalApiError)
+async def handle_personal_api_error(
+    request: Request,
+    exc: PersonalApiError,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.message, "code": exc.code},
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation_error(
+    request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    """敏感密钥配置接口的 422 校验错误严禁回显输入内容。"""
+
+    path = request.url.path
+    errors = exc.errors()
+    touches_secret = path == "/api/model-settings/personal-key" or any(
+        "api_key" in str(err.get("loc", "")) for err in errors
+    )
+    if touches_secret:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": "个人 API Key 请求格式无效，请检查后重试。",
+                "code": "PERSONAL_KEY_INVALID",
+            },
+        )
+    sanitized = [
+        {k: v for k, v in err.items() if k != "ctx"}
+        for err in errors
+    ]
+    return JSONResponse(status_code=422, content={"detail": sanitized})
 
 
 @app.exception_handler(QuestionError)

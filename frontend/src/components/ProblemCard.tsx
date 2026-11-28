@@ -35,7 +35,7 @@ export default function ProblemCard({
           <SourceBadge source={problem.source} />
           {recorded && <span className="sheet-badge">已记录到错题本</span>}
         </div>
-        <span>{problem.status === "explained" ? "已讲解" : "待补充"}</span>
+        {problem.status !== "explained" && <span>待补充</span>}
       </header>
 
       {showStatement && <p className="lesson-statement">

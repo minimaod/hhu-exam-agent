@@ -9,10 +9,11 @@ import json
 import shutil
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Iterator
 
 import anyio
 
@@ -101,6 +102,7 @@ from app.materials.storage import (
     save_material_pdf,
     try_delete_file,
 )
+from app.model_settings.errors import PersonalApiError
 from app.querying.errors import QueryError
 from app.quota.errors import QuotaError
 from app.quota.gate import UsageGate
@@ -111,7 +113,14 @@ class MaterialService:
     # 进程内正在执行模型生成的 guide_id 集合，用于删除冲突保护
     _active_generations: set[str] = set()
     _active_ocr: set[tuple[str, str]] = set()
+    _active_exam_solvers: set[tuple[str, str]] = set()
     _ocr_render_limit = anyio.CapacityLimiter(2)
+
+    @classmethod
+    def has_active_in_memory_task(cls, owner_id: str) -> bool:
+        return any(owner == owner_id for owner, _ in cls._active_ocr) or any(
+            owner == owner_id for owner, _ in cls._active_exam_solvers
+        )
     _progress_lock = threading.Lock()
     _progress_tasks: dict[str, tuple[str, MaterialProgressItem]] = {}
 
@@ -209,11 +218,13 @@ class MaterialService:
         attachments_root: Path | None = None,
         usage_gate: UsageGate | None = None,
         usage_error: str | None = None,
-        guide_generator_factory: Callable[[], DeepSeekGuideGenerator] | None = None,
-        exampass_generator_factory: Callable[[], DeepSeekExamPassGenerator] | None = None,
-        evaluator_factory: Callable[[], DeepSeekExerciseAgent] | None = None,
-        ocr_factory: Callable[[], MaterialOcr] | None = None,
-        exam_solver_factory: Callable[[], ExamSolver] | None = None,
+        lease_registry: Any | None = None,
+        guide_generator_factory: Callable[..., DeepSeekGuideGenerator] | None = None,
+        exampass_generator_factory: Callable[..., DeepSeekExamPassGenerator] | None = None,
+        evaluator_factory: Callable[..., DeepSeekExerciseAgent] | None = None,
+        ocr_factory: Callable[..., MaterialOcr] | None = None,
+        exam_solver_factory: Callable[..., ExamSolver] | None = None,
+        resolve_model_context: Callable[[], Any] | None = None,
     ) -> None:
         self._repo = repository
         self._config = config
@@ -221,11 +232,69 @@ class MaterialService:
         self._attachments_root = attachments_root if attachments_root is not None else ATTACHMENTS_ROOT
         self._usage_gate = usage_gate
         self._usage_error = usage_error
+        self._lease_registry = lease_registry
         self._guide_generator_factory = guide_generator_factory
         self._exampass_generator_factory = exampass_generator_factory
         self._evaluator_factory = evaluator_factory
         self._ocr_factory = ocr_factory
         self._exam_solver_factory = exam_solver_factory
+        self._resolve_model_context = resolve_model_context
+
+    @contextmanager
+    def _account_task_scope(self, prefix: str) -> Iterator[None]:
+        token = f"{prefix}:{uuid.uuid4()}"
+        if self._lease_registry is not None:
+            self._lease_registry.acquire_account_task(self._repo.owner_id, token)
+        try:
+            yield
+        finally:
+            if self._lease_registry is not None:
+                self._lease_registry.release_account_task(self._repo.owner_id, token)
+
+    def _resolve_billing(self) -> tuple[str, int, Any | None]:
+        if self._resolve_model_context is None:
+            return "platform", 0, None
+        from app.conversations.errors import ConversationQueryUnavailableError
+
+        try:
+            ctx = self._resolve_model_context()
+        except ConversationQueryUnavailableError:
+            # 平台密钥缺失时交由具体工厂决定（生产工厂仍抛 503，测试注入的假工厂不受阻）；
+            # 个人模式错误（PersonalApiError）不在此捕获，直接中止。
+            return "platform", 0, None
+        return str(ctx.billing_source), int(getattr(ctx, "credential_version", 0)), ctx.settings
+
+    @staticmethod
+    def _ensure_same_billing(
+        *,
+        origin_source: str | None,
+        origin_version: int | None,
+        current_source: str,
+        current_version: int,
+    ) -> None:
+        if origin_source is None:
+            return
+        if origin_source != current_source or (
+            origin_source == "personal"
+            and origin_version is not None
+            and origin_version != current_version
+        ):
+            from app.model_settings.errors import BillingSourceChangedError
+
+            raise BillingSourceChangedError()
+
+    @staticmethod
+    def _is_fatal_personal_error(exc: QueryError) -> bool:
+        return exc.code in {"MODEL_AUTH_FAILED", "MODEL_BALANCE_INSUFFICIENT"}
+
+    @staticmethod
+    def _build_with_settings(factory: Callable[..., Any], settings: Any | None) -> Any:
+        if settings is None:
+            return factory()
+        try:
+            return factory(settings)
+        except TypeError:
+            return factory()
 
     def list_materials(self) -> MaterialListResponse:
         return MaterialListResponse(items=self._repo.list_materials())
@@ -359,6 +428,7 @@ class MaterialService:
         page_numbers: list[int],
         *,
         conversation_id: str | None = None,
+        frozen_context: tuple[str, int, Any | None] | None = None,
     ) -> MaterialOcrResponse:
         mat = self._repo.get_material(material_id)
         if not page_numbers or len(page_numbers) > MAX_OCR_PAGES_PER_REQUEST:
@@ -418,39 +488,83 @@ class MaterialService:
             if missing:
                 if self._usage_error or self._usage_gate is None or self._ocr_factory is None:
                     raise MaterialStorageError(self._usage_error or "扫描页识别服务暂时不可用。")
-                ocr = self._ocr_factory()
-                pdf_path = resolve_material_pdf(self._materials_root, mat.stored_name)
-                with bind_actor(self._repo.owner_id, request_id=f"ocr:{uuid.uuid4()}"):
-                    for idx, page_no in enumerate(missing, start=1):
-                        try:
-                            self._usage_gate.ensure_available(self._repo.owner_id)
-                            image = await anyio.to_thread.run_sync(
-                                lambda: render_ocr_page_image(
-                                    pdf_path, page_no, timeout_seconds=self._config.parse_timeout_seconds
-                                ),
-                                limiter=self._ocr_render_limit,
-                            )
-                            page = await ocr.transcribe(image, page_no)
-                        except QuotaError:
-                            raise
-                        except (QueryError, MaterialInvalidError) as exc:
-                            self._repo.save_parsed_pages(mat.id, [FailedOcrPage(**asdict(original[page_no]))])
-                            failures.append(MaterialOcrFailure(page_no=page_no, message=str(exc)))
+                with self._account_task_scope("ocr"):
+                    if frozen_context is not None:
+                        billing_source, credential_version, model_settings = frozen_context
+                    else:
+                        billing_source, credential_version, model_settings = self._resolve_billing()
+                    # 已发起过 OCR 的待处理页也保留计费来源，覆盖断线与取消。
+                    recorded = self._repo.get_pages_ocr_billing(mat.id, missing)
+                    for page_no in missing:
+                        origin_source, origin_version = recorded.get(page_no, (None, None))
+                        if origin_source is None and describe_page(original[page_no]).status == "ocr_failed":
+                            origin_source = "platform"
+                        self._ensure_same_billing(
+                            origin_source=origin_source,
+                            origin_version=origin_version,
+                            current_source=billing_source,
+                            current_version=credential_version,
+                        )
+                    ocr = self._build_with_settings(self._ocr_factory, model_settings)
+                    pdf_path = resolve_material_pdf(self._materials_root, mat.stored_name)
+                    with bind_actor(
+                        self._repo.owner_id,
+                        request_id=f"ocr:{uuid.uuid4()}",
+                        billing_source=billing_source,
+                    ):
+                        for idx, page_no in enumerate(missing, start=1):
+                            try:
+                                if billing_source == "personal":
+                                    self._usage_gate.ensure_available(
+                                        self._repo.owner_id, billing_source="personal"
+                                    )
+                                else:
+                                    self._usage_gate.ensure_available(self._repo.owner_id)
+                                image = await anyio.to_thread.run_sync(
+                                    lambda: render_ocr_page_image(
+                                        pdf_path, page_no, timeout_seconds=self._config.parse_timeout_seconds
+                                    ),
+                                    limiter=self._ocr_render_limit,
+                                )
+                                self._repo.set_pages_ocr_billing(
+                                    mat.id, [page_no], billing_source, credential_version
+                                )
+                                page = await ocr.transcribe(image, page_no)
+                            except (QuotaError, PersonalApiError):
+                                raise
+                            except QueryError as exc:
+                                self._repo.save_parsed_pages(mat.id, [FailedOcrPage(**asdict(original[page_no]))])
+                                if billing_source == "personal" and self._is_fatal_personal_error(exc):
+                                    raise PersonalApiError(
+                                        exc.code, exc.message,
+                                        status_code=402 if exc.code == "MODEL_BALANCE_INSUFFICIENT" else 422,
+                                    ) from None
+                                failures.append(MaterialOcrFailure(page_no=page_no, message=str(exc)))
+                                if conversation_id:
+                                    self._update_progress(
+                                        task_id,
+                                        ocr_done=idx,
+                                        ocr_failed_pages=[f.page_no for f in failures],
+                                    )
+                                continue
+                            except MaterialInvalidError as exc:
+                                self._repo.save_parsed_pages(mat.id, [FailedOcrPage(**asdict(original[page_no]))])
+                                failures.append(MaterialOcrFailure(page_no=page_no, message=str(exc)))
+                                if conversation_id:
+                                    self._update_progress(
+                                        task_id,
+                                        ocr_done=idx,
+                                        ocr_failed_pages=[f.page_no for f in failures],
+                                    )
+                                continue
+                            self._repo.save_parsed_pages(mat.id, [page])
+                            (excluded if isinstance(page, ExcludedOcrPage) else recognized).append(page_no)
                             if conversation_id:
                                 self._update_progress(
                                     task_id,
                                     ocr_done=idx,
                                     ocr_failed_pages=[f.page_no for f in failures],
                                 )
-                            continue
-                        self._repo.save_parsed_pages(mat.id, [page])
-                        (excluded if isinstance(page, ExcludedOcrPage) else recognized).append(page_no)
-                        if conversation_id:
-                            self._update_progress(
-                                task_id,
-                                ocr_done=idx,
-                                ocr_failed_pages=[f.page_no for f in failures],
-                            )
             return MaterialOcrResponse(
                 recognized_pages=recognized,
                 excluded_pages=excluded,
@@ -487,42 +601,67 @@ class MaterialService:
         self._validate_page_range(page_count=mat.page_count, start_page=start, end_page=end)
         if self._usage_error or self._usage_gate is None or self._exam_solver_factory is None:
             raise MaterialStorageError(self._usage_error or "试卷解答服务暂时不可用。")
-        solver = self._exam_solver_factory()
-        cached_text = self._repo.get_cached_pages(mat.id, start, end)
-        pdf_path = resolve_material_pdf(self._materials_root, mat.stored_name)
-        result = ExamResult()
-        page_numbers = list(range(start, end + 1))
-        batch_size = EXAM_PAGES_PER_TURN if question_refs else EXAM_PAGES_PER_BATCH
-        for offset in range(0, len(page_numbers), batch_size):
-            batch_pages = page_numbers[offset:offset + batch_size]
-            try:
-                self._usage_gate.ensure_available(self._repo.owner_id)
-                inputs: list[tuple[int, str, bytes | None]] = []
-                for page_no in batch_pages:
-                    # 已缓存的文字仅作辅助，解题不等待新的文字提取。
-                    image = await anyio.to_thread.run_sync(
-                        lambda page_no=page_no: render_ocr_page_image(
-                            pdf_path, page_no, timeout_seconds=self._config.parse_timeout_seconds,
-                        ),
-                        limiter=self._ocr_render_limit,
-                    )
-                    cached = cached_text.get(page_no)
-                    inputs.append((page_no, cached.extracted_text if cached else "", image))
-                with bind_actor(self._repo.owner_id, conversation_id=conversation_id, request_id=f"exam:{uuid.uuid4()}"):
-                    batch = await solver.solve(
-                        query=query, focus=focus, answer_only=answer_only, question_refs=question_refs, pages=inputs,
-                    )
-            except (QueryError, MaterialInvalidError) as exc:
-                if not result.checked_pages:
-                    raise
-                result.unresolved.append(f"第 {batch_pages[0]} 页起尚未查看：{exc}")
-                result.next_page = batch_pages[0]
-                return result
-            result.checked_pages.extend(batch_pages)
-            result.answers.extend(batch.answers)
-            result.unresolved.extend(batch.unresolved)
-            if batch.no_match:
-                result.no_match = result.no_match or batch.no_match
+        exam_task_key = (self._repo.owner_id, f"{material_id}:{uuid.uuid4()}")
+        self._active_exam_solvers.add(exam_task_key)
+        try:
+            with self._account_task_scope("exam"):
+                billing_source, _cred_ver, model_settings = self._resolve_billing()
+                solver = self._build_with_settings(self._exam_solver_factory, model_settings)
+                cached_text = self._repo.get_cached_pages(mat.id, start, end)
+                pdf_path = resolve_material_pdf(self._materials_root, mat.stored_name)
+                result = ExamResult()
+                page_numbers = list(range(start, end + 1))
+                batch_size = EXAM_PAGES_PER_TURN if question_refs else EXAM_PAGES_PER_BATCH
+                for offset in range(0, len(page_numbers), batch_size):
+                    batch_pages = page_numbers[offset:offset + batch_size]
+                    try:
+                        if billing_source == "personal":
+                            self._usage_gate.ensure_available(
+                                self._repo.owner_id, billing_source="personal"
+                            )
+                        else:
+                            self._usage_gate.ensure_available(self._repo.owner_id)
+                        inputs: list[tuple[int, str, bytes | None]] = []
+                        for page_no in batch_pages:
+                            # 已缓存的文字仅作辅助，解题不等待新的文字提取。
+                            image = await anyio.to_thread.run_sync(
+                                lambda page_no=page_no: render_ocr_page_image(
+                                    pdf_path, page_no, timeout_seconds=self._config.parse_timeout_seconds,
+                                ),
+                                limiter=self._ocr_render_limit,
+                            )
+                            cached = cached_text.get(page_no)
+                            inputs.append((page_no, cached.extracted_text if cached else "", image))
+                        with bind_actor(
+                            self._repo.owner_id,
+                            conversation_id=conversation_id,
+                            request_id=f"exam:{uuid.uuid4()}",
+                            billing_source=billing_source,
+                        ):
+                            batch = await solver.solve(
+                                query=query, focus=focus, answer_only=answer_only, question_refs=question_refs, pages=inputs,
+                            )
+                    except PersonalApiError:
+                        raise
+                    except QueryError as exc:
+                        if self._is_fatal_personal_error(exc) or not result.checked_pages:
+                            raise
+                        result.unresolved.append(f"第 {batch_pages[0]} 页起尚未查看：{exc}")
+                        result.next_page = batch_pages[0]
+                        return result
+                    except MaterialInvalidError as exc:
+                        if not result.checked_pages:
+                            raise
+                        result.unresolved.append(f"第 {batch_pages[0]} 页起尚未查看：{exc}")
+                        result.next_page = batch_pages[0]
+                        return result
+                    result.checked_pages.extend(batch_pages)
+                    result.answers.extend(batch.answers)
+                    result.unresolved.extend(batch.unresolved)
+                    if batch.no_match:
+                        result.no_match = result.no_match or batch.no_match
+        finally:
+            self._active_exam_solvers.discard(exam_task_key)
         if result.answers or result.unresolved:
             result.no_match = None
         if end < requested_end and not (question_refs and len(result.answers) == len(question_refs)):
@@ -614,22 +753,46 @@ class MaterialService:
         token = acquire.generation_token
         self._active_generations.add(acquire.guide_id)
         try:
-            if self._usage_error:
-                raise MaterialStorageError(self._usage_error)
-            if self._usage_gate is not None:
-                self._usage_gate.ensure_available(self._repo.owner_id)
-            if self._guide_generator_factory is None:
-                raise MaterialStorageError("模型服务尚未配置，暂时无法生成复习清单。")
-
-            generator = self._guide_generator_factory()
-            with bind_actor(self._repo.owner_id, request_id=f"guide:{acquire.guide_id}"):
-                payload = await generator.generate(
-                    display_name=mat.display_name,
-                    start_page=start_page,
-                    end_page=end_page,
-                    pages=pages,
-                    course_hint=course_hint,
+            with self._account_task_scope("guide"):
+                if self._usage_error:
+                    raise MaterialStorageError(self._usage_error)
+                billing_source, credential_version, model_settings = self._resolve_billing()
+                orig_source, orig_version = self._repo.get_guide_billing(acquire.guide_id)
+                self._ensure_same_billing(
+                    origin_source=orig_source,
+                    origin_version=orig_version,
+                    current_source=billing_source,
+                    current_version=credential_version,
                 )
+                if self._usage_gate is not None:
+                    if billing_source == "personal":
+                        self._usage_gate.ensure_available(
+                            self._repo.owner_id, billing_source="personal"
+                        )
+                    else:
+                        self._usage_gate.ensure_available(self._repo.owner_id)
+                if self._guide_generator_factory is None:
+                    raise MaterialStorageError("模型服务尚未配置，暂时无法生成复习清单。")
+
+                generator = self._build_with_settings(
+                    self._guide_generator_factory, model_settings
+                )
+                if orig_source is None:
+                    self._repo.set_guide_billing(
+                        acquire.guide_id, billing_source, credential_version
+                    )
+                with bind_actor(
+                    self._repo.owner_id,
+                    request_id=f"guide:{acquire.guide_id}",
+                    billing_source=billing_source,
+                ):
+                    payload = await generator.generate(
+                        display_name=mat.display_name,
+                        start_page=start_page,
+                        end_page=end_page,
+                        pages=pages,
+                        course_hint=course_hint,
+                    )
 
             page_texts = {p.page_no: p.extracted_text for p in pages}
             items_to_save: list[dict[str, object]] = []
@@ -663,6 +826,14 @@ class MaterialService:
                 raise MaterialNotFoundError("个人资料已删除，本次生成结果已丢弃。")
 
             return self._repo.get_guide(acquire.guide_id, reused=False)
+        except PersonalApiError as exc:
+            self._repo.fail_guide_generation(
+                guide_id=acquire.guide_id,
+                generation_token=token,
+                error_code=exc.code,
+                error_message=exc.message,
+            )
+            raise
         except QueryError as exc:
             self._repo.fail_guide_generation(
                 guide_id=acquire.guide_id,
@@ -926,8 +1097,6 @@ class MaterialService:
             raise MaterialInvalidError("请先提交本题作答后再进行 AI 评价。")
         if self._usage_error:
             raise MaterialStorageError(self._usage_error)
-        if self._usage_gate is not None:
-            self._usage_gate.ensure_available(self._repo.owner_id)
         if self._evaluator_factory is None:
             raise MaterialStorageError("模型服务尚未配置，暂时无法评价作答。")
 
@@ -938,16 +1107,37 @@ class MaterialService:
             if not isinstance(q_view.attempt.user_answer, str)
             else q_view.attempt.user_answer
         )
-        evaluator = self._evaluator_factory()
-        with bind_actor(self._repo.owner_id, request_id=f"quiz-eval:{question_id}"):
-            evaluation = await evaluator.evaluate_answer(
-                statement=str(row["stem"]),
-                reference_solution=ref_solution,
-                student_answer=user_ans_text,
-                student_solution_text=user_ans_text,
-                answered_after_revealed=bool(q_view.attempt.answered_after_revealed),
-                attempt_kind="correction" if q_view.attempt.answered_after_revealed else "initial",
-            )
+        with self._account_task_scope("quiz-eval"):
+            billing_source, _cred_ver, model_settings = self._resolve_billing()
+            if self._usage_gate is not None:
+                if billing_source == "personal":
+                    self._usage_gate.ensure_available(
+                        self._repo.owner_id, billing_source="personal"
+                    )
+                else:
+                    self._usage_gate.ensure_available(self._repo.owner_id)
+            evaluator = self._build_with_settings(self._evaluator_factory, model_settings)
+            with bind_actor(
+                self._repo.owner_id,
+                request_id=f"quiz-eval:{question_id}",
+                billing_source=billing_source,
+            ):
+                try:
+                    evaluation = await evaluator.evaluate_answer(
+                        statement=str(row["stem"]),
+                        reference_solution=ref_solution,
+                        student_answer=user_ans_text,
+                        student_solution_text=user_ans_text,
+                        answered_after_revealed=bool(q_view.attempt.answered_after_revealed),
+                        attempt_kind="correction" if q_view.attempt.answered_after_revealed else "initial",
+                    )
+                except QueryError as exc:
+                    if billing_source == "personal" and self._is_fatal_personal_error(exc):
+                        raise PersonalApiError(
+                            exc.code, exc.message,
+                            status_code=402 if exc.code == "MODEL_BALANCE_INSUFFICIENT" else 422,
+                        ) from None
+                    raise
         max_points = float(row["points"])
         is_correct = evaluation.is_correct
         score = max_points if is_correct is True else (0.0 if is_correct is False else None)
@@ -1014,6 +1204,17 @@ class MaterialService:
         )
         if progress_callback is not None:
             progress_callback("checking_text", "检查文字")
+        artifact_task_token = f"artifact:{uuid.uuid4()}"
+        if self._lease_registry is not None:
+            self._lease_registry.acquire_account_task(self._repo.owner_id, artifact_task_token)
+        frozen_artifact_ctx: tuple[str, int, Any | None] | None = None
+
+        def _ensure_frozen_ctx() -> tuple[str, int, Any | None]:
+            nonlocal frozen_artifact_ctx
+            if frozen_artifact_ctx is None:
+                frozen_artifact_ctx = self._resolve_billing()
+            return frozen_artifact_ctx
+
         try:
             pages = await self._ensure_pages_parsed(
                 mat.id, mat.stored_name, start_page, end_page
@@ -1024,9 +1225,12 @@ class MaterialService:
                 failures: list[int] = []
                 _report("ocr", "补齐所选页")
                 self._update_progress(task_id, ocr_done=0, ocr_total=len(missing))
+                ocr_ctx = _ensure_frozen_ctx()
                 for offset in range(0, len(missing), MAX_OCR_PAGES_PER_REQUEST):
                     batch = missing[offset : offset + MAX_OCR_PAGES_PER_REQUEST]
-                    result = await self.recognize_pages(mat.id, batch)
+                    result = await self.recognize_pages(
+                        mat.id, batch, frozen_context=ocr_ctx
+                    )
                     failures.extend(failure.page_no for failure in result.failures)
                     if conversation_id:
                         self._update_progress(
@@ -1097,6 +1301,7 @@ class MaterialService:
             need_notes = "notes" in target_outputs and acquire.notes_status != "ready"
             need_quiz = "quiz" in target_outputs and acquire.quiz_status != "ready"
             need_graph = "graph" in target_outputs and acquire.graph_status != "ready"
+            billing_source = "platform"
             try:
                 if self._usage_error:
                     raise MaterialStorageError(self._usage_error)
@@ -1112,18 +1317,47 @@ class MaterialService:
                 if need_model:
                     if self._exampass_generator_factory is None:
                         raise MaterialStorageError("模型服务尚未配置，暂时无法生成完整复习资料。")
-                    generator = self._exampass_generator_factory()
+                    billing_source, credential_version, model_settings = _ensure_frozen_ctx()
+                    output_billing = dict(acquire.output_billing)
+                    for output in target_outputs:
+                        if getattr(acquire, f"{output}_status") == "ready":
+                            continue
+                        orig_source, orig_version = output_billing.get(output, (None, None))
+                        self._ensure_same_billing(
+                            origin_source=orig_source,
+                            origin_version=orig_version,
+                            current_source=billing_source,
+                            current_version=credential_version,
+                        )
+                        output_billing[output] = (billing_source, credential_version)
+                    if self._usage_gate is not None:
+                        self._usage_gate.ensure_available(
+                            self._repo.owner_id, billing_source=billing_source
+                        )
+                    generator = self._build_with_settings(
+                        self._exampass_generator_factory, model_settings
+                    )
+                    if not self._repo.set_artifact_billing(
+                        acquire.artifact_id, token, output_billing
+                    ):
+                        raise MaterialConflictError("资料状态已变更，请刷新后重试。")
 
                 review_warnings: list[str] = []
                 patched_questions: list[dict[str, object]] | None = None
 
-                with bind_actor(self._repo.owner_id, request_id=f"artifact:{acquire.artifact_id}"):
+                with bind_actor(
+                    self._repo.owner_id,
+                    request_id=f"artifact:{acquire.artifact_id}",
+                    billing_source=billing_source,
+                ):
                     if skeleton is None:
                         assert generator is not None
                         current_step = "skeleton"
                         _report("skeleton", "生成知识骨架")
                         if self._usage_gate is not None:
-                            self._usage_gate.ensure_available(self._repo.owner_id)
+                            self._usage_gate.ensure_available(
+                                self._repo.owner_id, billing_source=billing_source
+                            )
                         skeleton = await generator.generate_skeleton(
                             display_name=mat.display_name,
                             start_page=start_page,
@@ -1165,7 +1399,9 @@ class MaterialService:
                         current_step = "notes"
                         _report("notes", "生成章节笔记")
                         if self._usage_gate is not None:
-                            self._usage_gate.ensure_available(self._repo.owner_id)
+                            self._usage_gate.ensure_available(
+                                self._repo.owner_id, billing_source=billing_source
+                            )
                         notes_batches = build_notes_batches(skeleton)
                         notes_total_batches = len(notes_batches)
                         skeleton_hash = notes_batches_fingerprint(notes_batches)
@@ -1285,7 +1521,9 @@ class MaterialService:
                             current_step = "quiz"
                             _report("quiz", "生成章节测试")
                             if self._usage_gate is not None:
-                                self._usage_gate.ensure_available(self._repo.owner_id)
+                                self._usage_gate.ensure_available(
+                                    self._repo.owner_id, billing_source=billing_source
+                                )
                             questions = await generator.generate_questions(
                                 display_name=mat.display_name,
                                 start_page=start_page,
@@ -1304,7 +1542,9 @@ class MaterialService:
                         current_step = "review"
                         _report("review", "审校")
                         if self._usage_gate is not None:
-                            self._usage_gate.ensure_available(self._repo.owner_id)
+                            self._usage_gate.ensure_available(
+                                self._repo.owner_id, billing_source=billing_source
+                            )
                         review_warnings, patched_questions = await generator.review_and_refine(
                             display_name=mat.display_name,
                             start_page=start_page,
@@ -1335,6 +1575,15 @@ class MaterialService:
                 ):
                     raise MaterialConflictError("资料状态已变更，请刷新后重试。")
                 return result_view(reused=False)
+            except PersonalApiError as exc:
+                self._repo.fail_artifact_generation(
+                    artifact_id=acquire.artifact_id,
+                    generation_token=token,
+                    failed_step=current_step,
+                    error_code=exc.code,
+                    error_message=exc.message,
+                )
+                raise
             except QueryError as exc:
                 batch_hint = (
                     f"（第 {notes_active_batch}/{notes_total_batches} 批，已保存 {notes_saved_count} 批，可点击重试继续）"
@@ -1348,6 +1597,11 @@ class MaterialService:
                     error_code=exc.code,
                     error_message=f"[{current_step}] {exc.message}{batch_hint}",
                 )
+                if billing_source == "personal" and self._is_fatal_personal_error(exc):
+                    raise PersonalApiError(
+                        exc.code, exc.message,
+                        status_code=402 if exc.code == "MODEL_BALANCE_INSUFFICIENT" else 422,
+                    ) from None
                 return result_view(reused=False)
             except asyncio.CancelledError:
                 batch_hint = (
@@ -1380,6 +1634,10 @@ class MaterialService:
             finally:
                 self._active_generations.discard(acquire.artifact_id)
         finally:
+            if self._lease_registry is not None:
+                self._lease_registry.release_account_task(
+                    self._repo.owner_id, artifact_task_token
+                )
             self._clear_progress(task_id)
 
     async def upload_pdf_for_conversation(

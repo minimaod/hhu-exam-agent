@@ -215,7 +215,7 @@ test("读取失败时如实说明并给出重试", async () => {
   expect(screen.getByRole("button", { name: "重试" })).toBeTruthy();
 });
 
-test("按会话科目归属显示“按会话科目”，待确认条目不重复显示两次标签", async () => {
+test("已归属课程直接显示课程名且不暴露内部归属来源，待确认条目不重复显示两次标签", async () => {
   const base = makeView();
   const convEntry = {
     ...base.entries[0],
@@ -242,7 +242,8 @@ test("按会话科目归属显示“按会话科目”，待确认条目不重�
 
   render(<LearningMemory />);
 
-  expect(await screen.findByText("按会话科目")).toBeTruthy();
+  expect(await screen.findByText("逐条记录（2）")).toBeTruthy();
+  expect(screen.queryByText("按会话科目")).toBeNull();
   expect(screen.getAllByText("课程待确认")).toHaveLength(1);
 });
 

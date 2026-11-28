@@ -37,7 +37,7 @@ from app.conversations.inputs import query_input
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 _STORAGE_MESSAGE = "本地学习数据暂时不可用，请稍后再试。"
 _UPGRADE_MESSAGE = "本地学习数据的结构版本不兼容，请保留原文件并联系维护者。"
@@ -962,6 +962,78 @@ _V12_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
         "notes_statusin('none','generating','ready','failed')",
         "quiz_statusin('none','generating','ready','failed')",
         "graph_statusin('none','generating','ready','failed')",
+    ),
+}
+
+# v13（F018）：个人 API 配置表、用量来源分离与轮次计费来源记录。
+_V13_COLUMNS: dict[str, tuple[str, ...]] = {
+    **_V12_COLUMNS,
+    "user_model_settings": (
+        "owner_id",
+        "billing_mode",
+        "encrypted_api_key",
+        "key_id",
+        "key_hint",
+        "credential_version",
+        "key_updated_at",
+        "updated_at",
+    ),
+    "model_usage_events": (
+        *_V12_COLUMNS["model_usage_events"],
+        "billing_source",
+    ),
+    "conversation_turns": (
+        *_V12_COLUMNS["conversation_turns"],
+        "billing_source",
+        "credential_version",
+    ),
+    "material_review_guides": (
+        *_V12_COLUMNS["material_review_guides"],
+        "billing_source",
+        "credential_version",
+    ),
+    "material_artifacts": (
+        *_V12_COLUMNS["material_artifacts"],
+        "billing_source",
+        "credential_version",
+    ),
+    "personal_material_pages": (
+        *_V12_COLUMNS["personal_material_pages"],
+        "ocr_billing_source",
+        "ocr_credential_version",
+    ),
+}
+_V13_TABLES = frozenset(_V13_COLUMNS)
+_V13_INDEXES = frozenset(_V12_INDEXES | {"model_usage_source_day"})
+_V13_PRIMARY_KEYS: dict[str, tuple[str, ...]] = {
+    **_V12_PRIMARY_KEYS,
+    "user_model_settings": ("owner_id",),
+}
+_V13_UNIQUE_SETS = set(_V12_UNIQUE_SETS)
+_V13_FOREIGN_KEYS = set(_V12_FOREIGN_KEYS)
+_V13_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
+    **_V12_REQUIRED_CHECKS,
+    "user_model_settings": (
+        "billing_modein('platform','personal')",
+    ),
+    "model_usage_events": (
+        "kindin('model_request','image_upload','personal_key_verify')",
+        "billing_sourcein('platform','personal')",
+    ),
+    "conversation_turns": (
+        *_V12_REQUIRED_CHECKS["conversation_turns"],
+        "billing_sourceisnullorbilling_sourcein('platform','personal')",
+    ),
+    "material_review_guides": (
+        *_V12_REQUIRED_CHECKS["material_review_guides"],
+        "billing_sourceisnullorbilling_sourcein('platform','personal')",
+    ),
+    "material_artifacts": (
+        *_V12_REQUIRED_CHECKS["material_artifacts"],
+        "billing_sourceisnullorbilling_sourcein('platform','personal')",
+    ),
+    "personal_material_pages": (
+        "ocr_billing_sourceisnullorocr_billing_sourcein('platform','personal')",
     ),
 }
 
@@ -2194,6 +2266,99 @@ _V12_ALTER_MATERIAL_ARTIFACTS = (
     "ALTER TABLE material_artifacts ADD COLUMN graph_error_message TEXT",
 )
 
+# ---------------------------------------------------------------------------
+# v13 DDL（F018：个人 API 接入与计费来源隔离）
+# ---------------------------------------------------------------------------
+
+_USER_MODEL_SETTINGS = """
+CREATE TABLE IF NOT EXISTS user_model_settings (
+    owner_id TEXT PRIMARY KEY
+        REFERENCES users(id) ON DELETE CASCADE,
+    billing_mode TEXT NOT NULL DEFAULT 'platform'
+        CHECK (billing_mode IN ('platform', 'personal')),
+    encrypted_api_key TEXT,
+    key_id TEXT,
+    key_hint TEXT,
+    credential_version INTEGER NOT NULL DEFAULT 0,
+    key_updated_at TEXT,
+    updated_at TEXT NOT NULL
+)
+"""
+
+_MODEL_USAGE_EVENTS_V13 = """
+CREATE TABLE IF NOT EXISTS model_usage_events (
+    id INTEGER PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    usage_date TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('model_request', 'image_upload', 'personal_key_verify')),
+    conversation_id TEXT,
+    request_id TEXT,
+    billing_source TEXT NOT NULL DEFAULT 'platform'
+        CHECK (billing_source IN ('platform', 'personal'))
+)
+"""
+
+_MODEL_USAGE_SOURCE_DAY = """
+CREATE INDEX IF NOT EXISTS model_usage_source_day
+    ON model_usage_events(owner_id, billing_source, usage_date, kind)
+"""
+
+_CONVERSATION_TURNS_V13 = """
+CREATE TABLE IF NOT EXISTS conversation_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    query TEXT NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('running', 'completed', 'failed', 'interrupted')),
+    result_json TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    kind TEXT NOT NULL DEFAULT 'query',
+    input_json TEXT,
+    output_json TEXT,
+    problem_id TEXT,
+    record_id TEXT,
+    exercise_id TEXT,
+    billing_source TEXT
+        CHECK (billing_source IS NULL OR billing_source IN ('platform', 'personal')),
+    credential_version INTEGER,
+    UNIQUE (conversation_id, request_id),
+    UNIQUE (conversation_id, seq)
+)
+"""
+
+_CREATE_V13_STATEMENTS = (
+    *(
+        _CONVERSATION_TURNS_V13
+        if stmt is _CONVERSATION_TURNS_V3
+        else (_MODEL_USAGE_EVENTS_V13 if stmt is _MODEL_USAGE_EVENTS else stmt)
+        for stmt in _CREATE_V12_STATEMENTS
+    ),
+    _MODEL_USAGE_SOURCE_DAY,
+    _USER_MODEL_SETTINGS,
+)
+
+_V13_ALTER_MATERIAL_TABLES = (
+    "ALTER TABLE material_review_guides ADD COLUMN billing_source TEXT CHECK (billing_source IS NULL OR billing_source IN ('platform', 'personal'))",
+    "ALTER TABLE material_review_guides ADD COLUMN credential_version INTEGER",
+    "ALTER TABLE material_artifacts ADD COLUMN billing_source TEXT CHECK (billing_source IS NULL OR billing_source IN ('platform', 'personal'))",
+    "ALTER TABLE material_artifacts ADD COLUMN credential_version INTEGER",
+    "ALTER TABLE personal_material_pages ADD COLUMN ocr_billing_source TEXT CHECK (ocr_billing_source IS NULL OR ocr_billing_source IN ('platform', 'personal'))",
+    "ALTER TABLE personal_material_pages ADD COLUMN ocr_credential_version INTEGER",
+)
+
+_V13_ALTER_CONVERSATION_TURNS = (
+    "ALTER TABLE conversation_turns ADD COLUMN billing_source TEXT CHECK (billing_source IS NULL OR billing_source IN ('platform', 'personal'))",
+    "ALTER TABLE conversation_turns ADD COLUMN credential_version INTEGER",
+    *_V13_ALTER_MATERIAL_TABLES,
+)
+
 
 def _v10_migration_statements() -> tuple[str, ...]:
     return _V10_MIGRATION_STATEMENTS
@@ -2241,28 +2406,35 @@ def initialize_database(
 
         if version == 0:
             if not objects:
-                _create_v12(connection)
+                _create_v13(connection)
+                _enable_wal(connection)
+            elif _is_compatible_v13(connection):
+                _adopt_version(connection, SCHEMA_VERSION)
                 _enable_wal(connection)
             elif _is_compatible_v12(connection):
-                _adopt_version(connection, SCHEMA_VERSION)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v11(connection):
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v10(connection):
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v9(connection):
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v8(connection):
                 _migrate_v8_to_v9(connection)
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v7(connection):
                 _migrate_v7_to_v8(connection)
@@ -2270,6 +2442,7 @@ def initialize_database(
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v6(connection):
                 _migrate_v6_to_v7(connection, _require_owner(migration_owner))
@@ -2278,6 +2451,7 @@ def initialize_database(
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v5(connection):
                 _migrate_v5_to_v6(connection)
@@ -2287,6 +2461,7 @@ def initialize_database(
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v4(connection):
                 _migrate_v4_to_v5(connection)
@@ -2297,6 +2472,7 @@ def initialize_database(
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v3(connection):
                 _migrate_v3_to_v4(connection)
@@ -2308,6 +2484,7 @@ def initialize_database(
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v2(connection):
                 _migrate_v2_to_v3(connection)
@@ -2320,6 +2497,7 @@ def initialize_database(
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             elif _is_compatible_v1(connection):
                 _migrate_v1_to_v2(connection)
@@ -2333,6 +2511,7 @@ def initialize_database(
                 _migrate_v9_to_v10(connection)
                 _migrate_v10_to_v11(connection)
                 _migrate_v11_to_v12(connection)
+                _migrate_v12_to_v13(connection)
                 _enable_wal(connection)
             else:
                 raise ConversationStorageError(_UNKNOWN_MESSAGE)
@@ -2350,6 +2529,7 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 2:
             if not _is_compatible_v2(connection):
@@ -2364,6 +2544,7 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 3:
             if not _is_compatible_v3(connection):
@@ -2377,6 +2558,7 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 4:
             if not _is_compatible_v4(connection):
@@ -2389,6 +2571,7 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 5:
             if not _is_compatible_v5(connection):
@@ -2400,6 +2583,7 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 6:
             if not _is_compatible_v6(connection):
@@ -2410,6 +2594,7 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 7:
             if not _is_compatible_v7(connection):
@@ -2419,6 +2604,7 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 8:
             if not _is_compatible_v8(connection):
@@ -2427,6 +2613,7 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 9:
             if not _is_compatible_v9(connection):
@@ -2434,20 +2621,28 @@ def initialize_database(
             _migrate_v9_to_v10(connection)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 10:
             if not _is_compatible_v10(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _migrate_v10_to_v11(connection)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == 11:
             if not _is_compatible_v11(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _migrate_v11_to_v12(connection)
+            _migrate_v12_to_v13(connection)
+            _enable_wal(connection)
+        elif version == 12:
+            if not _is_compatible_v12(connection):
+                raise ConversationStorageError(_UPGRADE_MESSAGE)
+            _migrate_v12_to_v13(connection)
             _enable_wal(connection)
         elif version == SCHEMA_VERSION:
-            if not _is_compatible_v12(connection):
+            if not _is_compatible_v13(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _enable_wal(connection)
         else:
@@ -2839,6 +3034,68 @@ def _is_compatible_v12(connection: sqlite3.Connection) -> bool:
             unique_sets=_V12_UNIQUE_SETS,
             foreign_keys=_V12_FOREIGN_KEYS,
             required_checks=_V12_REQUIRED_CHECKS,
+        )
+        and _has_partial_unique_index(
+            connection,
+            table="conversation_turns",
+            name="turns_one_running",
+            column="conversation_id",
+            where="wherestatus='running'",
+        )
+        and _has_partial_unique_index(
+            connection,
+            table="problems",
+            name="problems_one_active",
+            column="conversation_id",
+            where="whereactive=1",
+        )
+        and _has_partial_unique_index(
+            connection,
+            table="question_selections",
+            name="question_selections_one_active",
+            column="conversation_id",
+            where="whereactive=1",
+        )
+    )
+
+
+def _is_compatible_v13(connection: sqlite3.Connection) -> bool:
+    objects = _user_objects(connection)
+    if set(objects) != set(_V13_TABLES) | set(_V13_INDEXES):
+        return False
+    for name in (
+        "turns_one_running",
+        "problems_one_active",
+        "question_selections_one_active",
+        "users_username",
+        "invite_codes_code",
+        "login_sessions_token",
+        "login_sessions_user",
+        "conversations_owner",
+        "model_usage_user_day",
+        "model_usage_site_day",
+        "model_usage_source_day",
+        "user_active_turns_request",
+        "personal_materials_owner",
+        "material_review_guides_owner",
+        "material_guide_items_guide",
+        "material_artifacts_owner",
+        "material_quiz_questions_artifact",
+        "material_quiz_attempts_artifact",
+        "material_graph_notes_artifact",
+        "conversation_materials_conv",
+        "conversation_materials_mat",
+    ):
+        if objects.get(name) != "index":
+            return False
+    return (
+        _check_common(
+            connection,
+            columns=_V13_COLUMNS,
+            primary_keys=_V13_PRIMARY_KEYS,
+            unique_sets=_V13_UNIQUE_SETS,
+            foreign_keys=_V13_FOREIGN_KEYS,
+            required_checks=_V13_REQUIRED_CHECKS,
         )
         and _has_partial_unique_index(
             connection,
@@ -3259,6 +3516,61 @@ def _create_v7(connection: sqlite3.Connection) -> None:
         with suppress(sqlite3.Error):
             connection.rollback()
         raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+
+
+def _create_v13(connection: sqlite3.Connection) -> None:
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for statement in _CREATE_V13_STATEMENTS:
+            connection.execute(statement)
+        for statement in _V13_ALTER_MATERIAL_TABLES:
+            connection.execute(statement)
+        connection.execute("PRAGMA user_version = 13")
+        connection.commit()
+    except sqlite3.Error as exc:
+        with suppress(sqlite3.Error):
+            connection.rollback()
+        raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+
+
+def _migrate_v12_to_v13(connection: sqlite3.Connection) -> None:
+    """升级到 v13：新增个人 API 配置表、扩展用量来源列与轮次计费来源列。"""
+
+    create_usage_temp = _MODEL_USAGE_EVENTS_V13.replace(
+        "CREATE TABLE IF NOT EXISTS model_usage_events",
+        "CREATE TABLE model_usage_events_v13",
+    )
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(_USER_MODEL_SETTINGS)
+        connection.execute(create_usage_temp)
+        connection.execute(
+            """
+            INSERT INTO model_usage_events_v13 (
+                id, owner_id, usage_date, created_at, kind,
+                conversation_id, request_id, billing_source
+            )
+            SELECT id, owner_id, usage_date, created_at, kind,
+                   conversation_id, request_id, 'platform'
+            FROM model_usage_events
+            """
+        )
+        connection.execute("DROP TABLE model_usage_events")
+        connection.execute(
+            "ALTER TABLE model_usage_events_v13 RENAME TO model_usage_events"
+        )
+        connection.execute(_MODEL_USAGE_USER_DAY)
+        connection.execute(_MODEL_USAGE_SITE_DAY)
+        connection.execute(_MODEL_USAGE_SOURCE_DAY)
+        for statement in _V13_ALTER_CONVERSATION_TURNS:
+            connection.execute(statement)
+        connection.execute("PRAGMA user_version = 13")
+        connection.commit()
+    except sqlite3.Error as exc:
+        with suppress(sqlite3.Error):
+            connection.rollback()
+        logger.warning("本地学习数据库 v12→v13 迁移失败：%s", exc)
+        raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
 
 
 def _create_v12(connection: sqlite3.Connection) -> None:
