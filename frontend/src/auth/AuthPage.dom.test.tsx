@@ -12,6 +12,7 @@ const { fetchMe, login, register, logout } = vi.hoisted(() => ({
 
 vi.mock("../lib/authApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/authApi")>()),
+  fetchEmailAuthOptions: async () => null,
   fetchMe,
   login,
   register,
@@ -36,7 +37,7 @@ test("登录成功后进入应用，失败显示统一错误", async () => {
     </AuthProvider>,
   );
 
-  fireEvent.change(screen.getByLabelText("用户名"), {
+  fireEvent.change(screen.getByLabelText("用户名或邮箱"), {
     target: { value: "alice" },
   });
   fireEvent.change(screen.getByLabelText("密码"), {

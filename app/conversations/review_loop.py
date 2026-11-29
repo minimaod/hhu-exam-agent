@@ -52,7 +52,7 @@ from app.conversations.models import (
     TurnResultEvent,
     reply_state as _reply_state,
 )
-from app.conversations.reply import ReplyTruncated, material_to_payload
+from app.conversations.reply import ReplyMaterial, ReplyTruncated, material_to_payload
 from app.conversations.read_tools import READ_ONLY_ACTIONS
 from app.conversations.repository import NewProblem
 from app.conversations.tools import (
@@ -77,6 +77,7 @@ from app.memory.models import parse_entry_id
 from app.querying.errors import QueryError
 from app.quota.errors import QuotaError, quota_of
 from app.quota.transport import current_billing_source
+from app.questions.cards import compose_statement
 from app.questions.errors import QuestionError
 from app.streaming import (
     SENTINEL,
@@ -202,10 +203,32 @@ def _terminal_personal_error(error: QueryError) -> bool:
 _EXTRA_QUESTION_REQUEST_RE = re.compile(
     r"(提示|思路|怎么[做解算]|讲[解一]|解析|为什么|考点|知识点|考什么|考查|考察|答案|步骤|帮我看看|详细)"
 )
+_SINGLE_CARD_HINT_REQUEST = re.compile(
+    r"(?P<lookup>(?:请(?:帮我)?|帮我)?(?:找|查|给(?:我)?|来)(?:一道|一题)[^，,。；;！？?\n]{1,55})"
+    r"[，,；;]\s*(?:再|顺便)?(?:只)?给(?:我)?(?:一个|一条|个)?(?:起手)?提示[。！？?]?"
+)
 
 
 def _has_extra_question_request(text: str) -> bool:
     return bool(_EXTRA_QUESTION_REQUEST_RE.search(text or ""))
+
+
+def _single_card_hint_request(text: str) -> bool:
+    match = _SINGLE_CARD_HINT_REQUEST.fullmatch(text.strip())
+    if match is None:
+        return False
+    return not _has_extra_question_request(match["lookup"]) and not re.search(
+        r"然后|并(?:且|把|给|附|解释|求|算)|以及|另外|顺便|换|再来|每|两道|三道|解法|推导|对比",
+        match["lookup"],
+    )
+
+
+def _first_only_action(prepared: ExecuteTurn, state: dict[str, Any]) -> bool:
+    return (
+        not prepared.recovery and not prepared.input.retry_of
+        and state.get("rounds") == 1 and len(state.get("pending") or []) == 1
+        and not state.get("observations") and not state.get("rejected_count")
+    )
 
 
 def _single_question_card_reply(
@@ -735,6 +758,8 @@ class ReviewLoopMixin:
             composite_results = carried + self._dynamic_composite_results(final_state)
             suggestions = self._dynamic_suggestions(final_state, composite_results, ctx)
             reason = final_reply.terminal_reason(final_state)
+            if reason == "single_card_hint":
+                ctx.answer_scope = "hint"
             fallback_text = self._dynamic_reply(final_state, composite_results, ctx)
             # 澄清轮的问题原文就是要说的话，不再调模型改写；其余轮次在同一份
             # 循环消息上生成终局正文。材料先落盘，客户端中断后可只重做正文。
@@ -742,6 +767,21 @@ class ReviewLoopMixin:
             material = self._build_reply_material(
                 prepared, ctx, composite_results, suggestions, recent_summary
             )
+            if reason == "single_card_hint":
+                card = ctx.question_results[0]
+                material = ReplyMaterial(
+                    user_text=prepared.input.text,
+                    course=ctx.confirmed_course,
+                    question_materials=(compose_statement(card),),
+                    answer_scope="hint",
+                    teaching_reply_mode="hint" if self._short_teaching_reply else None,
+                )
+            elif reason == "light_followup" and ctx.light_followup is not None:
+                material = ReplyMaterial(
+                    user_text=prepared.input.text,
+                    teaching=ctx.light_followup.text,
+                    teaching_reply_mode="diagnosis" if self._short_teaching_reply else None,
+                )
             exam_result = next((item for item in composite_results if item.action == "solve_uploaded_exam"), None)
             artifact_results = [item for item in composite_results if item.action == "generate_material_artifact"]
             artifact_receipt = artifact_results[0] if len(artifact_results) == 1 and all(
@@ -883,7 +923,7 @@ class ReviewLoopMixin:
                     final_state,
                     material,
                     composite_results=composite_results,
-                    scheduler=scheduler,
+                    scheduler=None if reason in {"single_card_hint", "light_followup"} else scheduler,
                     emit=emit,
                     push=queue.put_nowait,
                     fallback_text=fallback_text,
@@ -1565,6 +1605,21 @@ class ReviewLoopMixin:
             )
         ):
             outcome.details["single_card_fastpath"] = True
+        if (
+            getattr(self, "_single_card_hint", False) and self._make_reply is not None
+            and action.action == "search_questions" and outcome.status == "success"
+            and not action.parameters.get("auto_explain") and not outcome.needs_user
+            and not prepared.input.attachments and ctx.answer_grant is None
+            and _first_only_action(prepared, review_state)
+            and _single_card_hint_request(prepared.input.text)
+            and ctx.question_source_turn == prepared.request_id
+            and ctx.question_result_status == "ok" and len(ctx.question_results) == 1
+        ):
+            card = ctx.question_results[0]
+            if card.review.approved and not card.review.stale and card.statement.strip() and not (
+                card.assets or card.content_issues
+            ):
+                outcome.details["single_card_hint"] = True
         recorder = current_trace_recorder()
         if recorder is not None:
             recorder.record_tool_call(
@@ -1576,6 +1631,8 @@ class ReviewLoopMixin:
                     "action": action.action,
                     "needs_user": outcome.needs_user,
                     "single_card_fastpath": bool(outcome.details.get("single_card_fastpath")),
+                    "single_card_hint": bool(outcome.details.get("single_card_hint")),
+                    "light_followup": bool(outcome.details.get("light_followup")),
                 },
             )
         self._maybe_create_pending_action(prepared, action, outcome, ctx)
@@ -2633,6 +2690,10 @@ class ReviewLoopMixin:
                 action.parameters.get("target", "auto"),
                 intent=str(action.parameters.get("intent") or "auto"),
                 ref=action.parameters.get("ref"),
+                allow_light_followup=(
+                    getattr(self, "_light_followup", False) and self._make_reply is not None
+                    and _first_only_action(prepared, review_state)
+                ),
             )
 
         if name == "generate_exercise":

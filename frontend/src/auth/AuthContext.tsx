@@ -10,10 +10,14 @@ import {
   type ReactNode,
 } from "react";
 import {
+  bindEmail as apiBindEmail,
+  fetchEmailAuthOptions,
   fetchMe,
   login as apiLogin,
   logout as apiLogout,
   register as apiRegister,
+  registerEmail as apiRegisterEmail,
+  type EmailAuthOptions,
   type AuthUser,
 } from "../lib/authApi";
 import { UNAUTHORIZED_EVENT } from "../lib/apiFetch";
@@ -24,8 +28,11 @@ type AuthContextValue = {
   phase: AuthPhase;
   user: AuthUser | null;
   error: string | null;
+  emailAuth: EmailAuthOptions | null;
   login: (username: string, password: string) => Promise<void>;
   register: (inviteCode: string, username: string, password: string) => Promise<void>;
+  registerEmail: (email: string, username: string, password: string, code: string) => Promise<void>;
+  bindEmail: (email: string, password: string, code: string) => Promise<void>;
   logout: () => Promise<void>;
   retry: () => void;
 };
@@ -43,6 +50,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [emailAuth, setEmailAuth] = useState<EmailAuthOptions | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchEmailAuthOptions(controller.signal).then((options) => {
+      if (!controller.signal.aborted) setEmailAuth(options);
+    }).catch(() => {
+      if (!controller.signal.aborted) setEmailAuth(null);
+    });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -92,6 +110,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const registerEmail = useCallback(async (email: string, username: string, password: string, code: string) => {
+    const next = await apiRegisterEmail(email, username, password, code);
+    setUser(next);
+    setPhase("authenticated");
+    setError(null);
+  }, []);
+
+  const bindEmail = useCallback(async (email: string, password: string, code: string) => {
+    const next = await apiBindEmail(email, password, code);
+    setUser((current) => current?.id === next.id ? next : current);
+  }, []);
+
   const logout = useCallback(async () => {
     // 只有服务端确认退出（204/401）才切换界面；网络错误或 5xx 时保留
     // 当前用户，避免服务端会话仍有效却在刷新后“自动登录”。
@@ -111,8 +141,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
 
   const value = useMemo(
-    () => ({ phase, user, error, login, register, logout, retry }),
-    [phase, user, error, login, register, logout, retry],
+    () => ({ phase, user, error, emailAuth, login, register, registerEmail, bindEmail, logout, retry }),
+    [phase, user, error, emailAuth, login, register, registerEmail, bindEmail, logout, retry],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

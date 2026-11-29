@@ -42,6 +42,7 @@ class UsageLimits:
     images: int
     personal_model_requests: int = 300
     personal_key_verifications: int = 10
+    standard_model_requests: int = 10
 
 
 class UsageGate:
@@ -95,6 +96,9 @@ class UsageGate:
             expires = row["expires_on"]
             if expires is None or str(expires) >= day:
                 return int(row["daily_requests"])
+        account = connection.execute("SELECT account_tier FROM users WHERE id = ?", (owner_id,)).fetchone()
+        if account is not None and account["account_tier"] == "standard":
+            return self._limits.standard_model_requests
         return self._limits.model_requests
 
     def _user_image_limit(

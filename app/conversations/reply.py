@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from app.config import DeepSeekSettings
 from app.conversations.tools import public_details
@@ -35,6 +35,18 @@ MIN_DELTA_CHARS = 24
 
 _HARD_BREAKS = "。！？；\n"
 _SOFT_BREAKS = "，、,.:：）)】」』”’ "
+
+TeachingReplyMode = Literal["hint", "diagnosis"]
+TEACHING_REPLY_INSTRUCTIONS: dict[TeachingReplyMode, str] = {
+    "hint": (
+        "起手提示只给一个具体切入点，例如先检查哪个条件或先写哪个关系式。"
+        "题卡已经展示题干，正文无需复述题干、展开完整推导或给出最终答案。"
+    ),
+    "diagnosis": (
+        "根据已提交过程指出最早能核对的偏差，并给一个下一步。"
+        "只有最终数值时，索取一个关键步骤。学生换题后已正确说明依据时，简短总结并结束。"
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -81,6 +93,7 @@ class ReplyMaterial:
     learning_memory: str | None = None
     # F017 Fix-005：本轮已产出查卷结果卡片时，控制正文不重复输出试卷表格或逐份清单。
     has_paper_cards: bool = False
+    teaching_reply_mode: TeachingReplyMode | None = None
 
     def describe_context(self) -> str:
         """终局提示用的文字上下文：记忆、摘要、整卷浏览与等待状态。
@@ -127,6 +140,8 @@ class ReplyMaterial:
                 "单纯查卷时正文严禁生成试卷表格、列表或逐份介绍，只用一句话说明找到了多少份并引导在下方卡片下载；"
                 "仅当学生明确要求“推荐一份并说明理由”时，正文才保留推荐理由。"
             )
+        if self.teaching_reply_mode is not None:
+            lines.append(TEACHING_REPLY_INSTRUCTIONS[self.teaching_reply_mode])
         return "\n".join(lines)
 
     def describe(self) -> str:
@@ -189,6 +204,8 @@ class ReplyMaterial:
                 "单纯查卷时正文严禁生成试卷表格、列表或逐份介绍，只用一句话说明找到了多少份并引导在下方卡片下载；"
                 "仅当学生明确要求“推荐一份并说明理由”时，正文才保留推荐理由。"
             )
+        if self.teaching_reply_mode is not None:
+            lines.append(TEACHING_REPLY_INSTRUCTIONS[self.teaching_reply_mode])
         return "\n".join(lines)
 
 
@@ -545,6 +562,7 @@ def build_material(
     teaching: str | None = None,
     learning_memory: str | None = None,
     has_paper_cards: bool = False,
+    teaching_reply_mode: TeachingReplyMode | None = None,
 ) -> ReplyMaterial:
     """把执行结果过滤成正文材料。
 
@@ -585,6 +603,7 @@ def build_material(
         teaching=teaching,
         learning_memory=learning_memory,
         has_paper_cards=resolved_has_paper_cards,
+        teaching_reply_mode=teaching_reply_mode,
     )
 
 
@@ -614,12 +633,17 @@ def material_to_payload(material: ReplyMaterial) -> dict[str, Any]:
         "teaching": material.teaching,
         "learning_memory": material.learning_memory,
         "has_paper_cards": material.has_paper_cards,
+        **(
+            {"teaching_reply_mode": material.teaching_reply_mode}
+            if material.teaching_reply_mode is not None else {}
+        ),
     }
 
 
 def material_from_payload(payload: dict[str, Any]) -> ReplyMaterial:
     """恢复材料；字段缺失时按空值处理，不让旧记录直接报错。"""
 
+    teaching_reply_mode = payload.get("teaching_reply_mode")
     return ReplyMaterial(
         user_text=str(payload.get("user_text") or ""),
         course=payload.get("course"),
@@ -643,4 +667,7 @@ def material_from_payload(payload: dict[str, Any]) -> ReplyMaterial:
         teaching=payload.get("teaching"),
         learning_memory=payload.get("learning_memory"),
         has_paper_cards=bool(payload.get("has_paper_cards")),
+        teaching_reply_mode=(
+            teaching_reply_mode if teaching_reply_mode in ("hint", "diagnosis") else None
+        ),
     )

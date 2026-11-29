@@ -291,7 +291,10 @@ def get_conversation_service_state(
             return DeepSeekExerciseAgent(_current_settings(), http_async_client=client)
 
         def _make_scheduler() -> SchedulerAgent:
-            return SchedulerAgent(_current_settings(), http_async_client=client)
+            return SchedulerAgent(
+                _current_settings(), http_async_client=client,
+                fixed_tool_profiles=request.app.state.fixed_tool_profiles,
+            )
 
         def _make_reply() -> StreamingReply:
             return StreamingReply(_current_settings(), http_async_client=client)
@@ -349,6 +352,9 @@ def get_conversation_service_state(
             model_settings_service=model_settings,
             platform_config=config,
             apply_model_settings=_apply_settings,
+            short_teaching_reply=request.app.state.short_teaching_reply,
+            single_card_hint=request.app.state.single_card_hint,
+            light_followup=request.app.state.light_followup,
         ),
         error=None,
     )

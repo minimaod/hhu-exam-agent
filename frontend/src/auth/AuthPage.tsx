@@ -1,11 +1,13 @@
-/** 登录/注册页；注册成功后服务端已设 Cookie，直接进入应用。 */
+/** 登录、注册和密码重置的公共入口。 */
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import hhuEmblem from "../assets/hhu-emblem.png";
+import { resetPassword } from "../lib/authApi";
 import { useAuth } from "./AuthContext";
 import CoverAskPreview from "./CoverAskPreview";
+import EmailCodeControl from "./EmailCodeControl";
 
-export type AuthMode = "login" | "register";
+export type AuthMode = "login" | "register" | "reset-password";
 
 type Props = {
   mode: AuthMode;
@@ -26,19 +28,32 @@ export default function AuthPage({
   reason,
   footer,
 }: Props) {
-  const { login, register } = useAuth();
+  const { emailAuth, login, register, registerEmail } = useAuth();
   const [showingCover, setShowingCover] = useState(startWithCover);
   const authHeading = useRef<HTMLHeadingElement>(null);
   const focusForm = useRef(Boolean(onGuest && !startWithCover));
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
+  const [useInvite, setUseInvite] = useState(false);
+  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
   const [confirm, setConfirm] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
 
   const isRegister = mode === "register";
+  const isReset = mode === "reset-password";
+  const inviteRegistration = isRegister && (useInvite || !emailAuth);
+  const emailRegistration = isRegister && !inviteRegistration;
+  const emailPurpose = isReset ? "reset" : "register";
+  const usesEmailCode = Boolean(emailAuth && (emailRegistration || isReset));
+  const canSubmit = !isReset || Boolean(emailAuth);
   const PosterTitle = showingCover ? "h1" : "p";
+  const title = isReset ? "找回密码" : isRegister
+    ? inviteRegistration ? "用邀请码注册" : "用邮箱注册"
+    : "登录学习工作区";
 
   function enterLogin() {
     focusForm.current = true;
@@ -52,16 +67,49 @@ export default function AuthPage({
     }
   }, [showingCover]);
 
+  useEffect(() => {
+    setPassword("");
+    setConfirm("");
+    setCode("");
+    setError(null);
+    setUseInvite(false);
+  }, [mode]);
+
+  function switchMode(next: AuthMode) {
+    setStatus(null);
+    onSwitch(next);
+  }
+
+  function switchRegistration() {
+    setUseInvite(!useInvite);
+    setCode("");
+    setError(null);
+  }
+
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
+    if (!canSubmit || submitting) return;
     setError(null);
-    if (isRegister && password !== confirm) {
+    setStatus(null);
+    if (mode !== "login" && password !== confirm) {
       setError("两次输入的密码不一致。");
       return;
     }
     setSubmitting(true);
     try {
-      if (isRegister) {
+      if (isReset) {
+        await resetPassword(email.trim(), password, code);
+        setUsername(email.trim());
+        setPassword("");
+        setConfirm("");
+        setCode("");
+        setStatus("密码已重置，请重新登录。");
+        onSwitch("login");
+        return;
+      }
+      if (emailRegistration) {
+        await registerEmail(email.trim(), username.trim(), password, code);
+      } else if (inviteRegistration) {
         await register(inviteCode.trim(), username.trim(), password);
       } else {
         await login(username.trim(), password);
@@ -105,16 +153,19 @@ export default function AuthPage({
       <div className="auth-form-stage" inert={showingCover} aria-hidden={showingCover || undefined}>
         <div className="auth-box">
           <h1 ref={authHeading} tabIndex={-1} className="auth-title">
-            {isRegister ? "用邀请码注册" : "登录学习工作区"}
+            {title}
           </h1>
-          <p className="auth-description">
-            {isRegister
+          {!emailRegistration && <p className="auth-description">
+            {isReset
+              ? emailAuth ? "使用已验证的邮箱设置新密码。" : "邮箱找回密码暂不可用。"
+              : isRegister
               ? "邀请码由管理员发放，注册成功后会自动登录。"
               : reason ?? "登录后可以保存学习会话、查看学习记忆和整理错题。"}
-          </p>
+          </p>}
+          {status && mode === "login" && <p role="status" className="mt-4 text-sm text-slate-700">{status}</p>}
 
-          <form className="mt-6 space-y-4" onSubmit={handleSubmit}>
-            {isRegister && (
+          {canSubmit && <form className="mt-6 space-y-4" onSubmit={handleSubmit}>
+            {inviteRegistration && (
               <label className="block text-sm text-slate-700">
                 邀请码
                 <input
@@ -126,8 +177,36 @@ export default function AuthPage({
                 />
               </label>
             )}
-            <label className="block text-sm text-slate-700">
-              用户名
+            {usesEmailCode && emailAuth && (
+              <>
+                <label className="block text-sm text-slate-700">
+                  邮箱
+                  <input
+                    className="field-control"
+                    type="email"
+                    value={email}
+                    onChange={(event) => {
+                      setEmail(event.target.value);
+                      setCode("");
+                    }}
+                    autoComplete="email"
+                    disabled={submitting}
+                    required
+                  />
+                </label>
+                {!showingCover && <EmailCodeControl
+                  key={emailPurpose}
+                  options={emailAuth}
+                  purpose={emailPurpose}
+                  email={email}
+                  code={code}
+                  onCodeChange={setCode}
+                  disabled={submitting}
+                />}
+              </>
+            )}
+            {!isReset && <label className="block text-sm text-slate-700">
+              {isRegister ? "用户名" : "用户名或邮箱"}
               <input
                 className="field-control"
                 value={username}
@@ -135,19 +214,19 @@ export default function AuthPage({
                 autoComplete="username"
                 required
               />
-            </label>
+            </label>}
             <label className="block text-sm text-slate-700">
-              密码
+              {isReset ? "新密码" : "密码"}
               <input
                 className="field-control"
                 type="password"
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
-                autoComplete={isRegister ? "new-password" : "current-password"}
+                autoComplete={mode === "login" ? "current-password" : "new-password"}
                 required
               />
             </label>
-            {isRegister && (
+            {mode !== "login" && (
               <label className="block text-sm text-slate-700">
                 确认密码
                 <input
@@ -172,9 +251,9 @@ export default function AuthPage({
               disabled={submitting}
               className="primary-button w-full"
             >
-              {submitting ? "提交中…" : isRegister ? "注册并进入" : "登录"}
+              {submitting ? "提交中…" : isReset ? "重置密码" : isRegister ? "注册并进入" : "登录"}
             </button>
-          </form>
+          </form>}
 
           <div className="auth-options">
             {onGuest && (
@@ -182,13 +261,23 @@ export default function AuthPage({
                 访客进入试卷库
               </button>
             )}
+            {emailAuth && mode === "login" && (
+              <button type="button" className="auth-switch" onClick={() => switchMode("reset-password")} disabled={submitting}>
+                忘记密码？
+              </button>
+            )}
+            {emailAuth && isRegister && (
+              <button type="button" className="auth-switch" onClick={switchRegistration} disabled={submitting}>
+                {inviteRegistration ? "使用邮箱注册" : "使用邀请码注册"}
+              </button>
+            )}
             <button
               type="button"
               className="auth-switch"
-              onClick={() => onSwitch(isRegister ? "login" : "register")}
+              onClick={() => switchMode(mode === "login" ? "register" : "login")}
               disabled={submitting}
             >
-              {isRegister ? "已有账号，去登录" : "没有账号？用邀请码注册"}
+              {isReset ? "返回登录" : isRegister ? "已有账号，去登录" : emailAuth ? "没有账号？注册" : "没有账号？用邀请码注册"}
             </button>
           </div>
         </div>

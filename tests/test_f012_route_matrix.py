@@ -14,6 +14,7 @@ from app.main import app
 from app.conversations.repository import ConversationRepository
 from tests.f012_support import (
     TEST_CSRF_HEADERS,
+    TEST_PASSWORD,
     create_conversation,
     create_invite,
     owner_snapshot,
@@ -26,6 +27,10 @@ PUBLIC_ROUTES = {
     ("GET", "/api/papers/{paper_id}/download"),
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/login"),
+    ("GET", "/api/auth/options"),
+    ("POST", "/api/auth/email/code"),
+    ("POST", "/api/auth/email/register"),
+    ("POST", "/api/auth/password/reset"),
 }
 
 ADMIN_ROUTES = {
@@ -43,6 +48,8 @@ CONFIRMATION_ROUTES = {
 }
 PRIVATE_ROUTES = ADMIN_ROUTES | CONFIRMATION_ROUTES | {
     ("GET", "/api/me"),
+    ("POST", "/api/me/email/code"),
+    ("POST", "/api/me/email"),
     ("POST", "/api/auth/logout"),
     ("POST", "/api/query"),
     ("GET", "/api/conversations"),
@@ -181,6 +188,8 @@ SESSION_ROUTES = {
     ("POST", "/api/query"),
     ("POST", "/api/auth/logout"),
     ("GET", "/api/me"),
+    ("POST", "/api/me/email/code"),
+    ("POST", "/api/me/email"),
     ("GET", "/api/usage/today"),
     ("POST", "/api/contributions"),
     ("GET", "/api/model-settings"),
@@ -674,6 +683,13 @@ def test_a_b_isolation_on_owned_routes(
         session_executed: set[tuple[str, str]] = set()
         session_executed.add(("GET", "/api/me"))
         assert a.get("/api/me").json()["username"] == "alice"
+        for path, payload in (
+            ("/api/me/email/code", {"email": "alice@example.test", "turnstile_token": "test-token"}),
+            ("/api/me/email", {"email": "alice@example.test", "password": TEST_PASSWORD, "code": "123456"}),
+        ):
+            session_executed.add(("POST", path))
+            assert a.post(path, json=payload).status_code == 403
+            assert a.post(path, json=payload, headers=TEST_CSRF_HEADERS).status_code == 503
         session_executed.add(("GET", "/api/usage/today"))
         usage = a.get("/api/usage/today")
         assert usage.status_code == 200, usage.text

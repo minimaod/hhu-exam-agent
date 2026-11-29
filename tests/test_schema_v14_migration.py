@@ -1,4 +1,4 @@
-"""R005：数据库 v13 → v14 迁移、备份与恢复演练测试。"""
+"""R005 数据在当前数据库版本中的迁移、备份与恢复。"""
 
 from __future__ import annotations
 
@@ -26,39 +26,39 @@ def _create_v13_db(db_path: Path) -> None:
         conn.close()
 
 
-def test_fresh_database_creates_v14(tmp_path: Path) -> None:
+def test_fresh_database_includes_trace_and_pending_tables(tmp_path: Path) -> None:
     db_path = tmp_path / "fresh.sqlite3"
     schema.initialize_database(db_path)
 
     conn = schema._open(db_path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 14
-        assert schema._is_compatible_v14(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
+        assert schema._is_compatible_v15(conn)
     finally:
         conn.close()
 
 
-def test_v13_backup_migrate_to_v14_and_restore_drill(tmp_path: Path) -> None:
+def test_v13_backup_migrate_to_current_version_and_restore_drill(tmp_path: Path) -> None:
     db_path = tmp_path / "study.sqlite3"
     backup_dir = tmp_path / "backups"
     _create_v13_db(db_path)
 
     report = migrate_database(db_path, backup_dir=backup_dir)
-    assert report.version == 14
+    assert report.version == schema.SCHEMA_VERSION
     assert report.already_migrated is False
     assert report.backup_path is not None and report.backup_path.is_file()
     assert report.conversations == 1
 
     # 幂等重跑
     second = migrate_database(db_path, backup_dir=backup_dir)
-    assert second.version == 14
+    assert second.version == schema.SCHEMA_VERSION
     assert second.already_migrated is True
     assert second.conversations == 1
 
     # 核对新表可写且受外键与 CHECK 约束保护
     conn = schema._open(db_path)
     try:
-        assert schema._is_compatible_v14(conn)
+        assert schema._is_compatible_v15(conn)
         conn.execute(
             """
             INSERT INTO turn_traces (

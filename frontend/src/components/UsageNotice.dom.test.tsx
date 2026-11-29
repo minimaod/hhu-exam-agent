@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, test, vi } from "vitest";
 import UsageNotice from "../components/UsageNotice";
 import type { UsageSnapshot } from "../lib/usageApi";
 
@@ -38,5 +38,22 @@ describe("UsageNotice", () => {
     expect(screen.getByRole("alert").textContent).toContain(
       "全站今天的模型请求额度已用完",
     );
+  });
+
+  test("平台体验额度用完可打开个人 API 设置，个人模式用完只提示重置时间", () => {
+    const open = vi.fn();
+    const exhausted = { limit: 10, used: 10, remaining: 0 };
+    const { rerender } = render(
+      <UsageNotice usage={{ ...base, requests: exhausted }} onOpenModelSettings={open} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "配置个人 API" }));
+    expect(open).toHaveBeenCalledOnce();
+
+    rerender(<UsageNotice
+      usage={{ ...base, billing_mode: "personal", has_personal_key: true, personal_requests: exhausted }}
+      onOpenModelSettings={open}
+    />);
+    expect(screen.getByRole("alert").textContent).toContain("个人 API 今日请求已达到本站保护上限");
+    expect(screen.queryByRole("button", { name: "配置个人 API" })).toBeNull();
   });
 });

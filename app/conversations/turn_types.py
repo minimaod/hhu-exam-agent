@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import (
     Any,
     Literal,
+    TYPE_CHECKING,
 )
 
 from app import images
@@ -59,6 +60,9 @@ from app.tutoring.models import (
     Source,
     TutoringResult,
 )
+
+if TYPE_CHECKING:
+    from app.conversations.final_reply import LightFollowupBasis
 
 logger = logging.getLogger("app.conversations.service")
 
@@ -251,6 +255,7 @@ class _DynamicContext:
     # F010 C：本轮答案授权凭据与已授权正文（只给模型，不落盘）。
     answer_grant: Any = None
     authorized_text: str | None = None
+    light_followup: "LightFollowupBasis | None" = None
     # F009：本轮的学习记忆上下文。由程序统计后交给决策与正文；读取失败时
     # 用“暂时无法读取”如实说明，不能变成“没有记录”。
     memory_course: str | None = None

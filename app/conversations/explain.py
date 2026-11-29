@@ -4,12 +4,13 @@ import asyncio
 from contextlib import suppress
 import inspect
 import logging
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from app import images
-from app.conversations import answer_gate
+from app.conversations import answer_gate, final_reply
 from app.conversations.workspace import card_identity
 from app.conversations.errors import (
     TurnInvalidError,
@@ -53,6 +54,11 @@ from app.tutoring.service import (
 )
 
 logger = logging.getLogger("app.conversations.service")
+
+_ONE_STEP_QUESTION = re.compile(
+    r"(?:请问|请|帮我看看)?(?:刚才|我刚才|上一轮)?(?:这道题|那道题)?(?:我)?"
+    r"(?:为什么错(?:了)?|哪里错(?:了)?|错在哪(?:一步|里)?)[？?。！!]?"
+)
 
 class ExplainMixin:
     """真题讲解、追问和讲解目标解析。"""
@@ -670,6 +676,8 @@ class ExplainMixin:
         target: str = "auto",
         intent: str = "auto",
         ref: str | None = None,
+        *,
+        allow_light_followup: bool = False,
     ) -> ActionOutcome:
         name = "followup_problem"
         active = self._question_operation_problem(ctx)
@@ -788,6 +796,24 @@ class ExplainMixin:
                 "当前没有与这道题关联的活跃练习，请说明要追问哪道练习。",
                 needs_user=True,
             )
+
+        text = prepared.input.text.strip()
+        if (
+            allow_light_followup and use_exercise and exercise is not None
+            and exercise.conversation_id == prepared.conversation_id
+            and intent in {"check_process", "why_step"}
+            and ctx.answer_scope is None and ctx.answer_grant is None
+            and not prepared.input.attachments and not prepared.input.solution_text
+            and not prepared.input.student_answer_text
+            and _ONE_STEP_QUESTION.fullmatch(text)
+        ):
+            basis = final_reply.light_followup_basis(exercise)
+            if basis is not None:
+                ctx.light_followup = basis
+                return ActionOutcome(
+                    name, "success", "已找到该次作答的错误反馈。",
+                    {"light_followup": True, "followup_target": "exercise", "intent": intent},
+                )
 
         history = (
             self._repository.get_problem_followups(active.id)

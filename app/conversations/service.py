@@ -152,6 +152,9 @@ class ConversationService(
         model_settings_service: Any | None = None,
         platform_config: Any | None = None,
         apply_model_settings: Callable[[Any], None] | None = None,
+        short_teaching_reply: bool = False,
+        single_card_hint: bool = False,
+        light_followup: bool = False,
     ) -> None:
         if repository.owner_id is None and not allow_unscoped:
             raise ConversationStorageError(
@@ -164,6 +167,9 @@ class ConversationService(
         self._model_settings_service = model_settings_service
         self._platform_config = platform_config
         self._apply_model_settings = apply_model_settings
+        self._short_teaching_reply = short_teaching_reply
+        self._single_card_hint = single_card_hint
+        self._light_followup = light_followup
         self._model_context_frozen = False
         if hasattr(self._repository, "set_turn_billing"):
             self._repository.set_turn_billing(
@@ -580,11 +586,15 @@ class ConversationService(
                 material, notes = final_reply.material_from_context(
                     self, conversation_id, context
                 )
+                if context.get("reason") == "light_followup" and (notes or not material.teaching):
+                    raise ConversationConflictError("作答或反馈已变化，请针对当前作答重新追问。")
             else:
                 material = final_reply.public_material_from_legacy(
                     material_from_payload(payload)
                 )
                 legacy_public_only = True
+            if material.teaching_reply_mode is not None and not self._short_teaching_reply:
+                material = replace(material, teaching_reply_mode=None)
             if material.teaching and not notes and not legacy_public_only:
                 lesson_reply = self._standalone_explanation_reply(
                     turn.tutoring, turn.composite_results, material.answer_scope

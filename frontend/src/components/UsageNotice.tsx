@@ -143,6 +143,14 @@ export default function UsageNotice({
                 <>
                   {reason}，北京时间 {formatResetTime(usage.reset_at)} 重置。查询目录、下载试卷、
                   浏览历史、错题本和学习记忆不受影响。
+                  {!isPersonal && onOpenModelSettings && (
+                    <>
+                      {" "}
+                      <button type="button" className="underline font-medium" onClick={onOpenModelSettings}>
+                        配置个人 API
+                      </button>
+                    </>
+                  )}
                 </>
               )}
             </p>

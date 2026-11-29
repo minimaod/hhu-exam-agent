@@ -102,6 +102,9 @@ function pathAuthMode(): AuthMode | null {
   if (window.location.pathname === "/login") {
     return "login";
   }
+  if (window.location.pathname === "/reset-password") {
+    return "reset-password";
+  }
   return null;
 }
 
@@ -180,7 +183,7 @@ function AppShell() {
     window.history.pushState(
       nextView ? { hhuAuthTarget: nextView } : null,
       "",
-      mode === "register" ? "/register" : "/login",
+      `/${mode}`,
     );
   }, []);
 
@@ -514,7 +517,7 @@ function AppShell() {
           footer={<SiteFooterLinks />}
           onSwitch={(mode) => {
             setAuthMode(mode);
-            window.history.replaceState(window.history.state, "", mode === "register" ? "/register" : "/login");
+            window.history.replaceState(window.history.state, "", `/${mode}`);
           }}
         />
       </main>

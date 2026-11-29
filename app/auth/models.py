@@ -1,6 +1,11 @@
 """认证领域对象。"""
 
 from dataclasses import dataclass
+from typing import Literal
+
+
+AccountTier = Literal["invited", "standard"]
+EmailPurpose = Literal["register", "reset", "bind"]
 
 
 @dataclass(frozen=True)
@@ -9,6 +14,9 @@ class User:
     username: str
     created_at: str
     disabled_at: str | None = None
+    email: str | None = None
+    email_verified_at: str | None = None
+    account_tier: AccountTier = "invited"
 
     @property
     def disabled(self) -> bool:

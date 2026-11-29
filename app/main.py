@@ -34,6 +34,11 @@ from app.config import (
     MaterialConfigState,
     load_auth_config_state,
     load_config_state,
+    load_email_auth_config_state,
+    load_fixed_tool_profiles,
+    load_light_followup,
+    load_short_teaching_reply,
+    load_single_card_hint,
     load_contribution_config_state,
     load_personal_api_config_state,
     load_usage_config_state,
@@ -104,7 +109,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
 
     app.state.query_config = load_config_state()
+    app.state.short_teaching_reply = load_short_teaching_reply()
+    app.state.single_card_hint = load_single_card_hint()
+    app.state.light_followup = load_light_followup()
+    app.state.fixed_tool_profiles = load_fixed_tool_profiles()
     app.state.auth_config = load_auth_config_state()
+    email_auth_config = load_email_auth_config_state()
     app.state.usage_config = load_usage_config_state()
     app.state.personal_api_config = load_personal_api_config_state()
     app.state.material_config = MaterialConfigState()
@@ -141,6 +151,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 images=usage_config.images,
                 personal_model_requests=usage_config.personal_model_requests,
                 personal_key_verifications=usage_config.personal_key_verifications,
+                standard_model_requests=usage_config.standard_model_requests,
             ),
             unlimited_owner_id=usage_config.unlimited_owner_id,
         )
@@ -173,7 +184,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 cookie_secure=auth_config.cookie_secure,
                 session_ttl_days=auth_config.session_ttl_days,
                 allowed_origins=auth_config.allowed_origins,
+                reserved_public_usernames=auth_config.admin_usernames,
             ),
+            email_config=email_auth_config,
         )
         try:
             app.state.auth_service.prune_sessions()
@@ -567,6 +580,8 @@ async def handle_request_validation_error(
                 "code": "PERSONAL_KEY_INVALID",
             },
         )
+    if path.startswith("/api/auth/") or path in {"/api/me/email", "/api/me/email/code"}:
+        return JSONResponse(status_code=422, content={"detail": "账号请求格式无效，请核对表单。"})
     sanitized = [
         {k: v for k, v in err.items() if k != "ctx"}
         for err in errors

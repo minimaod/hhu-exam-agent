@@ -2,8 +2,9 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App";
 
-const { fetchMe, login, register, logout } = vi.hoisted(() => ({
+const { fetchMe, fetchEmailAuthOptions, login, register, logout } = vi.hoisted(() => ({
   fetchMe: vi.fn(),
+  fetchEmailAuthOptions: vi.fn(),
   login: vi.fn(),
   register: vi.fn(),
   logout: vi.fn(),
@@ -16,6 +17,7 @@ const { fetchHealth } = vi.hoisted(() => ({ fetchHealth: vi.fn() }));
 
 vi.mock("./lib/authApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./lib/authApi")>()),
+  fetchEmailAuthOptions,
   fetchMe,
   login,
   register,
@@ -35,6 +37,7 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/");
   window.sessionStorage.clear();
   fetchMe.mockResolvedValue(null);
+  fetchEmailAuthOptions.mockResolvedValue(null);
   fetchHealth.mockResolvedValue({ status: "ok", service: "hhu-exam-review" });
   fetchPapers.mockResolvedValue({ items: [], total: 0 });
 });
@@ -47,6 +50,18 @@ afterEach(() => {
 const coverHeading = /河海大学\s*考试复习助手/;
 const archiveHeading = "河海大学历年试卷馆藏目录";
 const filingNumber = "湘ICP备2026055716号-1";
+
+test("找回密码保留当前登录目标并可返回登录", async () => {
+  window.history.replaceState({ hhuAuthTarget: "mistakes" }, "", "/login");
+  fetchEmailAuthOptions.mockResolvedValue({ siteKey: "test-public-key", region: "global" });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "忘记密码？" }));
+  expect(screen.getByRole("heading", { name: "找回密码" })).toBeTruthy();
+  expect(window.location.pathname).toBe("/reset-password");
+  fireEvent.click(screen.getByRole("button", { name: "返回登录" }));
+  expect(window.location.pathname).toBe("/login");
+  expect(window.history.state).toEqual({ hhuAuthTarget: "mistakes" });
+});
 
 test("首次访问停留在封面，点击登录才显示表单", async () => {
   vi.useFakeTimers();
@@ -174,7 +189,7 @@ test("从访客提示登录后进入原先选择的错题本", async () => {
   fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "错题本" }));
   expect(screen.getByRole("heading", { name: "登录后查看你的错题本。" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "登录后继续" }));
-  fireEvent.change(screen.getByLabelText("用户名"), { target: { value: "chen" } });
+  fireEvent.change(screen.getByLabelText("用户名或邮箱"), { target: { value: "chen" } });
   fireEvent.change(screen.getByLabelText("密码"), { target: { value: "password123" } });
   fireEvent.click(screen.getByRole("button", { name: "登录" }));
 

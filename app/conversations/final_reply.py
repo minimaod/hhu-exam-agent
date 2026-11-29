@@ -16,18 +16,76 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
-from typing import Any
+import re
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
 
+from pydantic import ValidationError
+
+from app.conversations.models import ExerciseEvaluation
 from app.conversations.reply import (
     ReplyMaterial,
     material_from_payload,
     material_to_payload,
 )
 from app.conversations.tool_projection import DISCLOSURE_ACTIONS, public_question
+from app.text_excerpt import math_safe_excerpt
+
+if TYPE_CHECKING:
+    from app.conversations.repository import ExerciseRecord
 
 CONTEXT_VERSION = 2
 ANSWER_CHANGED_NOTE = "答案版本已变化，请重新查题。"
+_FIRST_ERROR = re.compile(r"首(?:个|处)?(?:错|误)|第一处|首次偏差|错在|错误出在|误算|算错|符号错")
+
+
+@dataclass(frozen=True)
+class LightFollowupBasis:
+    exercise_id: str
+    problem_id: str
+    attempt_id: str
+    text: str
+
+    def reference(self) -> dict[str, str]:
+        return {
+            "kind": "exercise_light_followup",
+            "exercise_id": self.exercise_id,
+            "problem_id": self.problem_id,
+            "attempt_id": self.attempt_id,
+            "basis_sha256": hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
+        }
+
+
+def light_followup_basis(exercise: ExerciseRecord) -> LightFollowupBasis | None:
+    """取本次作答中已经展示给学生的可核对反馈。"""
+
+    attempt = exercise.current_attempt
+    if (
+        attempt is None or attempt.exercise_id != exercise.id or attempt.attachments
+        or exercise.attachments or not attempt.evaluation_json
+        or not (attempt.student_solution_text or "").strip()
+    ):
+        return None
+    try:
+        evaluation = ExerciseEvaluation.model_validate_json(attempt.evaluation_json)
+    except ValidationError:
+        return None
+    if evaluation.is_correct is not False or evaluation.needs_supplement:
+        return None
+    error = next(
+        (part.strip() for part in re.split(r"\n|(?<=[。！？])", evaluation.step_by_step_analysis)
+         if _FIRST_ERROR.search(part)),
+        "",
+    )
+    if not error or any(term in error for term in ("参考解答", "最终答案", "完整解法", "完整推导")):
+        return None
+    evidence = "\n".join((
+        "仅解释这一次作答中已核对的错误步骤，给一个下一步。完整解法和最终答案留在原有查看入口。",
+        "【练习题面】" + math_safe_excerpt(exercise.statement_text, 1200),
+        "【该次作答过程】" + math_safe_excerpt(attempt.student_solution_text or "", 1200),
+        "【已展示的错误反馈】" + math_safe_excerpt(error, 400),
+    ))
+    return LightFollowupBasis(exercise.id, exercise.problem_id, attempt.id, evidence)
 
 TERMINAL_LABELS = {
     "model_finished": "模型判断信息足够",
@@ -168,6 +226,8 @@ def authorized_refs(ctx: Any) -> list[dict[str, Any]]:
     """本轮哪些答案/讲解/评价已经授权；只记引用，不记正文。"""
 
     refs: list[dict[str, Any]] = []
+    if (basis := getattr(ctx, "light_followup", None)) is not None:
+        refs.append(basis.reference())
     grant = getattr(ctx, "answer_grant", None)
     tutoring = getattr(ctx, "tutoring", None)
     tutoring_kind = getattr(tutoring, "kind", None) if tutoring is not None else None
@@ -466,6 +526,17 @@ def revalidate_teaching(
                     notes.append(ANSWER_CHANGED_NOTE)
                 else:
                     pieces.append(text)
+            elif kind == "exercise_light_followup":
+                exercise = service._repository.get_exercise(str(ref.get("exercise_id") or ""))
+                basis = (
+                    light_followup_basis(exercise)
+                    if exercise is not None and exercise.conversation_id == conversation_id
+                    else None
+                )
+                if basis is None or basis.reference() != ref:
+                    notes.append("作答版本或反馈已变化，请针对当前作答重新追问。")
+                else:
+                    pieces.append(basis.text)
             elif kind == "exercise_solution":
                 exercise = service._repository.get_exercise(str(ref.get("exercise_id") or ""))
                 if (
@@ -670,5 +741,6 @@ def material_from_context(
             workbench_context=material.workbench_context,
             teaching=teaching,
             learning_memory=material.learning_memory,
+            teaching_reply_mode=material.teaching_reply_mode,
         )
     return material, notes

@@ -9,6 +9,7 @@ from collections.abc import (
 from dataclasses import replace
 from typing import Any
 
+from app.conversations import answer_gate
 from app.conversations.models import (
     ActionResultItem,
     SuggestionItem,
@@ -17,6 +18,7 @@ from app.conversations.models import (
 from app.conversations.reply import (
     ReplyMaterial,
     ReplyTruncated,
+    TeachingReplyMode,
     build_material,
     material_to_payload,
 )
@@ -33,6 +35,60 @@ from app.quota.errors import QuotaError
 from app.quota.transport import current_billing_source
 
 logger = logging.getLogger("app.conversations.service")
+
+_FULL_DERIVATION_REQUEST = re.compile(
+    r"完整(?:的)?(?:推导|讲解|解答|解法|步骤)|详细(?:地)?(?:讲解|推导|解释|解答)|从头(?:讲|推导|解)"
+)
+_NUMERIC_ANSWER = re.compile(r"[+−-]?\d+(?:[./]\d+)?%?[。！!]?\s*")
+_ATTEMPT_TEXT = re.compile(
+    r"我(?:算|做完|得到|觉得)|(?:答案|结果)(?:是|为|等于|[=＝])|算(?:出|成|得)|"
+    r"(?:因为|所以|推出|代入).{0,160}[=＝]\s*[+−-]?\d"
+)
+
+
+def _teaching_reply_mode(
+    prepared: ExecuteTurn,
+    ctx: _DynamicContext,
+    results: list[ActionResultItem],
+) -> TeachingReplyMode | None:
+    text = prepared.input.text
+    if (
+        ctx.answer_scope == "topic"
+        or getattr(ctx.tutoring, "kind", None) == "explanation"
+        or _FULL_DERIVATION_REQUEST.search(text)
+        or answer_gate.solution_requested(text)
+    ):
+        return None
+    read_question = any(
+        item.status == "success" and item.action == "view_question_detail"
+        for item in results
+    )
+    if ctx.answer_scope == "hint":
+        if (
+            read_question or ctx.question_card or ctx.question_results
+            or ctx.active_problem or ctx.active_exercise
+        ):
+            return "hint"
+        return None
+    if ctx.evaluation_view is not None:
+        return "diagnosis"
+
+    # 用户提交的文本配合已读取的具体题目，或本轮成功执行的作答核对。
+    has_attempt = (
+        prepared.input.student_answer_text or prepared.input.solution_text
+        or _NUMERIC_ANSWER.fullmatch(text) or _ATTEMPT_TEXT.search(text)
+    )
+    if read_question and has_attempt:
+        return "diagnosis"
+    if any(
+        item.status == "success"
+        and item.action == "followup_problem"
+        and item.details.get("intent") == "check_process"
+        for item in results
+    ):
+        return "diagnosis"
+    return None
+
 
 class NarrationMixin:
     """把执行结果投影成回复材料，并生成或流式输出正文。"""
@@ -93,6 +149,10 @@ class NarrationMixin:
             teaching=teaching,
             learning_memory=self._memory_material(ctx),
             has_paper_cards=bool(ctx.result is not None and ctx.result.kind == "found"),
+            teaching_reply_mode=(
+                _teaching_reply_mode(prepared, ctx, composite_results)
+                if self._short_teaching_reply else None
+            ),
         ))
 
     @classmethod

@@ -63,6 +63,16 @@ CAPABILITIES_BY_NAME: dict[str, ToolCapability] = {
     cap.name: cap for cap in TOOL_CAPABILITIES
 }
 
+_WORKBENCH_ONLY = frozenset({"generate_material_artifact", "solve_uploaded_exam"})
+_WORKBENCH_TOOLS = frozenset(CAPABILITIES_BY_NAME)
+_LEARNING_TOOLS = _WORKBENCH_TOOLS - _WORKBENCH_ONLY
+
+
+def fixed_tool_names(*, has_material: bool) -> frozenset[str]:
+    """固定档位使用现有工具定义，序列化仍按 TOOL_SPECS 顺序。"""
+
+    return _WORKBENCH_TOOLS if has_material else _LEARNING_TOOLS
+
 
 def _succeeded_actions(observations: list[dict[str, Any]] | None) -> set[str]:
     result: set[str] = set()

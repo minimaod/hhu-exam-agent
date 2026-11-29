@@ -391,13 +391,13 @@ def test_post_commit_startup_failure_reports_v8(
         connection.close()
 
 
-def test_post_commit_check_reports_committed_v8(
+def test_post_commit_check_reports_committed_current_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = tmp_path / "study.sqlite3"
     build_v6(db)
     monkeypatch.setattr(
-        "app.auth.migrate._assert_v14",
+        "app.auth.migrate._assert_v15",
         lambda path: (_ for _ in ()).throw(ConversationStorageError("注入检查失败")),
     )
     with pytest.raises(MigrationCommittedCheckError):

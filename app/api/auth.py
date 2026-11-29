@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,12 +15,19 @@ from app.auth.dependencies import (
     require_user,
 )
 from app.auth.errors import (
+    AuthError,
+    AuthRateLimitedError,
     AuthStorageError,
+    EmailAuthUnavailableError,
+    EmailCodeInvalidError,
+    EmailConflictError,
+    EmailInvalidError,
+    HumanVerificationError,
     InvalidCredentialsError,
     InviteInvalidError,
     UsernameTakenError,
 )
-from app.auth.models import User
+from app.auth.models import AccountTier, User
 from app.auth.passwords import AuthPasswordError
 from app.auth.service import AuthService
 from app.config import AuthConfigState
@@ -39,7 +46,7 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    username: str = Field(min_length=1, max_length=64)
+    username: str = Field(min_length=1, max_length=254)
     password: str = Field(min_length=1, max_length=256)
 
 
@@ -48,6 +55,9 @@ class UserView(BaseModel):
     username: str
     created_at: str
     is_admin: bool = False
+    email: str | None = None
+    email_verified_at: str | None = None
+    account_tier: AccountTier = "invited"
 
 
 def _view(user: User, config: AuthConfigState | None = None) -> UserView:
@@ -61,7 +71,61 @@ def _view(user: User, config: AuthConfigState | None = None) -> UserView:
         username=user.username,
         created_at=user.created_at,
         is_admin=is_admin,
+        email=user.email,
+        email_verified_at=user.email_verified_at,
+        account_tier=user.account_tier,
     )
+
+
+class AuthOptions(BaseModel):
+    email_auth_enabled: bool
+    turnstile_site_key: str | None = None
+    turnstile_region: str | None = None
+
+
+class SendEmailCodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=254)
+    turnstile_token: str = Field(min_length=1, max_length=2048)
+
+
+class SendPublicEmailCodeRequest(SendEmailCodeRequest):
+    purpose: Literal["register", "reset"]
+
+
+class EmailCodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+    password: str = Field(min_length=1, max_length=256)
+
+
+class EmailRegisterRequest(EmailCodeRequest):
+    username: str = Field(min_length=1, max_length=64)
+
+
+class EmailCodeAccepted(BaseModel):
+    message: str = "如果邮箱符合条件，验证码将发送到该地址。"
+
+
+def _email_http_error(exc: AuthError | AuthPasswordError) -> HTTPException:
+    if isinstance(exc, AuthRateLimitedError):
+        return HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": str(exc.retry_after)})
+    if isinstance(exc, InvalidCredentialsError):
+        return HTTPException(status_code=401, detail=str(exc))
+    if isinstance(exc, (UsernameTakenError, EmailConflictError)):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, (EmailCodeInvalidError, HumanVerificationError)):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, (EmailInvalidError, AuthPasswordError)):
+        return HTTPException(status_code=422, detail=str(exc))
+    if isinstance(exc, (AuthStorageError, EmailAuthUnavailableError)):
+        return HTTPException(status_code=503, detail=str(exc))
+    return HTTPException(status_code=503, detail="账号服务暂时不可用，请稍后重试。")
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client is not None else "unknown"
 
 
 def _set_cookie(
@@ -126,6 +190,7 @@ def register(
 )
 def login(
     payload: LoginRequest,
+    request: Request,
     response: Response,
     service: Annotated[AuthService, Depends(get_auth_service)],
     config: Annotated[AuthConfigState, Depends(get_auth_config)],
@@ -134,11 +199,14 @@ def login(
         user, session = service.login(
             username=payload.username,
             password=payload.password,
+            client_ip=_client_ip(request),
         )
     except AuthPasswordError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except InvalidCredentialsError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except AuthRateLimitedError as exc:
+        raise _email_http_error(exc) from exc
     except AuthStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     _set_cookie(
@@ -182,3 +250,99 @@ def me(
     config: Annotated[AuthConfigState, Depends(get_auth_config)],
 ) -> UserView:
     return _view(user, config)
+
+
+@router.get("/auth/options", response_model=AuthOptions, summary="公开登录与注册选项")
+def auth_options(service: Annotated[AuthService, Depends(get_auth_service)]) -> AuthOptions:
+    site_key = service.email_site_key
+    return AuthOptions(
+        email_auth_enabled=site_key is not None,
+        turnstile_site_key=site_key,
+        turnstile_region=service.email_region if site_key is not None else None,
+    )
+
+
+@router.post(
+    "/auth/email/code", status_code=202, response_model=EmailCodeAccepted,
+    dependencies=[Depends(require_public_csrf)], summary="请求注册或重置验证码",
+)
+def send_public_email_code(
+    payload: SendPublicEmailCodeRequest, request: Request,
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> EmailCodeAccepted:
+    try:
+        service.send_email_code(
+            email=payload.email, purpose=payload.purpose, human_token=payload.turnstile_token,
+            client_ip=_client_ip(request),
+        )
+    except AuthError as exc:
+        raise _email_http_error(exc) from exc
+    return EmailCodeAccepted()
+
+
+@router.post(
+    "/auth/email/register", status_code=201, response_model=UserView,
+    dependencies=[Depends(require_public_csrf)], summary="凭邮箱验证码注册",
+)
+def register_email(
+    payload: EmailRegisterRequest, request: Request, response: Response,
+    service: Annotated[AuthService, Depends(get_auth_service)],
+    config: Annotated[AuthConfigState, Depends(get_auth_config)],
+) -> UserView:
+    try:
+        user, session = service.register_email(
+            email=payload.email, username=payload.username, password=payload.password,
+            code=payload.code, client_ip=_client_ip(request),
+        )
+    except (AuthError, AuthPasswordError) as exc:
+        raise _email_http_error(exc) from exc
+    _set_cookie(response, config, session.token, max_age=config.session_ttl_days * 24 * 3600)
+    return _view(user, config)
+
+
+@router.post(
+    "/auth/password/reset", status_code=204, dependencies=[Depends(require_public_csrf)],
+    summary="凭邮箱验证码重置密码",
+)
+def reset_password(
+    payload: EmailCodeRequest, request: Request,
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> Response:
+    try:
+        service.reset_password(email=payload.email, code=payload.code, password=payload.password, client_ip=_client_ip(request))
+    except (AuthError, AuthPasswordError) as exc:
+        raise _email_http_error(exc) from exc
+    return Response(status_code=204)
+
+
+@router.post("/me/email/code", status_code=202, response_model=EmailCodeAccepted, summary="请求补绑邮箱验证码")
+def send_bind_email_code(
+    payload: SendEmailCodeRequest, request: Request,
+    user: Annotated[User, Depends(require_user)],
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> EmailCodeAccepted:
+    try:
+        service.send_email_code(
+            email=payload.email, purpose="bind", human_token=payload.turnstile_token,
+            client_ip=_client_ip(request), user=user,
+        )
+    except AuthError as exc:
+        raise _email_http_error(exc) from exc
+    return EmailCodeAccepted()
+
+
+@router.post("/me/email", response_model=UserView, summary="使用当前密码和验证码补绑邮箱")
+def bind_email(
+    payload: EmailCodeRequest, request: Request,
+    user: Annotated[User, Depends(require_user)],
+    service: Annotated[AuthService, Depends(get_auth_service)],
+    config: Annotated[AuthConfigState, Depends(get_auth_config)],
+) -> UserView:
+    try:
+        updated = service.bind_email(
+            user=user, email=payload.email, code=payload.code, password=payload.password,
+            client_ip=_client_ip(request),
+        )
+    except AuthError as exc:
+        raise _email_http_error(exc) from exc
+    return _view(updated, config)

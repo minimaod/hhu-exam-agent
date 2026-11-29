@@ -31,7 +31,7 @@ from app.config import DeepSeekSettings
 from app.conversations.prompts import TOOLING_SYSTEM_PROMPT
 from app.conversations.protocol import ActionPlan, ActionStatus, ActionType
 from app.conversations.reply import chunk_finish_reason, chunk_text
-from app.conversations.tool_policy import available_tool_names
+from app.conversations.tool_policy import available_tool_names, fixed_tool_names
 from app.conversations.tool_projection import model_payload
 from app.conversations.tools import (
     ToolRejection,
@@ -275,12 +275,15 @@ class SchedulerAgent:
         model: Any | None = None,
         http_async_client: Any | None = None,
         dynamic_tools: bool = True,
+        fixed_tool_profiles: bool = False,
         on_direct_delta: Callable[[str], None] | None = None,
     ) -> None:
         self._settings = settings
         self._model = model
         self._http_async_client = http_async_client
         self._dynamic_tools = dynamic_tools
+        self._fixed_tool_profiles = fixed_tool_profiles
+        self._fixed_tool_names: frozenset[str] | None = None
         self._on_direct_delta = on_direct_delta
         self._messages: list[Any] | None = None
         # 本轮第一条消息在 _messages 里的下标；之前的都是跨轮历史。
@@ -295,7 +298,7 @@ class SchedulerAgent:
 
     @property
     def dynamic_tools(self) -> bool:
-        return self._dynamic_tools
+        return self._dynamic_tools and not self._fixed_tool_profiles
 
     def set_direct_delta_handler(
         self, handler: Callable[[str], None] | None
@@ -553,7 +556,11 @@ class SchedulerAgent:
                 }
             )
 
-        effective_allowed = allowed_tools if self._dynamic_tools else None
+        effective_allowed = allowed_tools if self.dynamic_tools else None
+        if self._fixed_tool_profiles:
+            if self._fixed_tool_names is None:
+                self._fixed_tool_names = fixed_tool_names(has_material=bool((material_context or "").strip()))
+            effective_allowed = self._fixed_tool_names
         tool_defs = openai_tools(allowed_names=effective_allowed)
         self.last_tool_names = [item["function"]["name"] for item in tool_defs]
         pure_concept = (
@@ -1059,6 +1066,8 @@ class DynamicReviewGraph:
             return "execute"
         if state.get("replan_error"):
             return "respond"
+        if self._teaching_shortcut(state):
+            return "respond"
         if any(
             (item.get("details") or {}).get("waiting_user") for item in observations
         ):
@@ -1083,7 +1092,7 @@ class DynamicReviewGraph:
     def _respond(self, state: ReviewState) -> dict[str, Any]:
         """终局步：只判定本轮为什么结束，正文由服务层在同一循环消息上生成。"""
 
-        reason = state.get("terminal_reason")
+        reason = state.get("terminal_reason") or self._teaching_shortcut(state)
         if not reason:
             observations = list(state.get("observations") or [])
             if any(item.get("needs_user") for item in observations) or any(
@@ -1100,6 +1109,26 @@ class DynamicReviewGraph:
             else:
                 reason = "model_finished"
         return {"terminal_reason": reason}
+
+    @staticmethod
+    def _teaching_shortcut(state: ReviewState) -> str | None:
+        observations = state.get("observations") or []
+        if (
+            len(observations) != 1 or state.get("pending") or state.get("rejected_count")
+            or state.get("replan_error") or int(state.get("rounds", 0)) != 1
+        ):
+            return None
+        observed = observations[0]
+        if observed.get("status") != "success" or observed.get("needs_user"):
+            return None
+        details = observed.get("details") or {}
+        if any(details.get(key) for key in ("rejected", "gate_rejected", "waiting_user", "skipped")):
+            return None
+        if observed.get("action") == "search_questions" and details.get("single_card_hint") is True:
+            return "single_card_hint"
+        if observed.get("action") == "followup_problem" and details.get("light_followup") is True:
+            return "light_followup"
+        return None
 
     @staticmethod
     def _blocked_reason(action: str, observations: list[dict[str, Any]]) -> str | None:

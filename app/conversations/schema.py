@@ -37,7 +37,7 @@ from app.conversations.inputs import query_input
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 _STORAGE_MESSAGE = "本地学习数据暂时不可用，请稍后再试。"
 _UPGRADE_MESSAGE = "本地学习数据的结构版本不兼容，请保留原文件并联系维护者。"
@@ -2573,6 +2573,70 @@ _CREATE_V14_STATEMENTS = (
     *_V14_NEW_STATEMENTS,
 )
 
+_V15_NEW_STATEMENTS = (
+    "ALTER TABLE users ADD COLUMN email TEXT CHECK (email IS NULL OR email = lower(email))",
+    "ALTER TABLE users ADD COLUMN email_verified_at TEXT "
+    "CHECK ((email IS NULL) = (email_verified_at IS NULL))",
+    "ALTER TABLE users ADD COLUMN account_tier TEXT NOT NULL DEFAULT 'invited' "
+    "CHECK (account_tier IN ('standard', 'invited'))",
+    "CREATE UNIQUE INDEX users_email ON users(email) WHERE email IS NOT NULL",
+    """
+    CREATE TABLE email_verification_codes (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        purpose TEXT NOT NULL CHECK (purpose IN ('register', 'reset', 'bind')),
+        user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+        code_digest TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        sent_at INTEGER,
+        used_at INTEGER,
+        failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+        CHECK ((purpose = 'register' AND user_id IS NULL) OR
+               (purpose IN ('reset', 'bind') AND user_id IS NOT NULL))
+    )
+    """,
+    "CREATE INDEX email_codes_target ON email_verification_codes(email, purpose, user_id, created_at DESC)",
+    "CREATE INDEX email_codes_expires ON email_verification_codes(expires_at)",
+    """
+    CREATE TABLE auth_rate_events (
+        id INTEGER PRIMARY KEY,
+        bucket TEXT NOT NULL,
+        key_digest TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX auth_rate_bucket ON auth_rate_events(bucket, key_digest, created_at)",
+    "CREATE INDEX auth_rate_created ON auth_rate_events(created_at)",
+)
+
+_V15_COLUMNS = {
+    **_V14_COLUMNS,
+    "users": (*_V14_COLUMNS["users"], "email", "email_verified_at", "account_tier"),
+    "email_verification_codes": (
+        "id", "email", "purpose", "user_id", "code_digest", "created_at", "expires_at", "sent_at",
+        "used_at", "failed_attempts",
+    ),
+    "auth_rate_events": ("id", "bucket", "key_digest", "created_at"),
+}
+_V15_INDEXES = _V14_INDEXES | {
+    "users_email", "email_codes_target", "email_codes_expires", "auth_rate_bucket", "auth_rate_created",
+}
+_V15_PRIMARY_KEYS = {**_V14_PRIMARY_KEYS, "email_verification_codes": ("id",), "auth_rate_events": ("id",)}
+_V15_FOREIGN_KEYS = _V14_FOREIGN_KEYS | {("user_id", "users", "id")}
+_V15_REQUIRED_CHECKS = {
+    **_V14_REQUIRED_CHECKS,
+    "users": (
+        *_V14_REQUIRED_CHECKS.get("users", ()),
+        "check(emailisnulloremail=lower(email))", "check((emailisnull)=(email_verified_atisnull))",
+        "check(account_tierin('standard','invited'))",
+    ),
+    "email_verification_codes": (
+        "referencesusers(id)ondeletecascade", "check(purposein('register','reset','bind'))",
+        "check(failed_attempts>=0)",
+    ),
+}
+
 
 def _v10_migration_statements() -> tuple[str, ...]:
     return _V10_MIGRATION_STATEMENTS
@@ -2599,11 +2663,7 @@ def initialize_database(
     *,
     migration_owner: SchemaOwner | None = None,
 ) -> None:
-    """建库、校验或迁移到 v8，并恢复遗留运行中轮次。
-
-    旧库不会在普通启动中自动升级：v6 及更早需要管理员账号，v7→v8 不需要。
-    空库仍可直接创建 v8。
-    """
+    """建库、校验或迁移到当前结构，并恢复遗留运行中轮次。"""
 
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2622,8 +2682,11 @@ def initialize_database(
             if not objects:
                 _create_v14(connection)
                 _enable_wal(connection)
-            elif _is_compatible_v14(connection):
+            elif _is_compatible_v15(connection):
                 _adopt_version(connection, SCHEMA_VERSION)
+                _enable_wal(connection)
+            elif _is_compatible_v14(connection):
+                _adopt_version(connection, 14)
                 _enable_wal(connection)
             elif _is_compatible_v13(connection):
                 _migrate_v13_to_v14(connection)
@@ -2887,13 +2950,17 @@ def initialize_database(
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _migrate_v13_to_v14(connection)
             _enable_wal(connection)
+        elif version == 14:
+            _enable_wal(connection)
         elif version == SCHEMA_VERSION:
-            if not _is_compatible_v14(connection):
+            if not _is_compatible_v15(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _enable_wal(connection)
         else:
             raise ConversationStorageError(_UPGRADE_MESSAGE)
 
+        if connection.execute("PRAGMA user_version").fetchone()[0] == 14:
+            _migrate_v14_to_v15(connection)
         _recover_running(connection)
     finally:
         connection.close()
@@ -3306,48 +3373,33 @@ def _is_compatible_v12(connection: sqlite3.Connection) -> bool:
 
 
 def _is_compatible_v14(connection: sqlite3.Connection) -> bool:
+    return _is_compatible_v14_family(connection, email_auth=False)
+
+
+def _is_compatible_v15(connection: sqlite3.Connection) -> bool:
+    return _is_compatible_v14_family(connection, email_auth=True)
+
+
+def _is_compatible_v14_family(connection: sqlite3.Connection, *, email_auth: bool) -> bool:
     objects = _user_objects(connection)
-    if set(objects) != set(_V14_TABLES) | set(_V14_INDEXES):
+    columns = _V15_COLUMNS if email_auth else _V14_COLUMNS
+    indexes = _V15_INDEXES if email_auth else _V14_INDEXES
+    if set(objects) != set(columns) | set(indexes):
         return False
-    for name in (
-        "turns_one_running",
-        "problems_one_active",
-        "question_selections_one_active",
-        "users_username",
-        "invite_codes_code",
-        "login_sessions_token",
-        "login_sessions_user",
-        "conversations_owner",
-        "model_usage_user_day",
-        "model_usage_site_day",
-        "model_usage_source_day",
-        "user_active_turns_request",
-        "personal_materials_owner",
-        "material_review_guides_owner",
-        "material_guide_items_guide",
-        "material_artifacts_owner",
-        "material_quiz_questions_artifact",
-        "material_quiz_attempts_artifact",
-        "material_graph_notes_artifact",
-        "conversation_materials_conv",
-        "conversation_materials_mat",
-        "turn_traces_owner_started",
-        "turn_traces_conv_req",
-        "turn_trace_events_trace_seq",
-        "pending_actions_conv_status",
-        "pending_actions_owner_status",
-    ):
-        if objects.get(name) != "index":
-            return False
+    if any(objects.get(name) != "index" for name in indexes):
+        return False
     return (
         _check_common(
             connection,
-            columns=_V14_COLUMNS,
-            primary_keys=_V14_PRIMARY_KEYS,
+            columns=columns,
+            primary_keys=_V15_PRIMARY_KEYS if email_auth else _V14_PRIMARY_KEYS,
             unique_sets=_V14_UNIQUE_SETS,
-            foreign_keys=_V14_FOREIGN_KEYS,
-            required_checks=_V14_REQUIRED_CHECKS,
+            foreign_keys=_V15_FOREIGN_KEYS if email_auth else _V14_FOREIGN_KEYS,
+            required_checks=_V15_REQUIRED_CHECKS if email_auth else _V14_REQUIRED_CHECKS,
         )
+        and (not email_auth or _has_partial_unique_index(
+            connection, table="users", name="users_email", column="email", where="whereemailisnotnull",
+        ))
         and _has_partial_unique_index(
             connection,
             table="conversation_turns",
@@ -3859,6 +3911,27 @@ def _migrate_v13_to_v14(connection: sqlite3.Connection) -> None:
         with suppress(sqlite3.Error):
             connection.rollback()
         logger.warning("本地学习数据库 v13→v14 迁移失败：%s", exc)
+        raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
+
+
+def _migrate_v14_to_v15(connection: sqlite3.Connection) -> None:
+    """同一事务内添加邮箱认证结构，旧账号使用 invited 档。"""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version == 14 and _is_compatible_v14(connection):
+            for statement in _V15_NEW_STATEMENTS:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version = 15")
+        elif version != 15:
+            raise ConversationStorageError(_UPGRADE_MESSAGE)
+        if not _is_compatible_v15(connection):
+            raise ConversationStorageError(_UPGRADE_MESSAGE)
+        connection.commit()
+    except (sqlite3.Error, ConversationStorageError) as exc:
+        with suppress(sqlite3.Error):
+            connection.rollback()
         raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
 
 

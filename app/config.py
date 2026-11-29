@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -172,6 +173,30 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     raise ValueError("HHU_COOKIE_SECURE 只接受 true/false。")
 
 
+def load_short_teaching_reply() -> bool:
+    return _load_review_flag("HHU_R006_SHORT_TEACHING_REPLY")
+
+
+def load_single_card_hint() -> bool:
+    return _load_review_flag("HHU_R006_SINGLE_CARD_HINT")
+
+
+def load_light_followup() -> bool:
+    return _load_review_flag("HHU_R006_LIGHT_FOLLOWUP")
+
+
+def load_fixed_tool_profiles() -> bool:
+    return _load_review_flag("HHU_R006_FIXED_TOOL_PROFILES")
+
+
+def _load_review_flag(name: str) -> bool:
+    try:
+        raw = _SettingsSource(ENV_FILE).get(name)
+        return _parse_bool(raw, False)
+    except (QueryConfigError, ValueError):
+        return False
+
+
 def load_auth_config_state() -> AuthConfigState:
     """读取登录 Cookie 配置；非法值不阻止健康检查/试卷，但认证返回 503。"""
 
@@ -211,6 +236,53 @@ def load_auth_config_state() -> AuthConfigState:
         return AuthConfigState(error=f"登录配置无效：{exc}")
 
 
+@dataclass(frozen=True)
+class EmailAuthConfigState:
+    enabled: bool = False
+    code_secret: str = field(default="", repr=False)
+    resend_api_key: str = field(default="", repr=False)
+    sender: str = ""
+    turnstile_site_key: str = ""
+    turnstile_secret: str = field(default="", repr=False)
+    turnstile_hostname: str = ""
+    turnstile_region: str = "global"
+    blocked_domains: tuple[str, ...] = ()
+    error: str | None = None
+
+
+def load_email_auth_config_state() -> EmailAuthConfigState:
+    """独立读取邮箱配置，配置缺失时保留邀请码和已有账号的登录。"""
+
+    source = _SettingsSource(ENV_FILE)
+    try:
+        if not _parse_bool(source.get("HHU_EMAIL_AUTH_ENABLED"), False):
+            return EmailAuthConfigState()
+        secret = source.get("HHU_EMAIL_CODE_SECRET")
+        api_key = source.get("HHU_RESEND_API_KEY")
+        sender = source.get("HHU_EMAIL_FROM")
+        site_key = source.get("HHU_TURNSTILE_SITE_KEY")
+        turnstile_secret = source.get("HHU_TURNSTILE_SECRET")
+        hostname = source.get("HHU_TURNSTILE_HOSTNAME").lower()
+        region = source.get("HHU_TURNSTILE_REGION", "global").lower()
+        if (
+            len(secret.encode("utf-8")) < 32 or not api_key or not sender or not site_key
+            or not turnstile_secret or not re.fullmatch(r"[a-z0-9.-]+", hostname)
+            or region not in {"global", "china"}
+        ):
+            raise ValueError("邮箱配置缺少必需字段或字段格式无效")
+        domains = tuple(filter(None, (
+            value.strip().lower().strip(".")
+            for value in source.get("HHU_EMAIL_BLOCKED_DOMAINS").split(",")
+        )))
+        return EmailAuthConfigState(
+            enabled=True, code_secret=secret, resend_api_key=api_key, sender=sender,
+            turnstile_site_key=site_key, turnstile_secret=turnstile_secret,
+            turnstile_hostname=hostname, turnstile_region=region, blocked_domains=domains,
+        )
+    except (ValueError, QueryConfigError):
+        return EmailAuthConfigState(error="邮箱认证配置暂不可用。")
+
+
 # ---------------------------------------------------------------------------
 # F013：模型与图片用量配置
 # ---------------------------------------------------------------------------
@@ -220,6 +292,7 @@ DEFAULT_SITE_DAILY_LIMIT = 500
 DEFAULT_IMAGE_DAILY_LIMIT = 20
 DEFAULT_PERSONAL_MODEL_DAILY_LIMIT = 300
 DEFAULT_PERSONAL_KEY_VERIFY_DAILY_LIMIT = 10
+DEFAULT_STANDARD_MODEL_DAILY_LIMIT = 10
 
 
 @dataclass(frozen=True)
@@ -231,6 +304,7 @@ class UsageConfigState:
     personal_key_verifications: int = DEFAULT_PERSONAL_KEY_VERIFY_DAILY_LIMIT
     unlimited_owner_id: str | None = None
     error: str | None = None
+    standard_model_requests: int = DEFAULT_STANDARD_MODEL_DAILY_LIMIT
 
 
 def _parse_limit(raw: str | None, name: str, default: int) -> int:
@@ -277,6 +351,11 @@ def load_usage_config_state() -> UsageConfigState:
                 source.get("HHU_PERSONAL_KEY_VERIFY_DAILY_LIMIT"),
                 "HHU_PERSONAL_KEY_VERIFY_DAILY_LIMIT",
                 DEFAULT_PERSONAL_KEY_VERIFY_DAILY_LIMIT,
+            ),
+            standard_model_requests=_parse_limit(
+                source.get("HHU_STANDARD_MODEL_DAILY_LIMIT"),
+                "HHU_STANDARD_MODEL_DAILY_LIMIT",
+                DEFAULT_STANDARD_MODEL_DAILY_LIMIT,
             ),
         )
     except (ValueError, QueryConfigError) as exc:
