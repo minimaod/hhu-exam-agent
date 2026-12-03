@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from app.conversations.models import ExerciseEvaluation
+from app.conversations.prompts import RAG_GROUNDING_NOTE
 from app.conversations.reply import (
     ReplyMaterial,
     material_from_payload,
@@ -168,6 +169,13 @@ def build_context(
     ]
     payload["suggestions"] = [getattr(item, "label", str(item)) for item in suggestions]
     payload["context_summary"] = recent_summary
+    rag_cits = list(getattr(ctx, "rag_citations", None) or [])
+    if rag_cits:
+        # 只保存公开的引用标识与版本元数据，绝不保存讲义原文。
+        payload["rag_citations"] = [
+            cit.model_dump(mode="json") if hasattr(cit, "model_dump") else dict(cit)
+            for cit in rag_cits
+        ]
     return payload
 
 
@@ -721,11 +729,53 @@ def material_from_context(
             "request_id",
             "authorized",
             "questions",
+            "rag_citations",
             "_recovery",
         )
     }
     material = material_from_payload(payload)
     teaching, notes = revalidate_teaching(service, conversation_id, context)
+    # R008 B：/reply 重生成时同步按当前权限核验双源引用；已删源/失权时提示来源不可用。
+    raw_rag_cits = context.get("rag_citations")
+    if isinstance(raw_rag_cits, list) and raw_rag_cits:
+        from app.conversations.models import RagCitation
+
+        notes.append(RAG_GROUNDING_NOTE)
+
+        mat_unavailable = False
+        q_unavailable = False
+        owner_id = getattr(getattr(service, "_repository", None), "owner_id", None)
+        db_path = getattr(getattr(service, "_repository", None), "db_path", None)
+        mat_repo = None
+        if owner_id and db_path is not None:
+            from app.materials.repository import MaterialRepository
+
+            mat_repo = MaterialRepository(db_path, owner_id=owner_id)
+        for item in raw_rag_cits:
+            try:
+                cit = RagCitation.model_validate(item)
+            except ValidationError:
+                continue
+            if cit.source_type == "material_page":
+                if mat_repo is None or not cit.material_id or not cit.page_no:
+                    mat_unavailable = True
+                    continue
+                try:
+                    ok, _name, page_count = mat_repo.is_material_accessible_in_conversation(
+                        conversation_id=conversation_id, material_id=cit.material_id
+                    )
+                except Exception:
+                    ok, page_count = False, None
+                if not ok or (page_count is not None and cit.page_no > page_count):
+                    mat_unavailable = True
+            elif cit.source_type == "question":
+                checker = getattr(service, "_is_question_citation_valid", None)
+                if callable(checker) and not checker(cit):
+                    q_unavailable = True
+        if mat_unavailable:
+            notes.append("部分引用的个人资料已删除或当前无访问权限，相关来源已标记不可用。")
+        if q_unavailable:
+            notes.append("部分引用的真题版本已变更或暂不可用，请重新检索确认。")
     if teaching:
         material = type(material)(
             user_text=material.user_text,

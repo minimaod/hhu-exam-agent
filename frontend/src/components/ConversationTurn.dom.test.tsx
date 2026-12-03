@@ -575,4 +575,58 @@ describe("真题讲解正文与讲解卡片不重复展开", () => {
     expect(screen.queryByText("介绍可用能力")).toBeNull();
     expect(screen.getByText(/已确认复习科目为【高等数学】/)).toBeTruthy();
   });
+
+  test("R008 B：双源引用渲染可打开的讲义原页链接、真题跳转及删源不可用态", () => {
+    const onJumpToQuestion = vi.fn();
+    renderTurn({
+      onJumpToQuestion,
+      turn: turn({
+        assistant_message: "结合讲义 [M1] 与往年真题 [Q1] 分析如下。",
+        rag_citations: [
+          {
+            id: "M1",
+            source_type: "material_page",
+            label: "《高数第三章.pdf》第 12 页",
+            available: true,
+            material_id: "mat-123",
+            material_title: "高数第三章.pdf",
+            page_no: 12,
+            text_source: "ocr",
+            formula_warning: true,
+          },
+          {
+            id: "Q1",
+            source_type: "question",
+            label: "《2023-2024 高数期末》 第 3 题",
+            available: true,
+            question_id: "q-mvt-3",
+            build_id: "build-v1",
+            content_sha256: "b".repeat(64),
+          },
+          {
+            id: "M2",
+            source_type: "material_page",
+            label: "《旧讲义.pdf》第 5 页",
+            available: false,
+            unavailable_reason: "原资料已删除或当前会话无访问权限",
+            material_id: "mat-deleted",
+            page_no: 5,
+          },
+        ],
+      }),
+    });
+
+    const m1Link = screen.getByRole("link", { name: /\[M1\].*高数第三章\.pdf.*第 12 页/ });
+    expect(m1Link.getAttribute("href")).toBe("/api/materials/pdfs/mat-123/file#page=12");
+    expect(m1Link.textContent).toContain("OCR");
+    expect(m1Link.textContent).toContain("核对公式");
+
+    const q1Btn = screen.getByRole("button", { name: /\[Q1\].*2023-2024 高数期末.*第 3 题/ });
+    fireEvent.click(q1Btn);
+    expect(onJumpToQuestion).toHaveBeenCalledWith(`q-mvt-3:build-v1:${"b".repeat(64)}`);
+
+    const unavailable = screen.getByText(/\[M2\].*原资料已删除或当前会话无访问权限/);
+    expect(unavailable.tagName).toBe("SPAN");
+    expect(unavailable.getAttribute("data-citation-available")).toBe("false");
+  });
 });

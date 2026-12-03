@@ -709,6 +709,339 @@ class MaterialService:
             raise MaterialNotFoundError("物理页内容不存在。")
         return view
 
+    @staticmethod
+    def _extract_material_snippet(
+        text: str, terms: list[str], *, max_chars: int = 260
+    ) -> str:
+        """围绕首个命中的检索词截取限长片段，避免整页正文外泄。"""
+        cleaned = " ".join((text or "").split())
+        if not cleaned:
+            return ""
+        if len(cleaned) <= max_chars:
+            return cleaned
+        lower = cleaned.lower()
+        hit_pos = -1
+        for term in terms:
+            pos = lower.find(term.lower())
+            if pos >= 0 and (hit_pos < 0 or pos < hit_pos):
+                hit_pos = pos
+        if hit_pos < 0:
+            return cleaned[:max_chars] + "…"
+        start = max(0, hit_pos - max_chars // 3)
+        end = min(len(cleaned), start + max_chars)
+        if end - start < max_chars:
+            start = max(0, end - max_chars)
+        prefix = "…" if start > 0 else ""
+        suffix = "…" if end < len(cleaned) else ""
+        return f"{prefix}{cleaned[start:end]}{suffix}"
+
+    def search_material_pages(
+        self,
+        *,
+        conversation_id: str,
+        material_id: str,
+        query: str,
+        start_page: int | None = None,
+        end_page: int | None = None,
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """R008 B：在当前会话已授权资料的已缓存物理页上执行只读 BM25 检索。
+
+        绝不触发 PDF 解析或 OCR。区分 matched / no_match / unparsed / pending_ocr。
+        """
+        from app.question_bank.bm25 import Bm25Document, Bm25Index
+        from app.question_bank.tokenization import load_stopwords, query_terms, tokenize
+
+        cleaned_query = (query or "").strip()
+        if not cleaned_query:
+            raise MaterialInvalidError("检索关键词不能为空。")
+        mat = self._repo.get_conversation_material(conversation_id, material_id)
+        start = int(start_page) if start_page is not None else 1
+        end = int(end_page) if end_page is not None else mat.page_count
+        if start < 1 or end < start or end > mat.page_count:
+            raise MaterialPageLimitError(
+                f"页码范围无效：请输入 1 至 {mat.page_count} 之间的有效物理页。"
+            )
+        effective_limit = max(1, min(int(limit or 5), 8))
+
+        _, cached = self._repo.get_cached_pages_for_conversation(
+            conversation_id, material_id, start, end
+        )
+        stopwords = load_stopwords()
+        terms = query_terms(cleaned_query, stopwords)
+        if not terms:
+            terms = [cleaned_query.lower()]
+
+        usable_pages: dict[int, tuple[ParsedPage, Any]] = {}
+        unparsed_pages: list[int] = []
+        pending_ocr_pages: list[int] = []
+        ocr_failed_pages: list[int] = []
+        excluded_pages: list[int] = []
+
+        for page_no in range(start, end + 1):
+            page = cached.get(page_no)
+            if page is None:
+                unparsed_pages.append(page_no)
+                continue
+            status = describe_page(page)
+            if status.status == "usable" and (page.extracted_text or "").strip():
+                usable_pages[page_no] = (page, status)
+            elif status.status == "pending_ocr":
+                pending_ocr_pages.append(page_no)
+            elif status.status == "ocr_failed":
+                ocr_failed_pages.append(page_no)
+            elif status.status == "excluded":
+                excluded_pages.append(page_no)
+            else:
+                unparsed_pages.append(page_no)
+
+        coverage = {
+            "total_pages": mat.page_count,
+            "searched_start": start,
+            "searched_end": end,
+            "usable_count": len(usable_pages),
+            "unparsed_pages": unparsed_pages[:30],
+            "unparsed_count": len(unparsed_pages),
+            "pending_ocr_pages": (pending_ocr_pages + ocr_failed_pages)[:30],
+            "pending_ocr_count": len(pending_ocr_pages) + len(ocr_failed_pages),
+            "excluded_count": len(excluded_pages),
+        }
+
+        if not usable_pages:
+            if pending_ocr_pages or ocr_failed_pages:
+                search_status = "pending_ocr"
+            elif unparsed_pages:
+                search_status = "unparsed"
+            else:
+                search_status = "no_match"
+            return {
+                "material_id": mat.id,
+                "material_title": mat.display_name,
+                "search_status": search_status,
+                "hits": [],
+                "coverage": coverage,
+            }
+
+        docs: list[Bm25Document] = []
+        for page_no, (page, _status) in sorted(usable_pages.items()):
+            tokens = tokenize(page.extracted_text, stopwords)
+            if not tokens:
+                continue
+            docs.append(
+                Bm25Document(
+                    fragment_id=f"p{page_no}",
+                    question_id=str(page_no),
+                    tokens=tuple(tokens),
+                )
+            )
+        if not docs:
+            return {
+                "material_id": mat.id,
+                "material_title": mat.display_name,
+                "search_status": "no_match",
+                "hits": [],
+                "coverage": coverage,
+            }
+
+        index = Bm25Index.build(docs, k1=1.5, b=0.75)
+        eligible = {doc.question_id for doc in docs}
+        bm25_hits = index.search(terms, eligible, effective_limit)
+        if not bm25_hits:
+            return {
+                "material_id": mat.id,
+                "material_title": mat.display_name,
+                "search_status": "no_match",
+                "hits": [],
+                "coverage": coverage,
+            }
+
+        hits: list[dict[str, Any]] = []
+        for hit in bm25_hits:
+            page_no = int(hit.question_id)
+            page, status = usable_pages[page_no]
+            snippet = self._extract_material_snippet(
+                page.extracted_text, terms, max_chars=260
+            )
+            relevance = (
+                "strong"
+                if (hit.idf_coverage >= 0.5 or hit.matched_terms >= 2)
+                else "weak"
+            )
+            hits.append(
+                {
+                    "page_no": page_no,
+                    "snippet": snippet,
+                    "score": round(float(hit.score), 4),
+                    "matched_terms": int(hit.matched_terms),
+                    "idf_coverage": round(float(hit.idf_coverage), 4),
+                    "relevance": relevance,
+                    "source": status.source or "pdf_text",
+                    "formula_warning": bool(page.formula_warning),
+                }
+            )
+        return {
+            "material_id": mat.id,
+            "material_title": mat.display_name,
+            "search_status": "matched",
+            "hits": hits,
+            "coverage": coverage,
+        }
+
+    def read_material_pages(
+        self,
+        *,
+        conversation_id: str,
+        material_id: str,
+        page_numbers: list[int],
+        max_total_chars: int = 3600,
+    ) -> dict[str, Any]:
+        """R008 B：从缓存只读精读最多 3 个物理页，总字符数硬上限 3600 字。
+
+        绝不触发 PDF 解析或 OCR；遇到缺页、未解析或待 OCR 时返回相应状态。
+        """
+        mat = self._repo.get_conversation_material(conversation_id, material_id)
+        if not page_numbers:
+            raise MaterialPageLimitError("请至少指定 1 个物理页码。")
+        ordered: list[int] = []
+        for raw in page_numbers:
+            p = int(raw)
+            if p not in ordered:
+                ordered.append(p)
+        if len(ordered) > 3:
+            raise MaterialPageLimitError("单次最多读取 3 个物理页，请缩小页码列表。")
+        for p in ordered:
+            if p < 1 or p > mat.page_count:
+                raise MaterialPageLimitError(
+                    f"页码超出范围：请输入 1 至 {mat.page_count} 之间的物理页。"
+                )
+
+        _, cached = self._repo.get_cached_pages_for_conversation(
+            conversation_id, material_id, min(ordered), max(ordered)
+        )
+        remaining_chars = max(200, min(int(max_total_chars), 3600))
+        per_page_cap = max(400, remaining_chars // max(1, len(ordered)))
+        pages_out: list[dict[str, Any]] = []
+        read_pages: list[int] = []
+        missing_pages: list[dict[str, Any]] = []
+        any_truncated = False
+
+        for page_no in ordered:
+            page = cached.get(page_no)
+            if page is None:
+                missing_pages.append(
+                    {
+                        "page_no": page_no,
+                        "status": "unparsed",
+                        "reason": "该页尚未解析到缓存。",
+                    }
+                )
+                pages_out.append(
+                    {
+                        "page_no": page_no,
+                        "status": "unparsed",
+                        "source": None,
+                        "text": "",
+                        "ocr_warning": False,
+                        "formula_warning": False,
+                        "warnings": ["该页尚未解析到缓存，暂无法读取正文。"],
+                        "truncated": False,
+                    }
+                )
+                continue
+
+            status = describe_page(page)
+            if status.status != "usable" or not (page.extracted_text or "").strip():
+                reason = status.reason or "该页暂无可用缓存文字。"
+                missing_pages.append(
+                    {
+                        "page_no": page_no,
+                        "status": status.status,
+                        "reason": reason,
+                    }
+                )
+                pages_out.append(
+                    {
+                        "page_no": page_no,
+                        "status": status.status,
+                        "source": status.source,
+                        "text": "",
+                        "ocr_warning": status.status in ("pending_ocr", "ocr_failed"),
+                        "formula_warning": bool(page.formula_warning),
+                        "warnings": [reason],
+                        "truncated": False,
+                    }
+                )
+                continue
+
+            warnings: list[str] = []
+            is_ocr = status.source == "ocr"
+            if is_ocr:
+                warnings.append("本页文字由 OCR 转写，公式和细节请对照原页。")
+            if page.formula_warning:
+                warnings.append("部分公式或特殊符号可能提取不完整，请对照原页。")
+            raw_text = (page.extracted_text or "").strip()
+            allow = min(remaining_chars, per_page_cap if len(ordered) > 1 else remaining_chars)
+            if allow <= 0:
+                clipped = ""
+                truncated = True
+            elif len(raw_text) > allow:
+                if allow <= 1:
+                    clipped = ""
+                else:
+                    # 省略号计入 3600 总字符硬上限，确保累计字符数绝不超过 max_total_chars。
+                    clipped = raw_text[: allow - 1] + "…"
+                truncated = True
+            else:
+                clipped = raw_text
+                truncated = False
+            remaining_chars = max(0, remaining_chars - len(clipped))
+            if truncated:
+                any_truncated = True
+            if not clipped.strip():
+                missing_pages.append(
+                    {
+                        "page_no": page_no,
+                        "status": "truncated_empty",
+                        "reason": "单次读取字符配额已耗尽，本页未读出正文，请单独分页读取。",
+                    }
+                )
+                pages_out.append(
+                    {
+                        "page_no": page_no,
+                        "status": "truncated_empty",
+                        "source": status.source or "pdf_text",
+                        "text": "",
+                        "ocr_warning": is_ocr,
+                        "formula_warning": bool(page.formula_warning),
+                        "warnings": ["单次读取字符配额已耗尽，本页未读出正文。"],
+                        "truncated": True,
+                    }
+                )
+                continue
+            read_pages.append(page_no)
+            pages_out.append(
+                {
+                    "page_no": page_no,
+                    "status": "usable",
+                    "source": status.source or "pdf_text",
+                    "text": clipped,
+                    "ocr_warning": is_ocr,
+                    "formula_warning": bool(page.formula_warning),
+                    "warnings": warnings,
+                    "truncated": truncated,
+                }
+            )
+
+        return {
+            "material_id": mat.id,
+            "material_title": mat.display_name,
+            "page_count": mat.page_count,
+            "pages": pages_out,
+            "read_pages": read_pages,
+            "missing_pages": missing_pages,
+            "truncated": any_truncated,
+        }
+
     def get_pdf_file(self, material_id: str) -> tuple[Path, str]:
         mat = self._repo.get_material(material_id)
         path = resolve_material_pdf(self._materials_root, mat.stored_name)

@@ -42,6 +42,9 @@ ActionType = Literal[
     "list_conversation_materials",
     "generate_material_artifact",
     "solve_uploaded_exam",
+    # R008 B：个人讲义缓存只读检索与精读。
+    "search_material_pages",
+    "read_material_pages",
 ]
 
 ActionStatus = Literal["success", "failed", "clarification"]

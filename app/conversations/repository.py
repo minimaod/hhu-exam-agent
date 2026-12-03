@@ -49,6 +49,7 @@ from app.conversations.models import (
     ExerciseAttemptView,
     ExerciseEvaluation,
     ExerciseView,
+    RagCitation,
     SuggestionItem,
     Turn,
     TurnError,
@@ -137,6 +138,23 @@ def _parse_time(raw: str) -> datetime:
 # ---------------------------------------------------------------------------
 # 内部记录
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ContextSummaryRecord:
+    """R008 A：持久化在 SQLite 中的会话早期语义摘要。"""
+
+    conversation_id: str
+    owner_id: str
+    summary_version: int
+    covered_until_seq: int
+    covered_until_request_id: str
+    source_fingerprint: str
+    summary_json: str
+    summary_text: str
+    compressed_turns_count: int
+    created_at: datetime
+    updated_at: datetime
 
 
 @dataclass(frozen=True)
@@ -2665,6 +2683,7 @@ class ConversationRepository:
         exercise = None
         evaluation = None
         composite_results = []
+        rag_citations: list[RagCitation] = []
         assistant_message = None
         suggestions = []
         question_results: list[QuestionCard] = []
@@ -2699,6 +2718,10 @@ class ConversationRepository:
                             for it in raw_payload["composite_results"]:
                                 with suppress(Exception):
                                     composite_results.append(ActionResultItem.model_validate(it))
+                        if "rag_citations" in raw_payload and raw_payload["rag_citations"]:
+                            for it in raw_payload["rag_citations"]:
+                                with suppress(Exception):
+                                    rag_citations.append(RagCitation.model_validate(it))
                         assistant_message = raw_payload.get("assistant_message")
                         if "suggestions" in raw_payload and raw_payload["suggestions"]:
                             for it in raw_payload["suggestions"]:
@@ -2796,6 +2819,7 @@ class ConversationRepository:
                 question_result_message=question_result_message,
                 question=question,
                 composite_results=composite_results,
+                rag_citations=rag_citations,
                 assistant_message=assistant_message,
                 suggestions=suggestions,
                 exercise_id=ex_id,
@@ -3043,6 +3067,7 @@ class ConversationRepository:
         exercise: ExerciseView | None = None,
         evaluation: ExerciseEvaluation | None = None,
         composite_results: list[ActionResultItem] | None = None,
+        rag_citations: list[RagCitation] | None = None,
         assistant_message: str | None = None,
         suggestions: list[SuggestionItem] | None = None,
         question_results: list[QuestionCard] | None = None,
@@ -3068,6 +3093,10 @@ class ConversationRepository:
         if composite_results:
             output_payload["composite_results"] = [
                 it.model_dump(mode="json") for it in composite_results
+            ]
+        if rag_citations:
+            output_payload["rag_citations"] = [
+                it.model_dump(mode="json") for it in rag_citations
             ]
         if assistant_message is not None:
             output_payload["assistant_message"] = assistant_message
@@ -4839,6 +4868,161 @@ class ConversationRepository:
                 active_exercise_id=row["active_exercise_id"],
                 last_suggestions_json=row["last_suggestions_json"],
                 last_action_summary=row["last_action_summary"],
+                updated_at=datetime.fromisoformat(row["updated_at"]),
+            )
+        except (TypeError, ValueError) as exc:
+            raise ConversationStorageError(_CORRUPT_MESSAGE) from exc
+
+    # ------------------------------------------------------------------
+    # R008 A：会话语义压缩摘要持久化（按账号隔离、CAS 防旧覆盖）
+    # ------------------------------------------------------------------
+
+    def get_context_summary(
+        self, conversation_id: str
+    ) -> ContextSummaryRecord | None:
+        with self._read() as connection:
+            sql = "SELECT * FROM conversation_context_summaries WHERE conversation_id = ?"
+            params: list[object] = [conversation_id]
+            if self._owner_id is not None:
+                sql += " AND owner_id = ?"
+                params.append(self._owner_id)
+            row = connection.execute(sql, params).fetchone()
+        if row is None:
+            return None
+        return self._row_to_context_summary(row)
+
+    def save_context_summary(
+        self,
+        conversation_id: str,
+        *,
+        covered_until_seq: int,
+        covered_until_request_id: str,
+        source_fingerprint: str,
+        summary_json: str,
+        summary_text: str,
+        compressed_turns_count: int,
+        expected_version: int | None = None,
+        force_replace_stale: bool = False,
+    ) -> tuple[ContextSummaryRecord | None, bool]:
+        """原子保存语义摘要；若已有更新覆盖边界或版本冲突，拒绝旧结果并返回最新记录。"""
+
+        now = _now()
+        with self._write() as connection:
+            owner_sql, owner_params = self._owner_filter("conversations", column="id")
+            conv_row = connection.execute(
+                "SELECT owner_id FROM conversations WHERE id = ?" + owner_sql,
+                (conversation_id, *owner_params),
+            ).fetchone()
+            if conv_row is None:
+                return None, False
+            owner_id = str(conv_row["owner_id"])
+
+            existing = connection.execute(
+                "SELECT * FROM conversation_context_summaries WHERE conversation_id = ? AND owner_id = ?",
+                (conversation_id, owner_id),
+            ).fetchone()
+
+            if existing is None:
+                if expected_version is not None and expected_version != 0:
+                    return None, False
+                connection.execute(
+                    """
+                    INSERT INTO conversation_context_summaries (
+                        conversation_id, owner_id, summary_version,
+                        covered_until_seq, covered_until_request_id, source_fingerprint,
+                        summary_json, summary_text, compressed_turns_count,
+                        created_at, updated_at
+                    ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        conversation_id,
+                        owner_id,
+                        int(covered_until_seq),
+                        str(covered_until_request_id),
+                        str(source_fingerprint),
+                        summary_json,
+                        summary_text,
+                        int(compressed_turns_count),
+                        now,
+                        now,
+                    ),
+                )
+                saved = connection.execute(
+                    "SELECT * FROM conversation_context_summaries WHERE conversation_id = ? AND owner_id = ?",
+                    (conversation_id, owner_id),
+                ).fetchone()
+                return (
+                    self._row_to_context_summary(saved) if saved is not None else None,
+                    True,
+                )
+
+            existing_record = self._row_to_context_summary(existing)
+            if force_replace_stale:
+                if (
+                    expected_version is None
+                    or existing_record.summary_version != expected_version
+                ):
+                    return existing_record, False
+            else:
+                if existing_record.covered_until_seq >= int(covered_until_seq):
+                    return existing_record, False
+                if (
+                    expected_version is not None
+                    and existing_record.summary_version != expected_version
+                ):
+                    return existing_record, False
+
+            next_version = existing_record.summary_version + 1
+            connection.execute(
+                """
+                UPDATE conversation_context_summaries
+                SET summary_version = ?,
+                    covered_until_seq = ?,
+                    covered_until_request_id = ?,
+                    source_fingerprint = ?,
+                    summary_json = ?,
+                    summary_text = ?,
+                    compressed_turns_count = ?,
+                    updated_at = ?
+                WHERE conversation_id = ? AND owner_id = ? AND summary_version = ?
+                """,
+                (
+                    next_version,
+                    int(covered_until_seq),
+                    str(covered_until_request_id),
+                    str(source_fingerprint),
+                    summary_json,
+                    summary_text,
+                    int(compressed_turns_count),
+                    now,
+                    conversation_id,
+                    owner_id,
+                    existing_record.summary_version,
+                ),
+            )
+            saved = connection.execute(
+                "SELECT * FROM conversation_context_summaries WHERE conversation_id = ? AND owner_id = ?",
+                (conversation_id, owner_id),
+            ).fetchone()
+            return (
+                self._row_to_context_summary(saved) if saved is not None else None,
+                True,
+            )
+
+    @staticmethod
+    def _row_to_context_summary(row: sqlite3.Row) -> ContextSummaryRecord:
+        try:
+            return ContextSummaryRecord(
+                conversation_id=row["conversation_id"],
+                owner_id=row["owner_id"],
+                summary_version=int(row["summary_version"]),
+                covered_until_seq=int(row["covered_until_seq"]),
+                covered_until_request_id=row["covered_until_request_id"],
+                source_fingerprint=row["source_fingerprint"],
+                summary_json=row["summary_json"],
+                summary_text=row["summary_text"],
+                compressed_turns_count=int(row["compressed_turns_count"]),
+                created_at=datetime.fromisoformat(row["created_at"]),
                 updated_at=datetime.fromisoformat(row["updated_at"]),
             )
         except (TypeError, ValueError) as exc:

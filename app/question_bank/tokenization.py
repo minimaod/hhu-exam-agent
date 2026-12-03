@@ -17,6 +17,11 @@ _WORD = re.compile(r"^[\w\u3400-\u4dbf\u4e00-\u9fff]+$")
 _OPERATOR = re.compile(r"==|!=|<=|>=|//|\*\*|\+=|-=|\*=|/=|%")
 _JIEBA = None
 
+# These words describe what to do with a question. They do not identify its topic.
+_QUESTION_TASK_WORDS = frozenset(
+    {"求", "求出", "解", "试", "证明", "计算", "求解", "判断", "化简", "解答", "下列", "给出", "写出"}
+)
+
 
 def _jieba():
     global _JIEBA
@@ -38,6 +43,11 @@ def load_stopwords(path: Path | None = None) -> frozenset[str]:
         if value and not value.startswith("#"):
             words.add(value.lower())
     return frozenset(words)
+
+
+def question_topic_stopwords() -> frozenset[str]:
+    """Ignore exam instructions when checking whether a question matches a topic."""
+    return load_stopwords() | _QUESTION_TASK_WORDS
 
 
 def tokenize(text: str, stopwords: Iterable[str] | None = None) -> list[str]:

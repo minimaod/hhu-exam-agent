@@ -264,21 +264,21 @@ def _assert_v13(db_path: Path) -> tuple[int, int]:
         connection.close()
 
 
-def _assert_v15(db_path: Path) -> tuple[int, int]:
+def _assert_v16(db_path: Path) -> tuple[int, int]:
     connection = schema._open(db_path)
     try:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version != schema.SCHEMA_VERSION or not schema._is_compatible_v15(connection):
-            raise ConversationStorageError("v15 结构校验失败。")
+        if version != schema.SCHEMA_VERSION or not schema._is_compatible_v16(connection):
+            raise ConversationStorageError("v16 结构校验失败。")
         unowned = connection.execute(
             "SELECT COUNT(*) FROM conversations WHERE owner_id IS NULL"
         ).fetchone()[0]
         if unowned:
-            raise ConversationStorageError("v15 仍存在无归属会话。")
+            raise ConversationStorageError("v16 仍存在无归属会话。")
         if connection.execute("PRAGMA foreign_key_check").fetchall():
-            raise ConversationStorageError("v15 外键检查失败。")
+            raise ConversationStorageError("v16 外键检查失败。")
         if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise ConversationStorageError("v15 完整性检查失败。")
+            raise ConversationStorageError("v16 完整性检查失败。")
         conversations = connection.execute(
             "SELECT COUNT(*) FROM conversations"
         ).fetchone()[0]
@@ -298,15 +298,15 @@ def migrate_database(
     owner: schema.SchemaOwner | None = None,
     backup_dir: Path,
 ) -> MigrationReport:
-    """先备份，再把 v6–v14 升级到 v15。v6 迁移需要管理员账号。"""
+    """先备份，再把 v6–v15 升级到 v16。v6 迁移需要管理员账号。"""
 
     version = _read_version(db_path)
     if version == schema.SCHEMA_VERSION:
-        conversations, memory_rows = _assert_v15(db_path)
+        conversations, memory_rows = _assert_v16(db_path)
         return MigrationReport(schema.SCHEMA_VERSION, True, None, conversations, memory_rows)
     if not 6 <= version < schema.SCHEMA_VERSION:
         raise ConversationStorageError(
-            "迁移只支持 v6–v14 数据库，请先升级到 v6。"
+            "迁移只支持 v6–v15 数据库，请先升级到 v6。"
         )
     if version == 6 and owner is None:
         raise ConversationStorageError("v6 升级需要管理员账号。")
@@ -325,10 +325,10 @@ def migrate_database(
             f"迁移事务已回滚，数据库仍为 v{actual_version}；备份：{backup_path}；原因：{exc}"
         ) from exc
     try:
-        conversations, memory_rows = _assert_v15(db_path)
+        conversations, memory_rows = _assert_v16(db_path)
     except ConversationStorageError as exc:
         raise MigrationCommittedCheckError(
-            f"迁移已提交为 v15，提交后校验失败：{exc}。请从备份恢复：{backup_path}"
+            f"迁移已提交为 v16，提交后校验失败：{exc}。请从备份恢复：{backup_path}"
         ) from exc
     return MigrationReport(
         schema.SCHEMA_VERSION, False, backup_path, conversations, memory_rows

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from typing import Any, Iterable
 
@@ -28,6 +29,9 @@ TOOL_RESULT_CHAR_LIMIT = 1200
 ARG_CHAR_LIMIT = 120
 SUMMARY_CHAR_LIMIT = 120
 MAX_STEPS_PER_TURN = 6
+MAX_TOOL_PAIRS_PER_BLOCK = 3
+# 单轮规范化后的最大消息条数：1 user + 最多 3 对 (assistant tool_calls + tool) + 1 assistant
+MAX_MESSAGES_PER_BLOCK = 2 + MAX_TOOL_PAIRS_PER_BLOCK * 2
 
 # 可跨轮复用的参数：只登记与“找什么”有关的事实，不登记学生作答、备注原文。
 HISTORY_ARG_FIELDS: dict[str, set[str]] = {
@@ -74,6 +78,9 @@ HISTORY_ARG_FIELDS: dict[str, set[str]] = {
     "view_question_detail": {"ref"},
     "list_shown_questions": {"question_type", "offset", "limit"},
     "view_learning_summary": {"course", "days", "limit"},
+    # R008 B：不保留 search_material_pages.query，防止入参抄录讲义正文漏入历史与压缩。
+    "search_material_pages": {"material_id", "start_page", "end_page", "limit"},
+    "read_material_pages": {"material_id", "page_numbers"},
 }
 
 # 工具结果的白名单：四个只读工具由处理器深度投影后整体放行；
@@ -166,6 +173,22 @@ HISTORY_DETAIL_FIELDS: dict[str, set[str]] = {
         "memory_pending",
         "memory_entries",
     },
+    # R008 B：仅保留可核对的资料定位与覆盖状态，绝不留存讲义原文片段。
+    "search_material_pages": {
+        "material_id",
+        "material_title",
+        "search_status",
+        "hit_pages",
+        "hit_count",
+        "coverage",
+    },
+    "read_material_pages": {
+        "material_id",
+        "material_title",
+        "read_pages",
+        "missing_pages",
+        "truncated",
+    },
 }
 
 _DISCLOSURE_ACTIONS = {
@@ -175,14 +198,19 @@ _DISCLOSURE_ACTIONS = {
     "followup_problem",
     "evaluate_exercise",
 }
+_MATERIAL_READ_ACTIONS = {
+    "search_material_pages",
+    "read_material_pages",
+}
 _EXERCISE_KINDS = {"exercise", "exercise_answer", "reveal_solution"}
 _TUTORING_ANSWER_KINDS = {"explanation", "followup_answer"}
 
 
 def disclosure_of(turn: Turn) -> str | None:
-    """判断这一轮是否展示过可能含解答的内容。
+    """判断这一轮是否展示过可能含解答或私有讲义正文的内容。
 
     返回 ``"answer"``（真题讲解/答案）、``"exercise"``（练习解答已开放）、
+    ``"material"``（本轮读取过私有讲义正文，防模型复述正文进入历史/压缩）、
     ``"unknown"``（旧练习轮次，授权范围无法核对）或 ``None``（可复用正文）。
     """
 
@@ -205,6 +233,11 @@ def disclosure_of(turn: Turn) -> str | None:
         return "exercise"
     if actions & _DISCLOSURE_ACTIONS:
         return "answer"
+    if actions & _MATERIAL_READ_ACTIONS or any(
+        getattr(cit, "source_type", None) == "material_page"
+        for cit in (getattr(turn, "rag_citations", None) or [])
+    ):
+        return "material"
     tutoring = turn.tutoring
     if tutoring is not None and getattr(tutoring, "kind", None) in _TUTORING_ANSWER_KINDS:
         return "answer"
@@ -218,11 +251,26 @@ def disclosure_of(turn: Turn) -> str | None:
     return None
 
 
+_FREE_TEXT_ARG_KEYS = frozenset(
+    {
+        "query",
+        "question",
+        "focus",
+        "note",
+        "reason",
+        "user_feedback",
+        "student_answer",
+        "topic",
+        "options",
+    }
+)
+
+
 def project_turn(turn: Turn, transcript: dict[str, Any] | None) -> dict[str, Any] | None:
     """把一轮投影成历史块；没有可复用内容的轮次返回 ``None``。"""
 
     kind = disclosure_of(turn)
-    steps = _project_steps(transcript)
+    steps = _project_steps(transcript, strip_free_text=(kind == "material"))
     assistant = _assistant_text(turn, kind, steps)
     if not assistant and not steps and not turn.query:
         return None
@@ -236,6 +284,143 @@ def project_turn(turn: Turn, transcript: dict[str, Any] | None) -> dict[str, Any
     }
 
 
+@dataclass(frozen=True)
+class HistoryProjection:
+    """R008 A：带覆盖边界的跨轮历史投影，供调度器去重近轮摘要。"""
+
+    messages: list[dict[str, Any]]
+    covered_request_ids: frozenset[str]
+    covered_seqs: frozenset[int]
+    used_summary: bool = False
+
+
+def project_completed_turns(
+    turns: Iterable[Turn],
+    transcripts: dict[str, dict[str, Any]],
+    *,
+    current_request_id: str,
+) -> list[dict[str, Any]]:
+    """按 seq 升序投影全部已完成的历史轮次（排除当前轮次）。"""
+
+    projected: list[dict[str, Any]] = []
+    for turn in sorted(turns, key=lambda item: item.seq):
+        if turn.status != "completed" or turn.request_id == current_request_id:
+            continue
+        block = project_turn(turn, transcripts.get(turn.request_id))
+        if block is not None:
+            projected.append(block)
+    return projected
+
+
+def build_history_with_coverage(
+    turns: Iterable[Turn],
+    transcripts: dict[str, dict[str, Any]],
+    *,
+    current_request_id: str,
+    max_chars: int = HISTORY_MAX_CHARS,
+    max_messages: int = HISTORY_MAX_MESSAGES,
+    max_detail_turns: int = HISTORY_MAX_TURNS,
+    summary_text: str | None = None,
+    summary_covered_until_seq: int = 0,
+    projected: list[dict[str, Any]] | None = None,
+) -> HistoryProjection:
+    """组装决策模型看到的消息序列，并按裁剪后实际保留内容计算覆盖轮次集合。"""
+
+    all_projected = (
+        list(projected)
+        if projected is not None
+        else project_completed_turns(
+            turns, transcripts, current_request_id=current_request_id
+        )
+    )
+    if not all_projected:
+        return HistoryProjection(
+            messages=[],
+            covered_request_ids=frozenset(),
+            covered_seqs=frozenset(),
+            used_summary=False,
+        )
+
+    use_summary = bool((summary_text or "").strip() and summary_covered_until_seq > 0)
+    if use_summary:
+        summary_blocks = [
+            b for b in all_projected if int(b["seq"]) <= summary_covered_until_seq
+        ]
+        active_projected = [
+            b for b in all_projected if int(b["seq"]) > summary_covered_until_seq
+        ]
+    else:
+        summary_blocks = []
+        active_projected = all_projected
+
+    # 若有语义摘要，为头部摘要消息预留 1 条消息额度。
+    detail_msg_budget = max(2, max_messages - (1 if use_summary else 0))
+    detail_limit = max(1, int(max_detail_turns))
+    recent = active_projected[-detail_limit:]
+    blocks: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    total = 0
+    for block in reversed(recent):
+        # 统一对每一轮应用相同的单轮规范化预算，避免同一轮在成为次新轮时投影改变导致前缀失效。
+        block_msgs = normalize_block_messages(block)
+        if not block_msgs:
+            continue
+        if blocks and total + len(block_msgs) > detail_msg_budget:
+            break
+        blocks.append((block, block_msgs))
+        total += len(block_msgs)
+    blocks.reverse()
+
+    kept_blocks = [b for b, _ in blocks]
+    kept_count = len(kept_blocks)
+    older_uncovered = active_projected[: max(0, len(active_projected) - kept_count)]
+
+    messages: list[dict[str, Any]] = []
+    owners: list[tuple[str, int] | None] = []
+    if use_summary:
+        messages.append({"role": "user", "content": str(summary_text).strip()})
+        owners.append(("__summary__", 0))
+    if older_uncovered:
+        older_msgs = _summaries(older_uncovered)
+        messages.extend(older_msgs)
+        owners.extend([None] * len(older_msgs))
+    for block, block_msgs in blocks:
+        owner_tag = (str(block["request_id"]), int(block["seq"]))
+        messages.extend(block_msgs)
+        owners.extend([owner_tag] * len(block_msgs))
+
+    trimmed, trimmed_owners = _trim_with_owners(
+        messages,
+        owners,
+        max_chars=max_chars,
+        max_messages=max_messages,
+        preserve_first=use_summary,
+    )
+
+    # 严格依据裁剪后实际保留的消息计算覆盖集合：
+    # 1. 仅当语义摘要消息在裁剪后仍保留时，才计入 summary_blocks；
+    # 2. 对详细轮次，仅当该轮的 user 消息仍在最终消息列表中（未被裁掉）才计入覆盖。
+    summary_kept = ("__summary__", 0) in trimmed_owners
+    retained_ids: set[str] = set()
+    retained_seqs: set[int] = set()
+    if summary_kept:
+        for b in summary_blocks:
+            retained_ids.add(str(b["request_id"]))
+            retained_seqs.add(int(b["seq"]))
+    for msg, owner in zip(trimmed, trimmed_owners):
+        if owner is None or owner[0] == "__summary__":
+            continue
+        if msg.get("role") == "user":
+            retained_ids.add(owner[0])
+            retained_seqs.add(owner[1])
+
+    return HistoryProjection(
+        messages=trimmed,
+        covered_request_ids=frozenset(retained_ids),
+        covered_seqs=frozenset(retained_seqs),
+        used_summary=summary_kept,
+    )
+
+
 def build_history(
     turns: Iterable[Turn],
     transcripts: dict[str, dict[str, Any]],
@@ -246,39 +431,13 @@ def build_history(
 ) -> list[dict[str, Any]]:
     """组装决策模型看到的消息序列；只做读时投影，不产生任何写入。"""
 
-    projected: list[dict[str, Any]] = []
-    for turn in sorted(turns, key=lambda item: item.seq):
-        if turn.status != "completed" or turn.request_id == current_request_id:
-            continue
-        block = project_turn(turn, transcripts.get(turn.request_id))
-        if block is not None:
-            projected.append(block)
-
-    if not projected:
-        return []
-
-    recent = projected[-HISTORY_MAX_TURNS:]
-    blocks: list[list[dict[str, Any]]] = []
-    total = 0
-    for block in reversed(recent):
-        messages = _block_messages(block)
-        if not messages:
-            continue
-        if not blocks:
-            messages = _fit_newest(messages)
-        elif total + len(messages) > max_messages:
-            break
-        blocks.append(messages)
-        total += len(messages)
-    blocks.reverse()
-
-    kept = len(blocks)
-    older = projected[: max(0, len(projected) - kept)]
-    summaries = _summaries(older)
-    messages: list[dict[str, Any]] = list(summaries)
-    for block in blocks:
-        messages.extend(block)
-    return _trim(messages, max_chars=max_chars, max_messages=max_messages)
+    return build_history_with_coverage(
+        turns,
+        transcripts,
+        current_request_id=current_request_id,
+        max_chars=max_chars,
+        max_messages=max_messages,
+    ).messages
 
 
 def history_stats(messages: list[dict[str, Any]]) -> dict[str, int]:
@@ -292,7 +451,9 @@ def history_stats(messages: list[dict[str, Any]]) -> dict[str, int]:
 # ----------------------------------------------------------------------
 # 内部：步骤投影
 # ----------------------------------------------------------------------
-def _project_steps(transcript: dict[str, Any] | None) -> list[dict[str, Any]]:
+def _project_steps(
+    transcript: dict[str, Any] | None, *, strip_free_text: bool = False
+) -> list[dict[str, Any]]:
     if not isinstance(transcript, dict):
         return []
     raw_steps = transcript.get("steps")
@@ -309,9 +470,18 @@ def _project_steps(transcript: dict[str, Any] | None) -> list[dict[str, Any]]:
         outcome = step.get("outcome") if isinstance(step.get("outcome"), dict) else {}
         raw_details = outcome.get("details") if isinstance(outcome.get("details"), dict) else {}
         details = _project_details(action, raw_details)
+        args = _project_arguments(action, plan.get("parameters"))
+        if strip_free_text:
+            args = {k: v for k, v in args.items() if k not in _FREE_TEXT_ARG_KEYS}
+        status_text = _status_text(outcome.get("status"))
+        message = (
+            f"{action}:{status_text}"
+            if strip_free_text
+            else _clip(outcome.get("message"), 200)
+        )
         payload = {
-            "status": _status_text(outcome.get("status")),
-            "message": _clip(outcome.get("message"), 200),
+            "status": status_text,
+            "message": message,
             "details": details,
             "error_code": outcome.get("error_code") or raw_details.get("error_code"),
             "retryable": bool(outcome.get("retryable") or raw_details.get("retryable")),
@@ -323,7 +493,7 @@ def _project_steps(transcript: dict[str, Any] | None) -> list[dict[str, Any]]:
                 "tool": str(step.get("tool") or action),
                 "action": action,
                 "call_id": str(step.get("call_id") or step.get("id") or f"call-{index + 1}"),
-                "arguments": _project_arguments(action, plan.get("parameters")),
+                "arguments": args,
                 "payload": payload,
                 "carried": bool(step.get("carried")),
             }
@@ -410,6 +580,7 @@ def project_step(
     outcome: Any,
     carried: bool = False,
     from_request_id: str | None = None,
+    strip_free_text: bool = False,
 ) -> dict[str, Any]:
     """把单个工具步骤投影成可落盘的公开形状。
 
@@ -419,22 +590,30 @@ def project_step(
 
     raw = outcome if isinstance(outcome, dict) else {}
     raw_details = raw.get("details") if isinstance(raw.get("details"), dict) else {}
+    status_str = str(raw.get("status") or "failed")
     stored_outcome = {
-        "status": str(raw.get("status") or "failed"),
-        "message": _clip(raw.get("message"), 200),
+        "status": status_str,
+        "message": (
+            f"{action}:{status_str}"
+            if strip_free_text
+            else _clip(raw.get("message"), 200)
+        ),
         "details": _project_details(action, raw_details),
         "error_code": raw.get("error_code") or raw_details.get("error_code"),
         "retryable": bool(raw.get("retryable") or raw_details.get("retryable")),
         "needs_user": bool(raw.get("needs_user")),
         "executed": bool(raw.get("executed", True)),
     }
+    args = _project_arguments(action, parameters)
+    if strip_free_text:
+        args = {k: v for k, v in args.items() if k not in _FREE_TEXT_ARG_KEYS}
     step: dict[str, Any] = {
         "id": str(step_id),
         "call_id": str(call_id),
         "tool": str(tool),
         "plan": {
             "action": str(action),
-            "parameters": _project_arguments(action, parameters),
+            "parameters": args,
         },
         "outcome": stored_outcome,
     }
@@ -465,6 +644,8 @@ def _assistant_text(
         return _answer_line(turn, steps)
     if kind == "exercise":
         return _exercise_line(turn)
+    if kind == "material":
+        return _material_line(turn, steps)
     if kind == "unknown":
         return "（旧练习轮次：正文与参考解答不跨轮复用）"
     text = (turn.assistant_message or "").strip()
@@ -473,6 +654,27 @@ def _assistant_text(
     if not text and turn.tutoring is not None:
         text = str(getattr(turn.tutoring, "message", "") or "").strip()
     return _clip(text, ASSISTANT_CHAR_LIMIT)
+
+
+def _material_line(turn: Turn, steps: list[dict[str, Any]]) -> str:
+    """跨源资料轮次的保守摘要：不跨轮复用可能复述讲义原文的回复正文。"""
+    pages: list[int] = []
+    q_count = len(turn.question_results or [])
+    for step in steps:
+        if step.get("action") == "read_material_pages":
+            det = (step.get("payload") or {}).get("details") or {}
+            for p in det.get("read_pages") or []:
+                if isinstance(p, int) and p not in pages:
+                    pages.append(p)
+    if not pages:
+        for cit in getattr(turn, "rag_citations", None) or []:
+            if getattr(cit, "source_type", None) == "material_page" and getattr(cit, "page_no", None):
+                p = int(cit.page_no)
+                if p not in pages:
+                    pages.append(p)
+    page_desc = f"第 {'、'.join(str(p) for p in pages[:6])} 页" if pages else "相关页"
+    q_desc = f"，并检索到 {q_count} 道真题" if q_count else ""
+    return f"（已查阅个人资料{page_desc}{q_desc}并作答；资料原文不跨轮复用）"
 
 
 def _answer_line(turn: Turn, steps: list[dict[str, Any]]) -> str:
@@ -570,12 +772,27 @@ def _fit_newest(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         first, second = middle[index], middle[index + 1]
         if first.get("role") == "assistant" and second.get("role") == "tool":
             pairs.append([first, second])
-    pairs = pairs[-3:]
+    pairs = pairs[-MAX_TOOL_PAIRS_PER_BLOCK:]
     compact: list[dict[str, Any]] = list(head)
     for pair in pairs:
         compact.extend(pair)
     compact.extend(tail)
     return compact
+
+
+def normalize_block_messages(block: dict[str, Any]) -> list[dict[str, Any]]:
+    """将单轮投影块规范化为固定预算内的消息序列（历史构建与压缩规划共用）。"""
+
+    msgs = _block_messages(block)
+    if not msgs:
+        return []
+    return _fit_newest(msgs)
+
+
+def block_history_chars(block: dict[str, Any]) -> int:
+    """与历史裁剪完全一致的单轮规范化字符数度量。"""
+
+    return _chars(normalize_block_messages(block))
 
 
 def _summaries(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -598,15 +815,72 @@ def _summaries(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return lines
 
 
-def _trim(
-    messages: list[dict[str, Any]], *, max_chars: int, max_messages: int
-) -> list[dict[str, Any]]:
+def _drop_oldest(
+    messages: list[dict[str, Any]],
+    index: int,
+    owners: list[tuple[str, int] | None] | None = None,
+) -> None:
+    """弹出指定位置的消息；若弹出带 tool_calls 的 assistant，则连带其配对 tool 一起移除。"""
+
+    removed = messages.pop(index)
+    if owners is not None:
+        owners.pop(index)
+    if removed.get("role") == "assistant" and removed.get("tool_calls"):
+        call_ids = {
+            str(tc.get("id") or "")
+            for tc in (removed.get("tool_calls") or [])
+            if isinstance(tc, dict)
+        }
+        while index < len(messages) and messages[index].get("role") == "tool":
+            if not call_ids or str(messages[index].get("tool_call_id") or "") in call_ids:
+                messages.pop(index)
+                if owners is not None:
+                    owners.pop(index)
+            else:
+                break
+    # 兜底清理开头可能残留的孤立 tool
+    while index < len(messages) and messages[index].get("role") == "tool":
+        messages.pop(index)
+        if owners is not None:
+            owners.pop(index)
+
+
+def _trim_with_owners(
+    messages: list[dict[str, Any]],
+    owners: list[tuple[str, int] | None],
+    *,
+    max_chars: int,
+    max_messages: int,
+    preserve_first: bool = False,
+) -> tuple[list[dict[str, Any]], list[tuple[str, int] | None]]:
     messages = list(messages)
+    owners = list(owners)
     while len(messages) > max_messages:
-        messages.pop(0)
-    while _chars(messages) > max_chars and len(messages) > 1:
-        messages.pop(0)
-    return messages
+        idx = 1 if (preserve_first and len(messages) > 2) else 0
+        _drop_oldest(messages, idx, owners)
+    while _chars(messages) > max_chars and len(messages) > (2 if preserve_first else 1):
+        idx = 1 if (preserve_first and len(messages) > 2) else 0
+        _drop_oldest(messages, idx, owners)
+    if _chars(messages) > max_chars and len(messages) > 1:
+        _drop_oldest(messages, 0, owners)
+    return messages, owners
+
+
+def _trim(
+    messages: list[dict[str, Any]],
+    *,
+    max_chars: int,
+    max_messages: int,
+    preserve_first: bool = False,
+) -> list[dict[str, Any]]:
+    trimmed, _ = _trim_with_owners(
+        messages,
+        [None] * len(messages),
+        max_chars=max_chars,
+        max_messages=max_messages,
+        preserve_first=preserve_first,
+    )
+    return trimmed
 
 
 def _chars(messages: list[dict[str, Any]]) -> int:

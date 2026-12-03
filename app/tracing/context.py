@@ -36,6 +36,16 @@ _FORBIDDEN_META_KEYS = frozenset(
         "reasoning_content",
         "thinking",
         "hidden_reasoning",
+        "summary_json",
+        "summary_text",
+        "compressed_summary",
+        # R008 B：讲义检索片段与原文页严禁写入 Trace。
+        "snippet",
+        "material_excerpt",
+        "material_excerpts",
+        "material_pages",
+        "untrusted_material",
+        "extracted_text",
     }
 )
 _SECRET_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
@@ -273,6 +283,46 @@ class TraceRecorder:
             event_type="pending_action",
             name=action_type,
             status=status,
+            public_meta=meta,
+        )
+
+    def record_context_compression(
+        self,
+        *,
+        status: str,
+        phase: str | None = None,
+        trigger_reason: str | None = None,
+        covered_until_seq: int | None = None,
+        compressed_turns: int | None = None,
+        summary_version: int | None = None,
+        input_chars: int | None = None,
+        summary_chars: int | None = None,
+        latency_ms: int | None = None,
+        reason_code: str | None = None,
+    ) -> None:
+        """记录上下文语义压缩的轻量计数、状态、阶段与时延（绝不包含摘要或对话原文）。"""
+
+        meta: dict[str, Any] = {}
+        if phase is not None:
+            meta["phase"] = phase
+        if trigger_reason is not None:
+            meta["trigger_reason"] = trigger_reason
+        if covered_until_seq is not None:
+            meta["covered_until_seq"] = covered_until_seq
+        if compressed_turns is not None:
+            meta["compressed_turns"] = compressed_turns
+        if summary_version is not None:
+            meta["summary_version"] = summary_version
+        if input_chars is not None:
+            meta["input_chars"] = input_chars
+        if summary_chars is not None:
+            meta["summary_chars"] = summary_chars
+        self._safe_append(
+            event_type="stage",
+            name="context_compress",
+            status=status,
+            reason_code=reason_code,
+            latency_ms=latency_ms,
             public_meta=meta,
         )
 

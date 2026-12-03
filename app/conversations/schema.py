@@ -37,7 +37,7 @@ from app.conversations.inputs import query_input
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 _STORAGE_MESSAGE = "本地学习数据暂时不可用，请稍后再试。"
 _UPGRADE_MESSAGE = "本地学习数据的结构版本不兼容，请保留原文件并联系维护者。"
@@ -2637,6 +2637,64 @@ _V15_REQUIRED_CHECKS = {
     ),
 }
 
+# ---------------------------------------------------------------------------
+# v16 结构（R008 A：会话语义压缩摘要持久化）
+# ---------------------------------------------------------------------------
+
+_V16_NEW_STATEMENTS = (
+    """
+    CREATE TABLE conversation_context_summaries (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL REFERENCES users(id),
+        summary_version INTEGER NOT NULL CHECK (summary_version >= 1),
+        covered_until_seq INTEGER NOT NULL CHECK (covered_until_seq >= 1),
+        covered_until_request_id TEXT NOT NULL,
+        source_fingerprint TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        summary_text TEXT NOT NULL,
+        compressed_turns_count INTEGER NOT NULL CHECK (compressed_turns_count >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX conversation_context_summaries_owner ON conversation_context_summaries(owner_id, conversation_id)",
+)
+
+_V16_COLUMNS = {
+    **_V15_COLUMNS,
+    "conversation_context_summaries": (
+        "conversation_id",
+        "owner_id",
+        "summary_version",
+        "covered_until_seq",
+        "covered_until_request_id",
+        "source_fingerprint",
+        "summary_json",
+        "summary_text",
+        "compressed_turns_count",
+        "created_at",
+        "updated_at",
+    ),
+}
+_V16_INDEXES = _V15_INDEXES | {"conversation_context_summaries_owner"}
+_V16_PRIMARY_KEYS = {
+    **_V15_PRIMARY_KEYS,
+    "conversation_context_summaries": ("conversation_id",),
+}
+_V16_FOREIGN_KEYS = _V15_FOREIGN_KEYS | {
+    ("conversation_id", "conversations", "id"),
+    ("owner_id", "users", "id"),
+}
+_V16_REQUIRED_CHECKS = {
+    **_V15_REQUIRED_CHECKS,
+    "conversation_context_summaries": (
+        "referencesconversations(id)ondeletecascade",
+        "check(summary_version>=1)",
+        "check(covered_until_seq>=1)",
+        "check(compressed_turns_count>=1)",
+    ),
+}
+
 
 def _v10_migration_statements() -> tuple[str, ...]:
     return _V10_MIGRATION_STATEMENTS
@@ -2682,8 +2740,11 @@ def initialize_database(
             if not objects:
                 _create_v14(connection)
                 _enable_wal(connection)
-            elif _is_compatible_v15(connection):
+            elif _is_compatible_v16(connection):
                 _adopt_version(connection, SCHEMA_VERSION)
+                _enable_wal(connection)
+            elif _is_compatible_v15(connection):
+                _adopt_version(connection, 15)
                 _enable_wal(connection)
             elif _is_compatible_v14(connection):
                 _adopt_version(connection, 14)
@@ -2952,8 +3013,12 @@ def initialize_database(
             _enable_wal(connection)
         elif version == 14:
             _enable_wal(connection)
-        elif version == SCHEMA_VERSION:
+        elif version == 15:
             if not _is_compatible_v15(connection):
+                raise ConversationStorageError(_UPGRADE_MESSAGE)
+            _enable_wal(connection)
+        elif version == SCHEMA_VERSION:
+            if not _is_compatible_v16(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _enable_wal(connection)
         else:
@@ -2961,6 +3026,8 @@ def initialize_database(
 
         if connection.execute("PRAGMA user_version").fetchone()[0] == 14:
             _migrate_v14_to_v15(connection)
+        if connection.execute("PRAGMA user_version").fetchone()[0] == 15:
+            _migrate_v15_to_v16(connection)
         _recover_running(connection)
     finally:
         connection.close()
@@ -3373,17 +3440,39 @@ def _is_compatible_v12(connection: sqlite3.Connection) -> bool:
 
 
 def _is_compatible_v14(connection: sqlite3.Connection) -> bool:
-    return _is_compatible_v14_family(connection, email_auth=False)
+    return _is_compatible_v14_family(connection, email_auth=False, context_summary=False)
 
 
 def _is_compatible_v15(connection: sqlite3.Connection) -> bool:
-    return _is_compatible_v14_family(connection, email_auth=True)
+    return _is_compatible_v14_family(connection, email_auth=True, context_summary=False)
 
 
-def _is_compatible_v14_family(connection: sqlite3.Connection, *, email_auth: bool) -> bool:
+def _is_compatible_v16(connection: sqlite3.Connection) -> bool:
+    return _is_compatible_v14_family(connection, email_auth=True, context_summary=True)
+
+
+def _is_compatible_v14_family(
+    connection: sqlite3.Connection, *, email_auth: bool, context_summary: bool = False
+) -> bool:
     objects = _user_objects(connection)
-    columns = _V15_COLUMNS if email_auth else _V14_COLUMNS
-    indexes = _V15_INDEXES if email_auth else _V14_INDEXES
+    if context_summary:
+        columns = _V16_COLUMNS
+        indexes = _V16_INDEXES
+        primary_keys = _V16_PRIMARY_KEYS
+        foreign_keys = _V16_FOREIGN_KEYS
+        required_checks = _V16_REQUIRED_CHECKS
+    elif email_auth:
+        columns = _V15_COLUMNS
+        indexes = _V15_INDEXES
+        primary_keys = _V15_PRIMARY_KEYS
+        foreign_keys = _V15_FOREIGN_KEYS
+        required_checks = _V15_REQUIRED_CHECKS
+    else:
+        columns = _V14_COLUMNS
+        indexes = _V14_INDEXES
+        primary_keys = _V14_PRIMARY_KEYS
+        foreign_keys = _V14_FOREIGN_KEYS
+        required_checks = _V14_REQUIRED_CHECKS
     if set(objects) != set(columns) | set(indexes):
         return False
     if any(objects.get(name) != "index" for name in indexes):
@@ -3392,10 +3481,10 @@ def _is_compatible_v14_family(connection: sqlite3.Connection, *, email_auth: boo
         _check_common(
             connection,
             columns=columns,
-            primary_keys=_V15_PRIMARY_KEYS if email_auth else _V14_PRIMARY_KEYS,
+            primary_keys=primary_keys,
             unique_sets=_V14_UNIQUE_SETS,
-            foreign_keys=_V15_FOREIGN_KEYS if email_auth else _V14_FOREIGN_KEYS,
-            required_checks=_V15_REQUIRED_CHECKS if email_auth else _V14_REQUIRED_CHECKS,
+            foreign_keys=foreign_keys,
+            required_checks=required_checks,
         )
         and (not email_auth or _has_partial_unique_index(
             connection, table="users", name="users_email", column="email", where="whereemailisnotnull",
@@ -3932,6 +4021,28 @@ def _migrate_v14_to_v15(connection: sqlite3.Connection) -> None:
     except (sqlite3.Error, ConversationStorageError) as exc:
         with suppress(sqlite3.Error):
             connection.rollback()
+        raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
+
+
+def _migrate_v15_to_v16(connection: sqlite3.Connection) -> None:
+    """同一事务内追加会话语义压缩摘要表。"""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version == 15 and _is_compatible_v15(connection):
+            for statement in _V16_NEW_STATEMENTS:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version = 16")
+        elif version != 16:
+            raise ConversationStorageError(_UPGRADE_MESSAGE)
+        if not _is_compatible_v16(connection):
+            raise ConversationStorageError(_UPGRADE_MESSAGE)
+        connection.commit()
+    except (sqlite3.Error, ConversationStorageError) as exc:
+        with suppress(sqlite3.Error):
+            connection.rollback()
+        logger.warning("本地学习数据库 v15→v16 迁移失败：%s", exc)
         raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
 
 

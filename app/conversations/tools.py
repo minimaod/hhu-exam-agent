@@ -50,6 +50,9 @@ ToolName = Literal[
     "list_conversation_materials",
     "generate_material_artifact",
     "solve_uploaded_exam",
+    # R008 B：私有讲义缓存检索与精读。
+    "search_material_pages",
+    "read_material_pages",
 ]
 
 ExamType = Literal["midterm", "final", "other"]
@@ -142,6 +145,17 @@ _PUBLIC_DETAIL_KEYS = frozenset(
         "question_count",
         "reused",
         "coverage_warnings",
+        # R008 B：资料缓存只读检索/精读的公开元信息（绝不含讲义原文片段）。
+        "search_status",
+        "hit_pages",
+        "hit_count",
+        "coverage",
+        "read_pages",
+        "missing_pages",
+        "truncated",
+        "recall_signal",
+        "rag_rewrite_allowed",
+        "rag_rewrite_count",
     }
 )
 
@@ -380,6 +394,36 @@ class SolveUploadedExamArgs(_Strict):
     answer_only: bool = False
     start_page: int | None = Field(default=None, ge=1)
     end_page: int | None = Field(default=None, ge=1)
+
+
+class SearchMaterialPagesArgs(_Strict):
+    material_id: str | None = Field(default=None, max_length=120)
+    query: str = Field(min_length=1, max_length=160)
+    start_page: int | None = Field(default=None, ge=1)
+    end_page: int | None = Field(default=None, ge=1)
+    limit: int = Field(default=5, ge=1, le=8)
+
+    @model_validator(mode="after")
+    def _check_pages(self) -> "SearchMaterialPagesArgs":
+        if (
+            self.start_page is not None
+            and self.end_page is not None
+            and self.end_page < self.start_page
+        ):
+            raise ValueError("结束页码不能小于起始页码。")
+        return self
+
+
+class ReadMaterialPagesArgs(_Strict):
+    material_id: str | None = Field(default=None, max_length=120)
+    page_numbers: list[int] = Field(min_length=1, max_length=3)
+
+    @model_validator(mode="after")
+    def _check_page_numbers(self) -> "ReadMaterialPagesArgs":
+        for page_no in self.page_numbers:
+            if page_no < 1:
+                raise ValueError("页码必须为正整数。")
+        return self
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1107,71 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "end_page": {"type": ["integer", "null"], "minimum": 1, "description": "明确指定的结束物理页；否则省略。"},
         }),
     ),
+    ToolSpec(
+        name="search_material_pages",
+        action="search_material_pages",
+        description=(
+            "在当前会话已关联的个人 PDF 讲义/资料缓存中按关键词检索物理页（只读缓存，不触发解析或 OCR）。"
+            "返回命中页号、限长片段、相关性信号和页覆盖状态（区分无匹配、未解析、待 OCR）。"
+            "会话有多份资料且指向不明时先澄清；定位到候选页后，应调用 read_material_pages 精读原页再提取考点查真题。"
+        ),
+        args_model=SearchMaterialPagesArgs,
+        schema=_object(
+            {
+                "material_id": {
+                    "type": ["string", "null"],
+                    "description": "目标个人资料 ID；当前会话仅有一份资料时可省略，有多份资料时必须明确指定。",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "要在讲义缓存文本中检索的知识点或关键词（1–160 字）。",
+                },
+                "start_page": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "description": "可选起始物理页码（1-based）。",
+                },
+                "end_page": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "description": "可选结束物理页码（1-based）。",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "最多返回的命中页数，默认 5。",
+                },
+            },
+            required=("query",),
+        ),
+    ),
+    ToolSpec(
+        name="read_material_pages",
+        action="read_material_pages",
+        description=(
+            "从缓存只读精读当前会话已关联个人资料的指定物理页（单次最多 3 页，限制总字数，不触发解析或 OCR）。"
+            "返回页号、正文、文本来源（pdf_text/ocr）以及 OCR 或公式警告；需要查看上下文时可再读相邻页。"
+            "只有经本工具真实成功读取的页才可作为讲义引用来源。"
+        ),
+        args_model=ReadMaterialPagesArgs,
+        schema=_object(
+            {
+                "material_id": {
+                    "type": ["string", "null"],
+                    "description": "目标个人资料 ID；当前会话仅有一份资料时可省略，有多份资料时必须明确指定。",
+                },
+                "page_numbers": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "description": "要精读的物理页码列表（1–3 个正整数）。",
+                },
+            },
+            required=("page_numbers",),
+        ),
+    ),
 )
 
 
@@ -1241,4 +1350,6 @@ def tool_label(tool: str | None) -> str:
         "list_conversation_materials": "查看会话资料",
         "generate_material_artifact": "生成资料复习成果",
         "solve_uploaded_exam": "解答上传试卷",
+        "search_material_pages": "检索讲义缓存页",
+        "read_material_pages": "精读讲义原页",
     }.get(tool, tool)

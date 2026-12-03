@@ -136,6 +136,7 @@ class ConversationService(
         make_scheduler: Callable[[], Any] | None = None,
         make_reply: Callable[[], Any] | None = None,
         make_auth_verifier: Callable[[], Any] | None = None,
+        make_compressor: Callable[[], Any] | None = None,
         papers: PaperService | None = None,
         records: MistakeRecordService | None = None,
         memory: Any | None = None,
@@ -155,6 +156,11 @@ class ConversationService(
         short_teaching_reply: bool = False,
         single_card_hint: bool = False,
         light_followup: bool = False,
+        dedup_recent_summary: bool = True,
+        context_compression: bool = True,
+        compress_trigger_turns: int = 10,
+        compress_trigger_chars: int = 8000,
+        compress_recent_keep_turns: int = 4,
     ) -> None:
         if repository.owner_id is None and not allow_unscoped:
             raise ConversationStorageError(
@@ -170,6 +176,11 @@ class ConversationService(
         self._short_teaching_reply = short_teaching_reply
         self._single_card_hint = single_card_hint
         self._light_followup = light_followup
+        self._dedup_recent_summary = dedup_recent_summary
+        self._context_compression = context_compression
+        self._compress_trigger_turns = compress_trigger_turns
+        self._compress_trigger_chars = compress_trigger_chars
+        self._compress_recent_keep_turns = compress_recent_keep_turns
         self._model_context_frozen = False
         if hasattr(self._repository, "set_turn_billing"):
             self._repository.set_turn_billing(
@@ -184,6 +195,7 @@ class ConversationService(
         self._make_scheduler = make_scheduler
         self._make_reply = make_reply
         self._make_auth_verifier = make_auth_verifier
+        self._make_compressor = make_compressor
         self._papers = papers
         self._records = records
         self._memory = memory
@@ -247,6 +259,7 @@ class ConversationService(
             self._make_scheduler = None
             self._make_reply = None
             self._make_auth_verifier = None
+            self._make_compressor = None
             self._model_context_frozen = True
             return
         self._billing_source = resolved.billing_source
@@ -341,7 +354,9 @@ class ConversationService(
             )
 
         turns = [
-            self._enrich_question_turn(conversation_id, turn)
+            self._revalidate_turn_citations(
+                conversation_id, self._enrich_question_turn(conversation_id, turn)
+            )
             for turn in self._repository.list_turns(conversation_id)
         ]
         materials = self._list_conversation_materials_safe(conversation_id)
@@ -370,6 +385,105 @@ class ConversationService(
             materials=materials,
             pending_actions=pending_actions,
         )
+
+    def _revalidate_turn_citations(self, conversation_id: str, turn: Any) -> Any:
+        """R008 B：刷新或读取会话时按当前账号归属、会话关联与题库版本重验双源引用。"""
+        citations = list(getattr(turn, "rag_citations", None) or [])
+        if not citations:
+            return turn
+        mat_repo = None
+        if self._repository.owner_id:
+            from app.materials.repository import MaterialRepository
+
+            mat_repo = MaterialRepository(
+                self._repository.db_path, owner_id=self._repository.owner_id
+            )
+        revalidated = []
+        for cit in citations:
+            if cit.source_type == "material_page":
+                if mat_repo is None or not cit.material_id or not cit.page_no:
+                    revalidated.append(
+                        cit.model_copy(
+                            update={
+                                "available": False,
+                                "unavailable_reason": "原资料已删除或当前会话无访问权限",
+                            }
+                        )
+                    )
+                    continue
+                try:
+                    ok, _name, page_count = mat_repo.is_material_accessible_in_conversation(
+                        conversation_id=conversation_id,
+                        material_id=cit.material_id,
+                    )
+                except Exception:
+                    ok, page_count = False, None
+                if not ok or (page_count is not None and cit.page_no > page_count):
+                    revalidated.append(
+                        cit.model_copy(
+                            update={
+                                "available": False,
+                                "unavailable_reason": "原资料已删除或当前会话无访问权限",
+                            }
+                        )
+                    )
+                else:
+                    revalidated.append(
+                        cit.model_copy(update={"available": True, "unavailable_reason": None})
+                    )
+            elif cit.source_type == "question":
+                q_ok = self._is_question_citation_valid(cit)
+                if not q_ok:
+                    revalidated.append(
+                        cit.model_copy(
+                            update={
+                                "available": False,
+                                "unavailable_reason": "原真题版本已变更或暂不可用",
+                            }
+                        )
+                    )
+                else:
+                    revalidated.append(
+                        cit.model_copy(update={"available": True, "unavailable_reason": None})
+                    )
+            else:
+                revalidated.append(cit)
+        return turn.model_copy(update={"rag_citations": revalidated})
+
+    def _is_question_citation_valid(self, cit: Any) -> bool:
+        """只读核验真题引用在当前题库中的审核与版本一致性，不触碰答案门禁；默认 fail-closed。"""
+        qid = getattr(cit, "question_id", None)
+        build_id = getattr(cit, "build_id", None)
+        content_sha256 = getattr(cit, "content_sha256", None)
+        if not qid or not build_id or not content_sha256:
+            return False
+        questions = getattr(self, "questions", None)
+        if questions is None:
+            return False
+        # 优先通过题库服务只读校验 approved 与 content_sha256 / build_id。
+        svc = getattr(questions, "_service", None)
+        if svc is None:
+            # 隔离测试替身必须显式提供 verify_citation；无服务且无核验替身时 fail-closed 返回 False。
+            checker = getattr(questions, "verify_citation", None)
+            if callable(checker):
+                try:
+                    return bool(checker(qid, build_id, content_sha256))
+                except Exception:
+                    return False
+            return False
+        try:
+            if svc.build_id != build_id:
+                return False
+            if qid not in svc.approved_ids:
+                return False
+            detail = svc.detail(qid, include_answer=False)
+            if detail is None:
+                return False
+            if getattr(detail, "content_sha256", None) != content_sha256:
+                return False
+            return True
+        except Exception:
+            return False
 
     def _material_service_instance(self) -> Any | None:
         if self._make_material_service is not None:
@@ -1174,7 +1288,10 @@ class ConversationService(
         """把已准备好的轮次转成 SSE 事件；最终事件发出前必须已落库。"""
 
         if isinstance(prepared, ReplayTurn):
-            yield _replay_event(prepared)
+            revalidated_turn = self._revalidate_turn_citations(
+                prepared.conversation_id, prepared.turn
+            )
+            yield _replay_event(ReplayTurn(prepared.conversation_id, revalidated_turn))
             return
 
         state = _RunState()

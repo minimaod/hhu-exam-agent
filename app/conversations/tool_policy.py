@@ -57,13 +57,20 @@ TOOL_CAPABILITIES: tuple[ToolCapability, ...] = (
     ToolCapability("list_conversation_materials", "material_flow", True, "始终开放：发现当前会话已关联的个人 PDF 资料"),
     ToolCapability("generate_material_artifact", "material_flow", False, "依赖当前会话已关联 PDF 资料或本轮发现资料"),
     ToolCapability("solve_uploaded_exam", "material_flow", False, "依赖当前会话已关联 PDF 资料或本轮发现资料"),
+    ToolCapability("search_material_pages", "material_flow", False, "依赖当前会话已关联 PDF 资料或本轮发现资料：只读检索已缓存页"),
+    ToolCapability("read_material_pages", "material_flow", False, "依赖当前会话已关联 PDF 资料或本轮发现资料：只读精读最多 3 个缓存页"),
 )
 
 CAPABILITIES_BY_NAME: dict[str, ToolCapability] = {
     cap.name: cap for cap in TOOL_CAPABILITIES
 }
 
-_WORKBENCH_ONLY = frozenset({"generate_material_artifact", "solve_uploaded_exam"})
+_WORKBENCH_ONLY = frozenset({
+    "generate_material_artifact",
+    "solve_uploaded_exam",
+    "search_material_pages",
+    "read_material_pages",
+})
 _WORKBENCH_TOOLS = frozenset(CAPABILITIES_BY_NAME)
 _LEARNING_TOOLS = _WORKBENCH_TOOLS - _WORKBENCH_ONLY
 
@@ -146,7 +153,12 @@ def available_tool_names(state: dict[str, Any]) -> frozenset[str]:
     if has_memory:
         allowed.update({"correct_learning_memory", "delete_learning_memory"})
     if has_material:
-        allowed.update({"generate_material_artifact", "solve_uploaded_exam"})
+        allowed.update({
+            "generate_material_artifact",
+            "solve_uploaded_exam",
+            "search_material_pages",
+            "read_material_pages",
+        })
 
     return frozenset(allowed)
 

@@ -338,6 +338,7 @@ export default function ConversationTurn({
   const hasVisibleContent =
     Boolean(assistantText) ||
     Boolean(hasSavedResults && turn.result) ||
+    Boolean(hasSavedResults && turn.rag_citations?.length) ||
     hasRecordCard ||
     hasQuestionCards ||
     hasExplanationCard ||
@@ -737,6 +738,76 @@ export default function ConversationTurn({
           )}
 
           {materialResultCards}
+
+          {/* R008 B：服务端核验的双源引用（讲义原页入口 + 已审核真题；删源/失权显示不可用） */}
+          {hasSavedResults && (turn.rag_citations?.length ?? 0) > 0 && (
+            <div
+              className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs"
+              data-testid="rag-citations"
+            >
+              <span className="font-medium text-slate-500">引用来源：</span>
+              {turn.rag_citations!.map((cit) => {
+                if (!cit.available) {
+                  return (
+                    <span
+                      key={cit.id}
+                      data-citation-id={cit.id}
+                      data-citation-available="false"
+                      title={cit.unavailable_reason ?? "来源不可用"}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 px-2 py-0.5 text-slate-400 line-through"
+                    >
+                      [{cit.id}] {cit.label}（{cit.unavailable_reason ?? "来源不可用"}）
+                    </span>
+                  );
+                }
+                if (cit.source_type === "material_page" && cit.material_id && cit.page_no) {
+                  return (
+                    <a
+                      key={cit.id}
+                      data-citation-id={cit.id}
+                      data-citation-available="true"
+                      href={materialPreviewUrl(cit.material_id, cit.page_no)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="quiet-button text-xs"
+                    >
+                      [{cit.id}] {cit.label}
+                      {cit.text_source === "ocr" ? " · OCR" : ""}
+                      {cit.formula_warning ? " · 核对公式" : ""}
+                    </a>
+                  );
+                }
+                const qKey =
+                  cit.question_id && cit.build_id && cit.content_sha256
+                    ? `${cit.question_id}:${cit.build_id}:${cit.content_sha256}`
+                    : null;
+                if (cit.source_type === "question" && qKey && onJumpToQuestion) {
+                  return (
+                    <button
+                      key={cit.id}
+                      type="button"
+                      data-citation-id={cit.id}
+                      data-citation-available="true"
+                      onClick={() => onJumpToQuestion(qKey)}
+                      className="quiet-button text-xs"
+                    >
+                      [{cit.id}] {cit.label}
+                    </button>
+                  );
+                }
+                return (
+                  <span
+                    key={cit.id}
+                    data-citation-id={cit.id}
+                    data-citation-available="true"
+                    className="inline-flex items-center rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-slate-700"
+                  >
+                    [{cit.id}] {cit.label}
+                  </span>
+                );
+              })}
+            </div>
+          )}
 
           {/* 试卷检索结果（普通查询轮次或动态查卷动作产出） */}
           {hasSavedResults && turn.result && (

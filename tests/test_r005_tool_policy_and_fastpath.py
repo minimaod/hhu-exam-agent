@@ -25,12 +25,16 @@ from app.conversations.tool_policy import (
 from app.conversations.tools import TOOL_SPECS, openai_tools
 
 
-def test_tool_policy_covers_all_24_tools_and_keeps_stable_order() -> None:
+def test_tool_policy_covers_all_26_tools_and_keeps_stable_order() -> None:
     spec_names = [spec.name for spec in TOOL_SPECS]
     cap_names = [cap.name for cap in TOOL_CAPABILITIES]
-    assert len(spec_names) == 24
+    assert len(spec_names) == 26
     assert cap_names == spec_names
     assert set(CAPABILITIES_BY_NAME) == set(spec_names)
+    assert CAPABILITIES_BY_NAME["search_material_pages"].group == "material_flow"
+    assert CAPABILITIES_BY_NAME["search_material_pages"].always_available is False
+    assert CAPABILITIES_BY_NAME["read_material_pages"].group == "material_flow"
+    assert CAPABILITIES_BY_NAME["read_material_pages"].always_available is False
 
     # 动态裁剪输出严格按 TOOL_SPECS 固定顺序排列，利于前缀缓存
     subset = frozenset({"view_workspace", "confirm_course", "search_questions"})
@@ -55,6 +59,8 @@ def test_dynamic_tool_gating_opens_tools_after_state_changes() -> None:
     # 依赖特定对象的操作在空状态下不暴露
     assert "generate_material_artifact" not in initial
     assert "solve_uploaded_exam" not in initial
+    assert "search_material_pages" not in initial
+    assert "read_material_pages" not in initial
     assert "evaluate_exercise" not in initial
     assert "reveal_solution" not in initial
     assert "delete_learning_memory" not in initial
@@ -73,6 +79,8 @@ def test_dynamic_tool_gating_opens_tools_after_state_changes() -> None:
     updated = available_tool_names(after_discover)
     assert "generate_material_artifact" in updated
     assert "solve_uploaded_exam" in updated
+    assert "search_material_pages" in updated
+    assert "read_material_pages" in updated
 
 
 def test_single_hop_concept_qa_uses_one_model_call() -> None:

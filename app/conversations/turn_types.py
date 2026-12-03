@@ -36,6 +36,7 @@ from app.conversations.models import (
     WorkbenchSource,
     ExerciseEvaluation,
     ExerciseView,
+    RagCitation,
     Turn,
     TurnErrorEvent,
     TurnEvent,
@@ -277,6 +278,13 @@ class _DynamicContext:
     history: list[dict[str, Any]] = field(default_factory=list)
     ref_table: Any = None
     transcript: list[dict[str, Any]] = field(default_factory=list)
+    # R008 B：跨源 Agentic RAG 仅当轮内存态状态与已核验引用源（不含讲义原文持久化）。
+    cross_source_rag: bool = False
+    rag_rewrite_count: int = 0
+    rag_search_constraints: dict[str, Any] | None = None
+    verified_material_pages: list[dict[str, Any]] = field(default_factory=list)
+    verified_question_cards: list[QuestionCard] = field(default_factory=list)
+    rag_citations: list[RagCitation] = field(default_factory=list)
 
 def _replay_event(prepared: ReplayTurn) -> TurnEvent:
     turn = prepared.turn
@@ -295,6 +303,7 @@ def _replay_event(prepared: ReplayTurn) -> TurnEvent:
             exercise=turn.exercise,
             evaluation=turn.evaluation,
             composite_results=turn.composite_results,
+            rag_citations=turn.rag_citations,
             assistant_message=turn.assistant_message,
             suggestions=turn.suggestions,
             exercise_id=turn.exercise_id,

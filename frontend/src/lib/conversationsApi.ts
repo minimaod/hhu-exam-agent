@@ -80,6 +80,8 @@ export type TurnStage =
   | "viewing_question"
   | "composing_reply"
   | "generating_material"
+  | "searching_material"
+  | "reading_material"
   | "saving";
 
 export type SourceType = "none" | "student_text" | "registered_paper";
@@ -401,6 +403,25 @@ export type WorkbenchSource = {
   pages: number[];
 };
 
+export type RagCitation = {
+  id: string;
+  source_type: "material_page" | "question";
+  label: string;
+  available: boolean;
+  unavailable_reason?: string | null;
+  material_id?: string | null;
+  material_title?: string | null;
+  page_no?: number | null;
+  text_source?: "pdf_text" | "ocr" | null;
+  formula_warning?: boolean;
+  question_id?: string | null;
+  build_id?: string | null;
+  content_sha256?: string | null;
+  paper_id?: string | null;
+  paper_title?: string | null;
+  number_label?: string | null;
+};
+
 export type ConversationTurn = BusinessOutcome &
   ReplyOutcome & {
   request_id: string;
@@ -413,6 +434,7 @@ export type ConversationTurn = BusinessOutcome &
   exercise?: ExerciseView | null;
   evaluation?: ExerciseEvaluation | null;
   composite_results?: ActionResultItem[] | null;
+  rag_citations?: RagCitation[] | null;
   assistant_message?: string | null;
   workbench_source?: WorkbenchSource | null;
   suggestions?: SuggestionItem[] | null;
@@ -482,6 +504,7 @@ export type TurnResultEvent = BusinessOutcome &
   exercise?: ExerciseView | null;
   evaluation?: ExerciseEvaluation | null;
   composite_results?: ActionResultItem[] | null;
+  rag_citations?: RagCitation[] | null;
   assistant_message?: string | null;
   suggestions?: SuggestionItem[] | null;
   exercise_id?: string | null;
@@ -933,6 +956,21 @@ function isQuestionResultStatus(value: unknown): value is QuestionResultStatus {
   );
 }
 
+function isRagCitation(value: unknown): value is RagCitation {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.id === "string" &&
+    (value.source_type === "material_page" || value.source_type === "question") &&
+    typeof value.label === "string" &&
+    typeof value.available === "boolean" &&
+    (value.unavailable_reason === undefined ||
+      value.unavailable_reason === null ||
+      typeof value.unavailable_reason === "string")
+  );
+}
+
 function isConversationTurn(value: unknown): value is ConversationTurn {
   if (!isRecord(value) || !isBusinessOutcome(value)) return false;
   if (!isRecord(value)) {
@@ -979,6 +1017,15 @@ function isConversationTurn(value: unknown): value is ConversationTurn {
       composite === undefined ||
       composite === null ||
       (Array.isArray(composite) && composite.every(isActionResultItem))
+    )
+  ) {
+    return false;
+  }
+  if (
+    !(
+      value.rag_citations === undefined ||
+      value.rag_citations === null ||
+      (Array.isArray(value.rag_citations) && value.rag_citations.every(isRagCitation))
     )
   ) {
     return false;
@@ -1165,6 +1212,8 @@ function isTurnStage(value: unknown): value is TurnStage {
     value === "viewing_question" ||
     value === "composing_reply" ||
     value === "generating_material" ||
+    value === "searching_material" ||
+    value === "reading_material" ||
     value === "saving"
   );
 }
@@ -1510,6 +1559,7 @@ export function parseTurnEvent(
     const exercise = payload.exercise;
     const evaluation = payload.evaluation;
     const composite = payload.composite_results;
+    const ragCitations = payload.rag_citations;
     const suggestions = payload.suggestions;
     const assistantMessage = payload.assistant_message;
     const exerciseId = payload.exercise_id;
@@ -1539,6 +1589,15 @@ export function parseTurnEvent(
       )
     ) {
       throw new ConversationsApiError("后端返回的动作结果格式不符合约定。");
+    }
+    if (
+      !(
+        ragCitations === undefined ||
+        ragCitations === null ||
+        (Array.isArray(ragCitations) && ragCitations.every(isRagCitation))
+      )
+    ) {
+      throw new ConversationsApiError("后端返回的引用来源格式不符合约定。");
     }
     if (
       !(
@@ -1580,6 +1639,7 @@ export function parseTurnEvent(
       exercise: exercise ?? null,
       evaluation: evaluation ?? null,
       composite_results: composite ?? null,
+      rag_citations: ragCitations ?? null,
       assistant_message: assistantMessage ?? null,
       suggestions: suggestions ?? null,
       exercise_id: exerciseId ?? null,

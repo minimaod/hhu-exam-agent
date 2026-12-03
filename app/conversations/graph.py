@@ -65,6 +65,10 @@ MAX_SCHEDULER_ROUNDS = 4
 MAX_TOOL_CALLS_PER_RESPONSE = 3
 # 每轮最多尝试执行的工具数量；参数无效和被拒绝的尝试也计入。
 MAX_EXECUTED_ACTIONS = 4
+# R008 B：跨源讲义+真题路径独立上限（普通路径仍沿用 4/4）。
+MAX_CROSS_SOURCE_ROUNDS = 6
+MAX_CROSS_SOURCE_ACTIONS = 6
+CROSS_SOURCE_ACTIONS = frozenset({"search_material_pages", "read_material_pages"})
 
 
 class ScheduleDecision(BaseModel):
@@ -109,7 +113,10 @@ FINAL_REPLY_INSTRUCTION = (
     "讲解深度按学生本轮需求调整（只问某一步就只讲清那一步的条件与中间变形；没学过就先给一个具体数值小例子再讲定义；"
     "公式与适用条件放在一起；中间推导补齐不跳跃）。合理使用中文自然段、分点列表、加粗、代码块、简洁表格及标准 LaTeX 公式（`$...$`/`$$...$$`）；"
     "不要输出裸 JSON，不要复述工具参数，不要写“我将要/已经调用”这类过程说明。\n"
-    "6. 工具结果里有等待学生回答的问题时，用一句话把问题问出来；不要替学生作答。"
+    "6. 工具结果里有等待学生回答的问题时，用一句话把问题问出来；不要替学生作答。\n"
+    "7. 若本轮引用了个人讲义原页或已审核真题，只能引用【可核验引用来源】中给出的合法编号"
+    "（如 [M1]、[Q1]），严禁编造未读取的页码、题号或下载链接；可结合找到的真题描述具体怎么考，"
+    "只有在具备明确统计范围和证据时才能概括历年考查频率；若预算耗尽或部分页未解析/待 OCR，须如实说明仍缺哪一部分。"
 )
 MAX_FINALIZE_TOKENS = 1600
 
@@ -189,6 +196,7 @@ class ReviewState(TypedDict, total=False):
     history: list[dict[str, Any]]
     workspace_text: str | None
     has_attachments: bool
+    has_bound_material_task: bool
     rounds: int
     executed_count: int
     rejected_count: int
@@ -250,6 +258,7 @@ _ACTION_LABELS = {
     "list_shown_questions": "列出已展示题目", "view_learning_summary": "查看学习摘要",
     "list_conversation_materials": "查看会话资料", "generate_material_artifact": "生成资料复习成果",
     "solve_uploaded_exam": "解答上传试卷",
+    "search_material_pages": "检索讲义缓存页", "read_material_pages": "精读讲义原页",
 }
 
 
@@ -460,6 +469,7 @@ class SchedulerAgent:
         history: list[dict[str, Any]] | None = None,
         workspace_text: str | None = None,
         has_attachments: bool = False,
+        has_bound_material_task: bool = False,
         observations: list[dict[str, Any]] | None = None,
         iteration: int = 1,
         allowed_tools: frozenset[str] | set[str] | None = None,
@@ -568,7 +578,7 @@ class SchedulerAgent:
             and not has_attachments
             and not active_exercise_statement
             and not active_problem_text
-            and not material_context
+            and not has_bound_material_task
             and not history
             and not recent_turns_summary
             and not observations
@@ -871,14 +881,37 @@ class DynamicReviewGraph:
         *,
         max_rounds: int = MAX_SCHEDULER_ROUNDS,
         max_actions: int = MAX_EXECUTED_ACTIONS,
+        cross_source_max_rounds: int = MAX_CROSS_SOURCE_ROUNDS,
+        cross_source_max_actions: int = MAX_CROSS_SOURCE_ACTIONS,
+        budget_guard: Callable[[dict[str, Any]], bool] | None = None,
         resume_actions: list[ActionPlan] | None = None,
     ) -> None:
         self._scheduler = scheduler
         self._execute_action = execute_action
         self._max_rounds = max_rounds
         self._max_actions = max_actions
+        self._cross_source_max_rounds = max(max_rounds, cross_source_max_rounds)
+        self._cross_source_max_actions = max(max_actions, cross_source_max_actions)
+        self._budget_guard = budget_guard
         self._resume_actions = resume_actions
         self._graph = self._build()
+
+    @staticmethod
+    def _is_cross_source(state: ReviewState | dict[str, Any]) -> bool:
+        for item in state.get("observations") or []:
+            if item.get("action") in CROSS_SOURCE_ACTIONS:
+                return True
+        for item in state.get("pending") or []:
+            action = item.action if isinstance(item, ActionPlan) else str(item.get("action") or "")
+            if action in CROSS_SOURCE_ACTIONS:
+                return True
+        return False
+
+    def _effective_max_rounds(self, state: ReviewState | dict[str, Any]) -> int:
+        return self._cross_source_max_rounds if self._is_cross_source(state) else self._max_rounds
+
+    def _effective_max_actions(self, state: ReviewState | dict[str, Any]) -> int:
+        return self._cross_source_max_actions if self._is_cross_source(state) else self._max_actions
 
     def _build(self) -> Any:
         graph = StateGraph(ReviewState)
@@ -918,8 +951,12 @@ class DynamicReviewGraph:
 
     async def _decide(self, state: ReviewState) -> dict[str, Any]:
         rounds = int(state.get("rounds", 0)) + 1
-        if rounds > self._max_rounds:
-            return {"rounds": rounds, "pending": [], "last_rejected": 0}
+        max_rounds = self._effective_max_rounds(state)
+        if rounds > max_rounds:
+            return {"rounds": rounds, "pending": [], "last_rejected": 0, "terminal_reason": "budget"}
+        if rounds > 1 and self._budget_guard is not None and not self._budget_guard(dict(state)):
+            # 剩余额度仅够终局生成（或已触预算上限）：保留已取得证据，提前进入终局。
+            return {"rounds": rounds - 1, "pending": [], "last_rejected": 0, "terminal_reason": "budget"}
 
         try:
             plan_kwargs: dict[str, Any] = dict(
@@ -943,6 +980,10 @@ class DynamicReviewGraph:
                 iteration=rounds,
             )
             plan_sig = inspect.signature(self._scheduler.plan)
+            if "has_bound_material_task" in plan_sig.parameters:
+                plan_kwargs["has_bound_material_task"] = bool(
+                    state.get("has_bound_material_task")
+                )
             if "allowed_tools" in plan_sig.parameters and getattr(
                 self._scheduler, "dynamic_tools", False
             ):
@@ -992,7 +1033,8 @@ class DynamicReviewGraph:
 
         action = pending[0]
         blocked = self._blocked_reason(action.action, observations)
-        if blocked is None and executed_count + rejected_count >= self._max_actions:
+        max_actions = self._effective_max_actions(state)
+        if blocked is None and executed_count + rejected_count >= max_actions:
             blocked = "本轮动作数量已达上限，该步骤没有执行。"
 
         if blocked is not None:
@@ -1051,7 +1093,7 @@ class DynamicReviewGraph:
             return "execute"
         if (
             int(state.get("last_rejected", 0)) > 0
-            and int(state.get("rounds", 0)) < self._max_rounds
+            and int(state.get("rounds", 0)) < self._effective_max_rounds(state)
             and not any(item.get("needs_user") for item in state.get("observations") or [])
         ):
             # 参数非法/未知工具后允许模型用正确参数再试一次，仍受决策次数约束。
@@ -1082,7 +1124,7 @@ class DynamicReviewGraph:
         ):
             # R005：纯单题取卡且已确认恰好返回 1 张有效真题卡，跳过二次调度（1 次模型调用出卡）。
             return "respond"
-        if int(state.get("rounds", 0)) < self._max_rounds:
+        if int(state.get("rounds", 0)) < self._effective_max_rounds(state):
             # 工具批次执行完就回到决策：模型可以根据真实结果决定下一步，
             # 也可以直接结束（不再返回 tool_calls）。这是原生工具循环的核心，
             # 不能因为“这一批都成功了”就跳过后面的步骤。
@@ -1101,7 +1143,15 @@ class DynamicReviewGraph:
                 reason = "clarification"
             elif state.get("replan_error"):
                 reason = "replan_error"
-            elif int(state.get("rounds", 0)) > self._max_rounds or state.get("pending"):
+            elif (
+                int(state.get("rounds", 0)) > self._effective_max_rounds(state)
+                or state.get("pending")
+                or (
+                    int(state.get("rounds", 0)) >= self._effective_max_rounds(state)
+                    and bool(observations)
+                    and state.get("assistant_reply") is None
+                )
+            ):
                 reason = "budget"
             elif state.get("assistant_reply") is None and state.get("rounds"):
                 # 模型没有给出收尾文字，但也没有待执行计划：按正常结束处理。
@@ -1140,6 +1190,7 @@ class DynamicReviewGraph:
                         f"已跳过“{_action_label(action)}”。"
                     )
         if action in _SINGLE_USE_ACTIONS:
+            prior_same: list[dict[str, Any]] = []
             for item in observations:
                 if item.get("action") != action:
                     continue
@@ -1152,5 +1203,15 @@ class DynamicReviewGraph:
                     and item.get("executed") is False
                 ):
                     continue
+                prior_same.append(item)
+            if prior_same:
+                # R008 B：跨源路径中，仅当首次 search_questions 返回零命中或明确弱召回
+                # （rag_rewrite_allowed=True）时，允许模型自主改写一次（总计最多 2 次检索）。
+                if (
+                    action == "search_questions"
+                    and len(prior_same) == 1
+                    and (prior_same[0].get("details") or {}).get("rag_rewrite_allowed") is True
+                ):
+                    return None
                 return f"“{_action_label(action)}”本轮已经处理过，未重复执行。"
         return None

@@ -35,6 +35,7 @@ from app.conversations.models import (
     TurnKind,
     TurnProgressEvent,
 )
+from app.conversations.compression import ContextCompressor
 from app.conversations.reply import StreamingReply
 from app.conversations.repository import ConversationRepository
 from app.conversations.turn_types import (
@@ -271,6 +272,7 @@ def get_conversation_service_state(
     make_scheduler: Callable[[], SchedulerAgent] | None = None
     make_reply: Callable[[], StreamingReply] | None = None
     make_auth_verifier: Callable[[], Any] | None = None
+    make_compressor: Callable[[], ContextCompressor] | None = None
     if can_bind_models:
 
         def _make_query() -> QueryService:
@@ -304,6 +306,9 @@ def get_conversation_service_state(
 
             return DeepSeekAuthVerifier(_current_settings(), http_async_client=client)
 
+        def _make_compressor() -> ContextCompressor:
+            return ContextCompressor(_current_settings(), http_async_client=client)
+
         make_query = _make_query
         make_tutor = _make_tutor
         make_router = _make_router
@@ -311,6 +316,7 @@ def get_conversation_service_state(
         make_scheduler = _make_scheduler
         make_reply = _make_reply
         make_auth_verifier = _make_auth_verifier
+        make_compressor = _make_compressor
 
     records = MistakeRecordService(
         repository,
@@ -337,6 +343,7 @@ def get_conversation_service_state(
             make_scheduler=make_scheduler,
             make_reply=make_reply,
             make_auth_verifier=make_auth_verifier,
+            make_compressor=make_compressor,
             papers=papers,
             records=records,
             memory=memory,

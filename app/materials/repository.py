@@ -501,24 +501,142 @@ class MaterialRepository:
                 """,
                 (material_id, self._owner_id, start_page, end_page, fresh_pdf_text, PARSER_VERSION),
             ).fetchall()
-            pages: dict[int, ParsedPage] = {}
-            for r in rows:
-                version = str(r["parser_version"])
-                fields = dict(
-                    page_no=int(r["page_no"]), extracted_text=str(r["extracted_text"]),
-                    char_count=int(r["char_count"]), scanned_suspect=bool(r["scanned_suspect"]),
-                    garbled_ratio=float(r["garbled_ratio"]), formula_warning=bool(r["formula_warning"]),
-                )
-                if version == OCR_PAGE_VERSION:
-                    page = OcrPage(**fields)
-                elif version == OCR_FAILED_VERSION:
-                    page = FailedOcrPage(**fields)
-                elif version.startswith(OCR_EXCLUDED_PREFIX):
-                    page = ExcludedOcrPage(**fields, kind=version.removeprefix(OCR_EXCLUDED_PREFIX))
-                else:
-                    page = ParsedPage(**fields)
-                pages[page.page_no] = page
-            return pages
+            return self._rows_to_cached_pages(rows)
+
+    @staticmethod
+    def _rows_to_cached_pages(rows: list[sqlite3.Row]) -> dict[int, ParsedPage]:
+        pages: dict[int, ParsedPage] = {}
+        for r in rows:
+            version = str(r["parser_version"])
+            fields = dict(
+                page_no=int(r["page_no"]), extracted_text=str(r["extracted_text"]),
+                char_count=int(r["char_count"]), scanned_suspect=bool(r["scanned_suspect"]),
+                garbled_ratio=float(r["garbled_ratio"]), formula_warning=bool(r["formula_warning"]),
+            )
+            if version == OCR_PAGE_VERSION:
+                page = OcrPage(**fields)
+            elif version == OCR_FAILED_VERSION:
+                page = FailedOcrPage(**fields)
+            elif version.startswith(OCR_EXCLUDED_PREFIX):
+                page = ExcludedOcrPage(**fields, kind=version.removeprefix(OCR_EXCLUDED_PREFIX))
+            else:
+                page = ParsedPage(**fields)
+            pages[page.page_no] = page
+        return pages
+
+    def get_conversation_material(
+        self, conversation_id: str, material_id: str
+    ) -> MaterialRecord:
+        """在查询处一次性校验账号归属、资料有效性与当前会话关联。"""
+        with self._read() as conn:
+            row = conn.execute(
+                """
+                SELECT m.*
+                FROM conversation_materials cm
+                JOIN conversations c ON c.id = cm.conversation_id
+                JOIN personal_materials m ON m.id = cm.material_id
+                WHERE cm.owner_id = ? AND c.owner_id = ? AND m.owner_id = ?
+                  AND cm.conversation_id = ? AND cm.material_id = ?
+                  AND m.status = 'active'
+                LIMIT 1
+                """,
+                (
+                    self._owner_id,
+                    self._owner_id,
+                    self._owner_id,
+                    conversation_id,
+                    material_id,
+                ),
+            ).fetchone()
+            if row is None:
+                raise MaterialNotFoundError("指定个人资料不存在、已删除或未关联到当前会话。")
+            return self._row_to_material(row)
+
+    def get_cached_pages_for_conversation(
+        self,
+        conversation_id: str,
+        material_id: str,
+        start_page: int,
+        end_page: int,
+    ) -> tuple[MaterialRecord, dict[int, ParsedPage]]:
+        """只读读取当前会话已授权资料在指定物理页范围内的缓存页（绝不触发解析或 OCR）。"""
+        with self._read() as conn:
+            mat_row = conn.execute(
+                """
+                SELECT m.*
+                FROM conversation_materials cm
+                JOIN conversations c ON c.id = cm.conversation_id
+                JOIN personal_materials m ON m.id = cm.material_id
+                WHERE cm.owner_id = ? AND c.owner_id = ? AND m.owner_id = ?
+                  AND cm.conversation_id = ? AND cm.material_id = ?
+                  AND m.status = 'active'
+                LIMIT 1
+                """,
+                (
+                    self._owner_id,
+                    self._owner_id,
+                    self._owner_id,
+                    conversation_id,
+                    material_id,
+                ),
+            ).fetchone()
+            if mat_row is None:
+                raise MaterialNotFoundError("指定个人资料不存在、已删除或未关联到当前会话。")
+            mat = self._row_to_material(mat_row)
+            rows = conn.execute(
+                """
+                SELECT p.*
+                FROM personal_material_pages p
+                JOIN conversation_materials cm
+                  ON cm.material_id = p.material_id
+                 AND cm.owner_id = ?
+                 AND cm.conversation_id = ?
+                JOIN personal_materials m
+                  ON m.id = p.material_id
+                 AND m.owner_id = ?
+                 AND m.status = 'active'
+                WHERE p.material_id = ?
+                  AND p.page_no BETWEEN ? AND ?
+                ORDER BY p.page_no ASC
+                """,
+                (
+                    self._owner_id,
+                    conversation_id,
+                    self._owner_id,
+                    material_id,
+                    start_page,
+                    end_page,
+                ),
+            ).fetchall()
+            return mat, self._rows_to_cached_pages(rows)
+
+    def is_material_accessible_in_conversation(
+        self, *, conversation_id: str, material_id: str
+    ) -> tuple[bool, str | None, int | None]:
+        """校验资料当前是否仍归属本账号、处于 active 且关联于该会话。"""
+        with self._read() as conn:
+            row = conn.execute(
+                """
+                SELECT m.display_name, m.page_count
+                FROM conversation_materials cm
+                JOIN conversations c ON c.id = cm.conversation_id
+                JOIN personal_materials m ON m.id = cm.material_id
+                WHERE cm.owner_id = ? AND c.owner_id = ? AND m.owner_id = ?
+                  AND cm.conversation_id = ? AND cm.material_id = ?
+                  AND m.status = 'active'
+                LIMIT 1
+                """,
+                (
+                    self._owner_id,
+                    self._owner_id,
+                    self._owner_id,
+                    conversation_id,
+                    material_id,
+                ),
+            ).fetchone()
+            if row is None:
+                return False, None, None
+            return True, str(row["display_name"]), int(row["page_count"])
 
     def get_page_view(self, material_id: str, page_no: int) -> MaterialPageView | None:
         with self._read() as conn:

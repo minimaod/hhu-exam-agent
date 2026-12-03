@@ -140,6 +140,8 @@ TurnStage = Literal[
     "viewing_question",
     "composing_reply",
     "generating_material",
+    "searching_material",
+    "reading_material",
 ]
 
 ExerciseStatus = Literal["pending_answer", "submitted", "revealed"]
@@ -255,6 +257,29 @@ class WorkbenchSource(BaseModel):
         return f"复习工作台当前内容：{self.label}（原页：{pages}）"
 
 
+class RagCitation(BaseModel):
+    """R008 B：服务端核验并持久化的双源引用（私有讲义原页 / 已审核真题）。"""
+
+    id: str
+    source_type: Literal["material_page", "question"]
+    label: str
+    available: bool = True
+    unavailable_reason: str | None = None
+    # material_page 字段
+    material_id: str | None = None
+    material_title: str | None = None
+    page_no: int | None = None
+    text_source: Literal["pdf_text", "ocr"] | None = None
+    formula_warning: bool = False
+    # question 字段
+    question_id: str | None = None
+    build_id: str | None = None
+    content_sha256: str | None = None
+    paper_id: str | None = None
+    paper_title: str | None = None
+    number_label: str | None = None
+
+
 class Turn(BaseModel):
     """一轮已保存的会话输入；status、kind 与结果必须自洽。"""
 
@@ -272,6 +297,7 @@ class Turn(BaseModel):
     question_result_message: str | None = None
     question: QuestionCard | None = None
     composite_results: list[ActionResultItem] = Field(default_factory=list)
+    rag_citations: list[RagCitation] = Field(default_factory=list)
     assistant_message: str | None = None
     workbench_source: WorkbenchSource | None = None
     suggestions: list[SuggestionItem] = Field(default_factory=list)
@@ -414,6 +440,7 @@ class TurnResultEvent(BaseModel):
     question_result_message: str | None = None
     question: QuestionCard | None = None
     composite_results: list[ActionResultItem] = Field(default_factory=list)
+    rag_citations: list[RagCitation] = Field(default_factory=list)
     assistant_message: str | None = None
     suggestions: list[SuggestionItem] = Field(default_factory=list)
     exercise_id: str | None = None

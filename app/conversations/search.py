@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -15,12 +16,15 @@ from app.conversations.turn_types import (
     ExecuteTurn,
     _DynamicContext,
 )
-from app.papers.courses import normalize_course
+from app.papers.courses import detect_course, normalize_course
 from app.papers.locator import (
     PaperLocation,
     RANK_AMBIGUOUS,
+    RANK_NONE,
     RANK_UNIQUE,
     describe_location,
+    extract_location,
+    locate_papers,
     locate_papers_by_location,
     normalize_academic_year,
     paper_matches,
@@ -28,14 +32,93 @@ from app.papers.locator import (
 from app.querying.models import ResultEvent
 from app.question_bank.config import MAX_BROWSE_LIMIT, MAX_LIMIT
 from app.question_bank.models import QUESTION_TYPE_LABELS, SearchRequest
+from app.question_bank.tokenization import query_terms, question_topic_stopwords
 from app.questions.errors import QuestionError
 from app.questions.intent import SearchIntent
-from app.questions.models import QuestionSearchResult
+from app.questions.models import QuestionCard, QuestionSearchResult
 
 logger = logging.getLogger("app.conversations.service")
 
+# 把学生原话里独立的“2023年”规范为 locator.extract_location 可识别的“2023学年”，保留区间写法。
+_STANDALONE_YEAR_RE = re.compile(
+    r"(?<!\d)(?<!-)(?<!–)(?<!—)(?<!~)(?<!至)((?:19|20)\d{2})\s*年(?!\s*[-–—~至]\s*(?:19|20)\d{2})"
+)
+
+
+def _normalize_student_location_text(text: str) -> str:
+    return _STANDALONE_YEAR_RE.sub(r"\1学年", (text or "").strip())
+
 class SearchMixin:
     """搜索意图、范围、翻页和查询结果的组织。"""
+
+    def _extract_student_search_constraints(
+        self, text: str, ctx: _DynamicContext, fallback_course: str | None
+    ) -> dict[str, Any]:
+        """仅从学生本轮原话与服务端目录提取明确的课程、考试类型与试卷限定（绝不读讲义正文）。"""
+        raw = _normalize_student_location_text(text)
+        constraints: dict[str, Any] = {}
+        if not raw:
+            return constraints
+        detected_course = detect_course(raw)
+        if detected_course:
+            constraints["course"] = detected_course
+        loc = extract_location(raw)
+        if loc.exam_type_stated and loc.exam_type:
+            constraints["exam_type"] = loc.exam_type
+        if loc.explicit:
+            constraints["explicit_location"] = describe_location(loc)
+            papers_svc = getattr(self, "_papers", None)
+            lookup_course = detected_course or fallback_course or (
+                normalize_course(ctx.confirmed_course) if ctx.confirmed_course else None
+            )
+            if papers_svc is not None:
+                try:
+                    listed = papers_svc.list_papers(
+                        course=lookup_course, exam_type=loc.exam_type if loc.exam_type_stated else None
+                    )
+                    match = locate_papers(
+                        raw,
+                        listed.items,
+                        exam_type=loc.exam_type if loc.exam_type_stated else None,
+                    )
+                    if match.rank == RANK_UNIQUE and match.paper is not None:
+                        pid = str(getattr(match.paper, "id", "") or "")
+                        if pid:
+                            constraints["paper_id"] = pid
+                    elif match.rank == RANK_AMBIGUOUS:
+                        constraints["paper_ambiguous"] = True
+                        constraints["paper_candidates"] = list(match.titles[:5])
+                    elif match.rank == RANK_NONE:
+                        constraints["paper_not_found"] = True
+                except Exception:
+                    # 目录查询失败时标记为无法核对具体试卷，绝不用模型 paper_id 替代。
+                    constraints["paper_lookup_failed"] = True
+            else:
+                constraints["paper_lookup_failed"] = True
+        return constraints
+
+    @staticmethod
+    def _keep_cross_source_topic_matches(
+        intent: SearchIntent, cards: list[QuestionCard]
+    ) -> list[QuestionCard]:
+        """筛掉只共享题目指令、没有题面或考点依据的跨源候选。"""
+        if intent.paper_id and intent.number_label:
+            return cards
+        topic = " ".join((intent.query or "", *intent.knowledge_points)).strip()
+        if not topic:
+            return cards
+        stopwords = question_topic_stopwords()
+        wanted = set(query_terms(topic, stopwords))
+        if not wanted:
+            return []
+        matched: list[QuestionCard] = []
+        for card in cards:
+            text = " ".join(
+                (card.statement, *(kp.name for kp in card.knowledge_points), *(kp.slug for kp in card.knowledge_points))
+            )
+            if not wanted.isdisjoint(query_terms(text, stopwords)):
+                matched.append(card)
+        return matched
 
     async def _dynamic_search_questions(
         self,
@@ -47,6 +130,123 @@ class SearchMixin:
         name = "search_questions"
         emit("searching_questions", "正在检索历年真题题库")
         intent = self._intent_from_params(ctx, action)
+        is_cross_source_rewrite = False
+        if ctx.cross_source_rag:
+            if ctx.rag_search_constraints is None:
+                parsed = self._extract_student_search_constraints(
+                    prepared.input.text, ctx, intent.course
+                )
+                # 仅当学生原话未明确限定具体学年/学期/卷别时，才沿用模型显式传入的 paper_id；
+                # 若目录查不到/失败而学生有明确限定，绝不用模型 paper_id 替代。
+                if (
+                    intent.paper_id
+                    and not parsed.get("explicit_location")
+                    and not parsed.get("paper_id")
+                ):
+                    parsed["paper_id"] = intent.paper_id
+                ctx.rag_search_constraints = parsed
+            else:
+                is_cross_source_rewrite = True
+            locked = ctx.rag_search_constraints or {}
+            if locked.get("paper_lookup_failed"):
+                return self._action_result(
+                    prepared,
+                    ctx,
+                    ActionOutcome(
+                        name,
+                        "clarification",
+                        f"你明确限定了试卷范围（{locked.get('explicit_location', '')}），但当前无法核对到对应试卷目录，请确认试卷后再试，我不会静默扩大或改用其他试卷。",
+                        needs_user=True,
+                    ),
+                )
+            if locked.get("paper_ambiguous"):
+                cands = locked.get("paper_candidates") or []
+                cand_text = f"（候选：{'、'.join(cands)}）" if cands else ""
+                return self._action_result(
+                    prepared,
+                    ctx,
+                    ActionOutcome(
+                        name,
+                        "clarification",
+                        f"你指定的试卷条件（{locked.get('explicit_location', '')}）对应多份试卷{cand_text}，请先补充学期、卷别或具体卷名，我不会静默扩大范围。",
+                        needs_user=True,
+                    ),
+                )
+            if locked.get("paper_not_found"):
+                return self._action_result(
+                    prepared,
+                    ctx,
+                    ActionOutcome(
+                        name,
+                        "clarification",
+                        f"题库目录中没有找到符合“{locked.get('explicit_location', '')}”的试卷，请核对学年或学期，我不会静默扩大到其他试卷。",
+                        needs_user=True,
+                    ),
+                )
+            # 服务端锁定学生明确限定的课程、考试类型和试卷，禁止首搜或改写时无声放宽或篡改。
+            locked_course = locked.get("course")
+            if locked_course and intent.course and intent.course != locked_course:
+                return self._action_result(
+                    prepared,
+                    ctx,
+                    ActionOutcome(
+                        name,
+                        "failed",
+                        f"学生已明确限定课程为“{locked_course}”，不能切换为“{intent.course}”。",
+                        details={"rejected": True, "error_code": "CONSTRAINT_VIOLATION"},
+                        needs_user=False,
+                        error_code="CONSTRAINT_VIOLATION",
+                        executed=False,
+                    ),
+                )
+            if locked_course and not intent.course:
+                intent = replace(intent, course=locked_course)
+            locked_exam = locked.get("exam_type")
+            if locked_exam and intent.exam_type != locked_exam:
+                if is_cross_source_rewrite:
+                    return self._action_result(
+                        prepared,
+                        ctx,
+                        ActionOutcome(
+                            name,
+                            "failed",
+                            f"学生已明确限定考试类型为“{locked_exam}”，不能在改写补查中放宽或修改。",
+                            details={"rejected": True, "error_code": "CONSTRAINT_VIOLATION"},
+                            needs_user=False,
+                            error_code="CONSTRAINT_VIOLATION",
+                            executed=False,
+                        ),
+                    )
+                intent = replace(intent, exam_type=locked_exam)
+            locked_paper = locked.get("paper_id")
+            if locked_paper and intent.paper_id != locked_paper:
+                if is_cross_source_rewrite or (intent.paper_id is not None):
+                    return self._action_result(
+                        prepared,
+                        ctx,
+                        ActionOutcome(
+                            name,
+                            "failed",
+                            "学生已明确限定目标试卷，不能在检索或改写补查中放宽或更改试卷范围。",
+                            details={"rejected": True, "error_code": "CONSTRAINT_VIOLATION"},
+                            needs_user=False,
+                            error_code="CONSTRAINT_VIOLATION",
+                            executed=False,
+                        ),
+                    )
+                # 首搜模型省略了 paper_id 时，服务端收紧到学生明确限定的那份卷，绝不静默扩大！
+                intent = replace(intent, paper_id=locked_paper)
+            elif locked.get("explicit_location") and not intent.paper_id:
+                return self._action_result(
+                    prepared,
+                    ctx,
+                    ActionOutcome(
+                        name,
+                        "clarification",
+                        f"学生已明确限定试卷条件“{locked['explicit_location']}”，当前无法唯一核对到具体试卷，请补充试卷信息，我不会静默扩大范围。",
+                        needs_user=True,
+                    ),
+                )
         if not intent.course:
             return self._action_result(prepared, ctx, ActionOutcome(
                 name,
@@ -75,13 +275,22 @@ class SearchMixin:
         if intent.next_card:
             intent = replace(intent, limit=1)
             exclude = exclude or self._source_question_id(ctx)
+        if is_cross_source_rewrite:
+            ctx.rag_rewrite_count += 1
         result = await self._run_question_search(
             prepared, ctx, name, intent, emit,
             exclude_question_id=exclude,
         )
         if isinstance(result, ActionOutcome):
             return result
-        return self._question_search_outcome(prepared, ctx, name, intent, result)
+        return self._question_search_outcome(
+            prepared,
+            ctx,
+            name,
+            intent,
+            result,
+            is_cross_source_rewrite=is_cross_source_rewrite,
+        )
 
     async def _run_question_search(
         self,
@@ -180,9 +389,27 @@ class SearchMixin:
         name: str,
         intent: Any,
         result: QuestionSearchResult,
+        *,
+        is_cross_source_rewrite: bool = False,
     ) -> ActionOutcome:
         """把一次真实检索结果变成动作结果：公开总数、本次范围与下一步。"""
 
+        cross_source = ctx.cross_source_rag and name == "search_questions"
+        weak_recall = False
+        if cross_source and result.status == "ok" and result.cards:
+            cards = self._keep_cross_source_topic_matches(intent, result.cards)
+            if len(cards) != len(result.cards):
+                weak_recall = not cards
+                result = result.model_copy(
+                    update={
+                        "cards": cards,
+                        "status": "no_match" if weak_recall else "ok",
+                        "message": "返回的候选题缺少与讲义考点相关的依据。" if weak_recall else result.message,
+                        "returned": len(cards),
+                        "total": None,
+                        "next_offset": None if weak_recall else result.next_offset,
+                    }
+                )
         shown = self._shown_ids(ctx)
         ctx.question_results = list(result.cards)
         # Do not echo an already-revealed previous selection into a fresh search.
@@ -220,10 +447,41 @@ class SearchMixin:
                 needs_user=False,
             ))
         if result.status != "ok":
+            # 跨源路径中，最新一次查题无结果时清空过期弱召回引用源，避免引用指向已覆盖掉的旧卡。
+            if cross_source:
+                ctx.verified_question_cards = []
+                can_rewrite = (not is_cross_source_rewrite) and ctx.rag_rewrite_count == 0
+                msg = (
+                    f"{result.message or '未检索到匹配真题。'}"
+                    + (
+                        "（可基于已读讲义原文改写考点关键词补查一次，但须保留学生限定的课程、考试类型与试卷。）"
+                        if can_rewrite
+                        else "（已完成补查仍无匹配，请结合已读讲义如实说明。）"
+                    )
+                )
+                return self._action_result(
+                    prepared,
+                    ctx,
+                    ActionOutcome(
+                        name,
+                        "success",
+                        msg,
+                        {
+                            "status": result.status,
+                            "count": 0,
+                            "recall_signal": "weak" if weak_recall else "zero",
+                            "rag_rewrite_allowed": can_rewrite,
+                            "rag_rewrite_count": ctx.rag_rewrite_count,
+                        },
+                        needs_user=False,
+                    ),
+                )
             return self._action_result(prepared, ctx, ActionOutcome(
                 name, "clarification", result.message, needs_user=True
             ))
         paper_id, paper_title = self._result_paper(result) if intent.paper_id else (None, None)
+        # 跨源路径不把模型可能抄录讲义正文的 query 持久化进 question_context。
+        persisted_query = None if ctx.cross_source_rag else intent.query
         if intent.paper_id:
             # 只有本轮真的锁定了某份试卷才记成“当前试卷”。跨卷相关度检索可能
             # 命中不同试卷的题，不能随手把其中一张记成学生选中的卷。
@@ -239,14 +497,14 @@ class SearchMixin:
                 # 记下这一页的大小：“继续”沿用同一页宽，而不是改成整卷。
                 "limit": intent.limit,
                 "request_id": prepared.request_id,
-                "query": intent.query,
+                "query": persisted_query,
             }
         else:
             # 没有锁定试卷的相关度检索也要留下检索条件，供“换一道”继承。
             ctx.question_context = {
                 "paper_id": None,
                 "paper_title": None,
-                "query": intent.query,
+                "query": persisted_query,
                 "question_type": intent.question_type,
                 "number_label": intent.number_label,
                 "total": result.total,
@@ -274,13 +532,24 @@ class SearchMixin:
             ctx.question_selection = selection
             ctx.question_card = self.questions.card_for_selection(selection, selected=True)
             selected = True
-        range_text = self._range_text(result, intent)
+        range_text = self._range_text(result, intent, redact_query=ctx.cross_source_rag)
         if selected:
             message = f"已找到并选中第 {result.cards[0].number_label} 题，可以直接在下方卡片作答。"
         elif intent.number_label is not None and intent.question_type is None and len(result.cards) > 1:
             message = ctx.question_result_message or result.message
         else:
             message = range_text
+        # R008 B：以本轮最终保留在 ctx.question_results 中的有效已审核真题（须具备 build_id 与 content_sha256）
+        # 作为引用源，确保每条 available 真题引用都与页面真实渲染的真题卡版本/锚点一致。
+        ctx.verified_question_cards = [
+            card
+            for card in result.cards
+            if getattr(getattr(card, "review", None), "approved", False)
+            and not getattr(getattr(card, "review", None), "stale", False)
+            and bool(getattr(card, "build_id", ""))
+            and bool(getattr(card, "content_sha256", ""))
+        ]
+
         details: dict[str, Any] = {
             "status": result.status,
             "count": len(result.cards),
@@ -301,6 +570,12 @@ class SearchMixin:
                 for card in list(result.cards)[:10]
             ],
         }
+        if cross_source:
+            details.update(
+                recall_signal="strong",
+                rag_rewrite_allowed=False,
+                rag_rewrite_count=ctx.rag_rewrite_count,
+            )
         return self._action_result(prepared, ctx, ActionOutcome(
             name,
             "success",
@@ -362,7 +637,13 @@ class SearchMixin:
             return result.paper_id, result.paper_title
         return None, None
 
-    def _range_text(self, result: QuestionSearchResult, intent: Any) -> str:
+    def _range_text(
+        self,
+        result: QuestionSearchResult,
+        intent: Any,
+        *,
+        redact_query: bool = False,
+    ) -> str:
         """“共 N 道，本次第 a–b 道，还有多少没显示”。"""
 
         kinds = QUESTION_TYPE_LABELS
@@ -373,6 +654,11 @@ class SearchMixin:
         total = result.total if result.total is not None else len(result.cards)
         if intent.query:
             scope = f"《{paper_title or intent.paper_id}》" if intent.paper_id else f"{intent.course or '当前课程'}题库"
+            if redact_query:
+                return (
+                    f"在{scope}中按讲义考点查找{kind or '真题'}，本次展示 {len(result.cards)} 道。"
+                    "这是按相关性选出的题目，不表示已经列出所有相关题。"
+                )
             return (
                 f"在{scope}中按“{intent.query}”查找{kind or '真题'}，本次展示 {len(result.cards)} 道。"
                 "这是按相关性选出的题目，不表示已经列出所有相关题。"

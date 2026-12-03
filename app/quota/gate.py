@@ -118,6 +118,44 @@ class UsageGate:
     # ------------------------------------------------------------------
     # 模型请求
     # ------------------------------------------------------------------
+    def has_model_budget(
+        self,
+        owner_id: str,
+        *,
+        billing_source: str = "platform",
+        min_remaining: int = 2,
+    ) -> bool:
+        """只读检查剩余模型请求额度是否满足最低余量（用于压缩前为主回答预留额度）。"""
+
+        if owner_id == self._unlimited_owner_id:
+            return True
+        now = self._now()
+        day = beijing_day(now).isoformat()
+        connection = self._open()
+        try:
+            if billing_source == "personal":
+                personal_used = self._count(
+                    connection,
+                    "owner_id = ? AND usage_date = ? AND billing_source = 'personal'",
+                    (owner_id, day),
+                )
+                return (self._limits.personal_model_requests - personal_used) >= min_remaining
+            user_limit = self._user_limit(connection, owner_id, day)
+            user_used = self._count(
+                connection,
+                "owner_id = ? AND usage_date = ? AND billing_source = 'platform'",
+                (owner_id, day),
+            )
+            if (user_limit - user_used) < min_remaining:
+                return False
+            site_used = self._site_count(connection, day)
+            return (self._limits.site_requests - site_used) >= min_remaining
+        except sqlite3.Error:
+            # 额度库异常时保守跳过压缩，把后续判定交给主请求路径。
+            return False
+        finally:
+            connection.close()
+
     def ensure_available(
         self, owner_id: str, *, billing_source: str = "platform"
     ) -> None:

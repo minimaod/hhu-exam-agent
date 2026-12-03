@@ -37,6 +37,8 @@ READ_ONLY_ACTIONS = frozenset(
         "list_shown_questions",
         "view_learning_summary",
         "list_conversation_materials",
+        "search_material_pages",
+        "read_material_pages",
     }
 )
 
