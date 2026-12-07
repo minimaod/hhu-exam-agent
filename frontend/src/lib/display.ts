@@ -283,7 +283,10 @@ type LessonContent = {
   error_analysis: string | null;
 };
 
-export function explanationBody(lesson: LessonContent): string {
+export function explanationBody(lesson: LessonContent, options?: { neutralFeedback?: boolean; stepsOnly?: boolean }): string {
+  if (options?.stepsOnly) {
+    return "作答已保存，本题暂未过关。";
+  }
   const sections: string[] = [];
   if (lesson.knowledge_points.length) {
     sections.push("## 知识点\n\n" + lesson.knowledge_points.map(
@@ -291,7 +294,7 @@ export function explanationBody(lesson: LessonContent): string {
     ).join("\n"));
   }
   if (lesson.error_analysis) {
-    sections.push("## 你解法中的具体问题\n\n" + lesson.error_analysis);
+    sections.push((options?.neutralFeedback ? "## 作答评价\n\n" : "## 你解法中的具体问题\n\n") + lesson.error_analysis);
   }
   if (lesson.steps.length) {
     sections.push("## 解题步骤\n\n" + lesson.steps.map(

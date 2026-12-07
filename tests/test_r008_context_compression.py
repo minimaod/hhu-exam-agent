@@ -501,8 +501,8 @@ def test_v15_migration_restart_source_invalidation_and_cascade_delete(tmp_path: 
     schema.initialize_database(db_path)
     conn = schema._open(db_path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
-        assert schema._is_compatible_v16(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 18
+        assert schema._is_compatible_v18(conn)
     finally:
         conn.close()
 

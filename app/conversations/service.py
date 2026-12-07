@@ -646,6 +646,407 @@ class ConversationService(
             ],
         )
 
+    def _prepare_question_turn(
+        self,
+        conversation_id: str,
+        data: TurnInput,
+        canonical: str,
+        active: ProblemRecord | None,
+    ) -> ExecuteTurn:
+        """准备绑定到题目版本的真题轮次，并核验学生上传的过程图。"""
+
+        from app.questions.errors import QuestionBankUnavailableError
+
+        kind = data.kind
+        assert kind in _QUESTION_KINDS
+        if not data.question_id or not data.question_source_turn:
+            raise TurnInvalidError("缺少题目或查题轮次标识。")
+        if kind != "explain_question" and (data.attachments or data.student_answer_text or data.solution_text):
+            raise TurnInvalidError("只有真题作答可以携带答案或解题过程。")
+        if any(role != "solution" for _, role in data.attachments):
+            raise TurnInvalidError("真题作答只接受过程图片。")
+        if data.source.type != "none":
+            raise TurnInvalidError("真题轮次不能另外指定题目来源。")
+        if data.problem_id is not None or data.start_new:
+            raise TurnInvalidError("真题轮次不能携带题目引用或新题标记。")
+        if kind == "explain_question":
+            self._require_tutor()
+        if not self.questions.ready:
+            raise QuestionBankUnavailableError("题目库暂时不可用，请稍后重试。")
+        card = self._resolve_question_card(
+            conversation_id, data.question_source_turn, data.question_id
+        )
+        if card.question_type == "choice":
+            if data.attachments:
+                raise TurnInvalidError("请选择或填写这道选择题的答案。")
+            if data.student_answer_text and card.options and data.student_answer_text not in {option.label for option in card.options}:
+                raise TurnInvalidError("请选择这道选择题实际提供的选项。")
+        self._validate_attachments(conversation_id, data, kind)
+        turn = self._repository.start_turn(
+            conversation_id,
+            data.request_id,
+            data.text,
+            kind=kind,
+            input_json=canonical,
+            attachments=data.attachments,
+            lease_token=self._current_lease_token,
+        )
+        return ExecuteTurn(
+            conversation_id=conversation_id,
+            request_id=data.request_id,
+            turn=turn,
+            input=data,
+            operation=kind,
+            problem=active,
+        )
+
+    def _study_plan_service(self, conversation_id: str | None = None) -> Any | None:
+        owner_id = getattr(self._repository, "_owner_id", None)
+        db_path = getattr(self._repository, "db_path", None)
+        if not owner_id and conversation_id:
+            conv = self._repository.get_conversation(conversation_id)
+            if conv is not None:
+                owner_id = getattr(conv, "owner_id", None)
+        if not owner_id or db_path is None:
+            return None
+        from app.study_plans.service import StudyPlanService
+
+        return StudyPlanService(
+            db_path,
+            owner_id=str(owner_id),
+            question_runtime=self.questions,
+            papers=getattr(self, "_papers", None),
+        )
+
+    def resume_plan_exercise_in_conversation(
+        self,
+        *,
+        conversation_id: str,
+        exercise_id: str,
+        course: str,
+        plan_id: str,
+        item_id: str,
+        knowledge_point: str,
+        source_kind: str,
+    ) -> tuple[str, Any] | None:
+        """恢复冲刺单元绑定的讲义题/生成变式，并在当前会话激活。"""
+
+        ex = self._repository.get_exercise(exercise_id)
+        if ex is None:
+            return None
+        # 归属强校验：仅恢复本账号会话里的练习
+        owner_id = getattr(self._repository, "_owner_id", None)
+        conv = self._repository.get_conversation(ex.conversation_id)
+        if conv is None or (owner_id and getattr(conv, "owner_id", owner_id) != owner_id):
+            return None
+        ex_view = self._build_exercise_view(ex)
+        # 若就在原会话，通过 upsert_context 激活并返回原轮次（避免重复写轮次）
+        if ex.conversation_id == conversation_id:
+            self._repository.upsert_context(conversation_id, active_exercise_id=ex.id)
+            turns = self._repository.list_turns(conversation_id)
+            for t in reversed(turns):
+                if t.exercise is not None and t.exercise.id == ex.id:
+                    return t.request_id, ex_view
+            return str(uuid.uuid4()), ex_view
+
+        # 跨会话续做：exercises 强绑定于 conversation_id，在新会话内创建镜像练习以承接真实作答与评价，
+        # 同时继承原练习的答案揭示状态防洗白，并带回此前作答摘录。
+        from app.conversations.repository import NewProblem
+
+        prior_ans = (
+            (ex.current_attempt.student_answer_text if ex.current_attempt else None)
+            or ex.student_answer_text
+            or ""
+        ).strip()
+        prior_note = (
+            f"\n\n已同步你此前在本题提交的作答记录：「{prior_ans[:120]}」，可继续订正或重新作答。"
+            if prior_ans
+            else ""
+        )
+        turn_request_id = str(uuid.uuid4())
+        label = "讲义验证题" if source_kind == "material_question" else "生成变式题"
+        with self._repository.action_write():
+            problem = self._repository.create_problem_version(
+                conversation_id=conversation_id,
+                problem=NewProblem(
+                    statement_text=ex.statement_text,
+                    status="explained",
+                    clarity="clear",
+                    unclear_points=[],
+                    uncertainties=[],
+                    source=Source(type="student_text", text=label),
+                    student_answer_text=None,
+                    solution_text=None,
+                    explanation=None,
+                ),
+                attachments=[],
+            )
+            mirrored = self._repository.create_exercise(
+                id=str(uuid.uuid4()),
+                conversation_id=conversation_id,
+                problem_id=problem.id,
+                root_problem_id=problem.root_problem_id,
+                statement_text=ex.statement_text,
+                reference_solution_text=ex.reference_solution_text,
+                knowledge_point=ex.knowledge_point,
+            )
+            if ex.revealed_solution_at is not None or ex.answered_after_revealed:
+                mirrored = self._repository.reveal_exercise_solution(
+                    mirrored.id, conversation_id=conversation_id
+                )
+            mirrored_view = self._build_exercise_view(
+                mirrored,
+                allow_solution=bool(mirrored.revealed_solution_at),
+            )
+            self._repository.start_turn(
+                conversation_id,
+                turn_request_id,
+                f"继续冲刺单元：{knowledge_point}",
+                kind="exercise",
+                input_json=json.dumps(
+                    {
+                        "plan_id": plan_id,
+                        "item_id": item_id,
+                        "resumed_from_exercise_id": ex.id,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            self._repository.complete_dynamic_turn(
+                conversation_id=conversation_id,
+                request_id=turn_request_id,
+                kind="exercise",
+                exercise=mirrored_view,
+                assistant_message=(
+                    f"已从《{course}》冲刺计划恢复单元「{knowledge_point}」的{label}，请继续作答。{prior_note}"
+                ),
+                problem_id=problem.id,
+                exercise_id=mirrored.id,
+            )
+        return turn_request_id, mirrored_view
+
+    async def open_plan_variant_exercise_in_conversation(
+        self,
+        *,
+        conversation_id: str,
+        course: str,
+        plan_id: str,
+        item_id: str,
+        knowledge_point: str,
+        source_kind: str,
+        source_label: str,
+        source_excerpt: str | None = None,
+        avoid_question_keys: tuple[str, ...] = (),
+        avoid_statements: tuple[str, ...] = (),
+        reason: str | None = None,
+    ) -> tuple[str, Any] | None:
+        """为无未做真题的冲刺单元生成明确标注来源的变式练习（跨会话+账号历史纯题面去重）。"""
+
+        if self._make_exercise_agent is None:
+            return None
+        import inspect
+        from app.tutoring.exercise_dedup import (
+            MAX_GENERATION_ATTEMPTS,
+            is_duplicate_statement,
+        )
+
+        def _strip_source_tag(stmt: str) -> str:
+            text = (stmt or "").strip()
+            if text.startswith("【") and "\n" in text:
+                first, rest = text.split("\n", 1)
+                if first.endswith("】"):
+                    return rest.strip()
+            return text
+
+        agent = self._make_exercise_agent()
+        raw_recent = self._repository.list_recent_exercise_statements(
+            conversation_id, limit=8
+        )
+        clean_recent: list[str] = []
+        seen_clean: set[str] = set()
+        for raw_s in (*avoid_statements, *raw_recent):
+            stripped = _strip_source_tag(raw_s)
+            if stripped and stripped not in seen_clean:
+                seen_clean.add(stripped)
+                clean_recent.append(stripped)
+        avoid_list: list[str] = []
+
+        generated = None
+        raw_stmt = ""
+        ref_sol = ""
+        for _attempt_idx in range(MAX_GENERATION_ATTEMPTS):
+            if hasattr(agent, "generate_exercise"):
+                sig = inspect.signature(agent.generate_exercise)
+                params = sig.parameters
+                accepts_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                kwargs: dict[str, Any] = {
+                    "course": course,
+                    "topic": knowledge_point,
+                    "knowledge_points": knowledge_point,
+                    "recent_statements": clean_recent,
+                    "avoid_statements": list(avoid_list),
+                }
+                if source_excerpt and (accepts_kw or "source_excerpt" in params):
+                    kwargs["source_excerpt"] = source_excerpt
+                if source_label and (accepts_kw or "source_label" in params):
+                    kwargs["source_label"] = source_label
+                cand = await agent.generate_exercise(**kwargs)
+            else:
+                return None
+
+            cand_stmt = _strip_source_tag(str(getattr(cand, "statement", "") or ""))
+            cand_sol = str(getattr(cand, "reference_solution", "") or "").strip()
+            if not cand_stmt:
+                continue
+            # 题面不得直接复制/泄露参考解答
+            if cand_sol and len(cand_sol) >= 12 and cand_sol in cand_stmt:
+                avoid_list.append(cand_stmt)
+                continue
+            # 复用 exercise_dedup 按纯题面去重，禁止仅靠不同 exercise_id 或标题前缀冒充不同题
+            if is_duplicate_statement(cand_stmt, clean_recent + avoid_list):
+                avoid_list.append(cand_stmt)
+                continue
+            generated = cand
+            raw_stmt = cand_stmt
+            ref_sol = cand_sol or "略"
+            break
+
+        if generated is None or not raw_stmt:
+            return None
+
+        tagged_stmt = f"【{source_label}】\n{raw_stmt}"
+        kp_name = str(getattr(generated, "knowledge_point", "") or knowledge_point).strip()
+
+        from app.conversations.repository import NewProblem
+
+        turn_request_id = str(uuid.uuid4())
+        with self._repository.action_write():
+            problem = self._repository.create_problem_version(
+                conversation_id=conversation_id,
+                problem=NewProblem(
+                    statement_text=tagged_stmt,
+                    status="explained",
+                    clarity="clear",
+                    unclear_points=[],
+                    uncertainties=[],
+                    source=Source(type="student_text", text=source_label),
+                    student_answer_text=None,
+                    solution_text=None,
+                    explanation=None,
+                ),
+                attachments=[],
+            )
+            ex = self._repository.create_exercise(
+                id=str(uuid.uuid4()),
+                conversation_id=conversation_id,
+                problem_id=problem.id,
+                root_problem_id=problem.root_problem_id,
+                statement_text=tagged_stmt,
+                reference_solution_text=ref_sol,
+                knowledge_point=kp_name,
+            )
+            ex_view = self._build_exercise_view(ex)
+            self._repository.start_turn(
+                conversation_id,
+                turn_request_id,
+                f"换题独立验证：{knowledge_point}",
+                kind="exercise",
+                input_json=json.dumps(
+                    {
+                        "plan_id": plan_id,
+                        "item_id": item_id,
+                        "source_kind": source_kind,
+                        "source_label": source_label,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            self._repository.complete_dynamic_turn(
+                conversation_id=conversation_id,
+                request_id=turn_request_id,
+                kind="exercise",
+                exercise=ex_view,
+                assistant_message=(
+                    f"已为《{course}》冲刺单元「{knowledge_point}」生成【{source_label}】，请独立作答以验证过关。"
+                ),
+                problem_id=problem.id,
+                exercise_id=ex.id,
+            )
+        return turn_request_id, ex_view
+
+    def open_plan_question_in_conversation(
+        self,
+        *,
+        conversation_id: str,
+        card: Any,
+        course: str,
+        plan_id: str,
+        item_id: str,
+        knowledge_point: str,
+        resumed: bool = False,
+        prior_attempt_text: str | None = None,
+    ) -> tuple[str, Any]:
+        """将冲刺计划单元绑定的真题打开到当前会话（同会话复用已有选中，跨会话追加回执轮次）。"""
+
+        reusable = self._repository.find_reusable_question_selection(
+            conversation_id,
+            question_id=card.question_id,
+            build_id=card.build_id,
+            content_sha256=card.content_sha256,
+        )
+        if reusable is not None:
+            activated = self._repository.create_question_selection(
+                conversation_id=conversation_id,
+                request_id=reusable.request_id,
+                source_request_id=reusable.source_request_id,
+                card=card.model_copy(
+                    update={"source_request_id": reusable.source_request_id, "selected": True}
+                ),
+                build_id=card.build_id,
+                source_version=self.questions.source_version or "",
+                activate=True,
+            )
+            return reusable.source_request_id or reusable.request_id, activated
+
+        from app.conversations.repository import NewProblem
+
+        turn_request_id = str(uuid.uuid4())
+        action_word = "继续" if resumed else "开始"
+        prior_note = (
+            f"\n\n已同步你此前在本题提交的作答记录：「{prior_attempt_text}」，你可以继续核对或重新作答。"
+            if prior_attempt_text
+            else ""
+        )
+        assistant_msg = (
+            f"已从《{course}》冲刺计划{action_word}单元「{knowledge_point}」，"
+            f"为你打开第 {card.number_label} 题（可在下方真题卡直接作答或请求讲解）。{prior_note}"
+        )
+        self._repository.append_completed_plan_question_turn(
+            conversation_id,
+            request_id=turn_request_id,
+            query=f"{action_word}冲刺单元：{knowledge_point}",
+            assistant_message=assistant_msg,
+            card=card,
+            course=course,
+            plan_id=plan_id,
+            item_id=item_id,
+            knowledge_point=knowledge_point,
+        )
+        selection = self._repository.create_question_selection(
+            conversation_id=conversation_id,
+            request_id=turn_request_id,
+            source_request_id=turn_request_id,
+            card=card.model_copy(
+                update={"source_request_id": turn_request_id, "selected": True}
+            ),
+            build_id=card.build_id,
+            source_version=self.questions.source_version or "",
+            activate=True,
+        )
+        return turn_request_id, selection
+
     def delete_conversation(self, conversation_id: str) -> None:
         from app.images import delete_attachment
 

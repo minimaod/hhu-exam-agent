@@ -139,6 +139,23 @@ class ProblemUnderstanding(BaseModel):
         return self
 
 
+class AttemptDiagnosis(BaseModel):
+    """针对学生提交作答与关键过程的结构化诊断（供服务端结合门禁核验）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: Literal[
+        "concept_confusion",
+        "calculation_error",
+        "insufficient_steps",
+        "independent_pass",
+    ] | None = None
+    is_correct: bool | None = None
+    needs_supplement: bool = False
+    concept_conflict: str | None = Field(default=None, max_length=600)
+    first_error_step: str | None = Field(default=None, max_length=600)
+
+
 class Explanation(BaseModel):
     """一次讲解的结构化内容。"""
 
@@ -149,6 +166,7 @@ class Explanation(BaseModel):
     final_answer: str = Field(min_length=1, max_length=1600)
     error_analysis: str | None = Field(default=None, max_length=2400)
     uncertainties: list[str] = Field(default_factory=list, max_length=8)
+    diagnosis: AttemptDiagnosis | None = None
 
     @field_validator("error_analysis")
     @classmethod

@@ -693,6 +693,282 @@ class QuestionBankService:
             paper_count=len(self._repository.papers_by_course(canonical)),
         )
 
+    def course_exam_profile(
+        self,
+        course: str,
+        *,
+        exam_type: str | None = None,
+    ) -> dict[str, Any]:
+        """R009 A：基于已审核且内容哈希匹配的真题统计课程考情画像。"""
+
+        canonical = normalize_course(course)
+        if canonical is None:
+            raise QuestionBankRequestError("course", "课程不能为空")
+        if exam_type is not None and exam_type not in ("midterm", "final", "other"):
+            raise QuestionBankRequestError("exam_type", "考试类型仅支持 midterm、final 或 other")
+
+        cap = self.capability(canonical)
+        exam_label = {"midterm": "期中卷", "final": "期末卷", "other": "试卷"}.get(
+            exam_type or "", "试卷"
+        )
+        base: dict[str, Any] = {
+            "course": canonical,
+            "exam_type": exam_type,
+            "bank_status": cap.status,
+            "build_id": cap.build_id,
+            "source_version": cap.source_version,
+            "catalog_paper_count": int(self._catalog_counts.get(canonical, 0)),
+            "paper_count": 0,
+            "question_count": 0,
+            "known_years": [],
+            "missing_year_paper_count": 0,
+            "question_type_distribution": {},
+            "verified_kp_question_count": 0,
+            "verified_kp_coverage_ratio": 0.0,
+            "low_kp_coverage": False,
+            "knowledge_points": [],
+            "message": cap.reason or "",
+        }
+        if cap.status == "unknown":
+            base["message"] = f"未登记课程「{canonical}」，暂无法读取考情。"
+            return base
+        if cap.status == "catalog_only":
+            base["message"] = (
+                f"{canonical} 当前仅有 {base['catalog_paper_count']} 份试卷目录，"
+                "尚无可用真题库；可结合已关联讲义、有效学习记忆或自报重点制定冲刺计划。"
+            )
+            return base
+        if cap.status == "unreviewed":
+            base["message"] = (
+                f"{canonical} 题库已有 {cap.searchable_count} 道可检索题，但尚无通过审核且内容版本匹配的真题。"
+            )
+            return base
+        if cap.status != "ready" or self._repository is None:
+            base["bank_status"] = "unavailable"
+            base["message"] = cap.reason or "题目库暂时不可用，无法读取考情。"
+            return base
+
+        raw_rows, kps_by_qid = self._repository.course_exam_profile_rows(
+            canonical, exam_type=exam_type
+        )
+        # 严格过滤：必须在审核通过集合 self._approved 内，且当前 content_sha256 与构建哈希一致。
+        approved_rows: list[dict[str, Any]] = []
+        seen_qids: set[str] = set()
+        for row in raw_rows:
+            qid = str(row["question_id"])
+            if qid in seen_qids:
+                continue
+            if qid not in self._approved:
+                continue
+            if self._content_hashes.get(qid) != str(row.get("content_sha256") or ""):
+                continue
+            seen_qids.add(qid)
+            approved_rows.append(row)
+
+        if not approved_rows:
+            if exam_type is not None:
+                base["bank_status"] = "no_samples_for_exam_type"
+                base["message"] = (
+                    f"{canonical} 已审核题库中暂无{exam_label}样本；"
+                    "可改为不限考试类型，或结合讲义与自报重点制定计划。"
+                )
+            else:
+                base["bank_status"] = "unreviewed"
+                base["message"] = f"{canonical} 当前没有通过审核且内容哈希匹配的可用真题。"
+            return base
+
+        paper_years: dict[str, str | None] = {}
+        type_dist: dict[str, int] = {}
+        kp_papers: dict[str, set[str]] = {}
+        kp_questions: dict[str, set[str]] = {}
+        kp_names: dict[str, str] = {}
+        verified_kp_qids: set[str] = set()
+
+        for row in approved_rows:
+            qid = str(row["question_id"])
+            pid = str(row["paper_id"])
+            year_raw = str(row.get("academic_year") or "").strip()
+            year_val = year_raw if year_raw and year_raw.lower() not in ("unknown", "none", "null") else None
+            if pid not in paper_years:
+                paper_years[pid] = year_val
+            qtype = str(row.get("question_type") or "other")
+            type_dist[qtype] = type_dist.get(qtype, 0) + 1
+
+            # 同一题的重复知识点标签按 (kp_slug, qid) 和 (kp_slug, pid) 分别去重。
+            for kp in kps_by_qid.get(qid, []):
+                if kp.get("status") != "verified":
+                    continue
+                slug = str(kp["slug"])
+                name = str(kp["name"])
+                verified_kp_qids.add(qid)
+                kp_names[slug] = name
+                kp_papers.setdefault(slug, set()).add(pid)
+                kp_questions.setdefault(slug, set()).add(qid)
+
+        paper_count = len(paper_years)
+        question_count = len(approved_rows)
+        known_years = sorted({y for y in paper_years.values() if y is not None})
+        missing_year_papers = sum(1 for y in paper_years.values() if y is None)
+        verified_count = len(verified_kp_qids)
+        coverage_ratio = round(verified_count / question_count, 4) if question_count else 0.0
+
+        kp_items = []
+        for slug, qset in kp_questions.items():
+            pset = kp_papers.get(slug, set())
+            kp_items.append(
+                {
+                    "slug": slug,
+                    "name": kp_names[slug],
+                    "paper_count": len(pset),
+                    "question_count": len(qset),
+                    "statement": f"在收录的 {paper_count} 份{exam_label}中出现 {len(pset)} 份（{len(qset)} 题）",
+                }
+            )
+        kp_items.sort(key=lambda item: (-item["paper_count"], -item["question_count"], item["slug"]))
+
+        base.update(
+            {
+                "bank_status": "ready",
+                "paper_count": paper_count,
+                "question_count": question_count,
+                "known_years": known_years,
+                "missing_year_paper_count": missing_year_papers,
+                "question_type_distribution": dict(
+                    sorted(type_dist.items(), key=lambda pair: (-pair[1], pair[0]))
+                ),
+                "verified_kp_question_count": verified_count,
+                "verified_kp_coverage_ratio": coverage_ratio,
+                "low_kp_coverage": coverage_ratio < 0.5,
+                "knowledge_points": kp_items,
+                "message": (
+                    f"{canonical}已审核题库覆盖 {paper_count} 份{exam_label}、共 {question_count} 题"
+                    + (
+                        f"（已验证知识点标签覆盖 {verified_count}/{question_count} 题）"
+                        if verified_count < question_count
+                        else ""
+                    )
+                    + "。"
+                ),
+            }
+        )
+        return base
+
+    def pick_plan_question_summary(
+        self,
+        course: str,
+        *,
+        kp_slug: str | None = None,
+        knowledge_point: str | None = None,
+        exam_type: str | None = None,
+        exclude_question_ids: Iterable[str] = (),
+    ) -> tuple[str, QuestionSummary | None, str, bool]:
+        """R009 A：稳定规则选题，返回 (status, summary, message, reused_attempted)。"""
+
+        canonical = normalize_course(course)
+        if canonical is None:
+            return "invalid_course", None, "课程名不能为空。", False
+        cap = self.capability(canonical)
+        if cap.status == "catalog_only":
+            return (
+                "catalog_only",
+                None,
+                f"{canonical} 当前仅有试卷目录，没有可用真题库；可结合讲义或自报重点继续复习本单元。",
+                False,
+            )
+        if cap.status == "unreviewed":
+            return (
+                "unreviewed",
+                None,
+                f"{canonical} 题库暂无已审核题目；可先下载原卷或结合讲义复习本单元。",
+                False,
+            )
+        if cap.status != "ready" or self._repository is None:
+            return (
+                "bank_unavailable",
+                None,
+                cap.reason or "题目库暂时不可用，请稍后重试。",
+                False,
+            )
+
+        excluded = {str(item) for item in exclude_question_ids if item}
+        raw_rows, kps_by_qid = self._repository.course_exam_profile_rows(
+            canonical, exam_type=exam_type
+        )
+        if not raw_rows and exam_type is not None:
+            exam_label = {"midterm": "期中卷", "final": "期末卷", "other": "其他类型试卷"}.get(
+                exam_type, exam_type
+            )
+            return (
+                "no_samples_for_exam_type",
+                None,
+                f"{canonical} 题库中暂无{exam_label}样本，未自动替换为其他考试类型；可结合讲义或自报重点复习，或调整计划考试类型。",
+                False,
+            )
+
+        target_kp = (knowledge_point or "").strip().lower()
+        matched_ids: list[str] = []
+        for row in raw_rows:
+            qid = str(row["question_id"])
+            if qid not in self._approved:
+                continue
+            if self._content_hashes.get(qid) != str(row.get("content_sha256") or ""):
+                continue
+            kps = kps_by_qid.get(qid, [])
+            if kp_slug:
+                if not any(kp.get("slug") == kp_slug and kp.get("status") == "verified" for kp in kps):
+                    continue
+            elif target_kp:
+                if not any(
+                    kp.get("status") == "verified"
+                    and (
+                        target_kp in str(kp.get("name") or "").lower()
+                        or str(kp.get("name") or "").lower() in target_kp
+                    )
+                    for kp in kps
+                ):
+                    continue
+            matched_ids.append(qid)
+
+        if not matched_ids:
+            return (
+                "no_approved_question",
+                None,
+                f"题库中暂未找到与「{knowledge_point or kp_slug or canonical}」匹配的已审核真题，可结合讲义或自报重点复习本单元。",
+                False,
+            )
+
+        fresh_ids = [qid for qid in matched_ids if qid not in excluded]
+        reused_attempted = False
+        chosen_id = fresh_ids[0] if fresh_ids else matched_ids[0]
+        if not fresh_ids:
+            reused_attempted = True
+
+        records = self._repository.fetch_summaries([chosen_id])
+        record = records.get(chosen_id)
+        if record is None:
+            return (
+                "bank_unavailable",
+                None,
+                "题目详情读取失败，请稍后重试。",
+                False,
+            )
+        return "ok", self._summary(record), "", reused_attempted
+
+    def summary_by_question_id(self, question_id: str) -> QuestionSummary | None:
+        """按 question_id 核验审核与哈希后读取公开摘要（供跨会话恢复同题）。"""
+
+        if self._repository is None:
+            return None
+        if question_id not in self._approved:
+            return None
+        records = self._repository.fetch_summaries([question_id])
+        record = records.get(question_id)
+        if record is None:
+            return None
+        if self._content_hashes.get(question_id) != str(record.get("content_sha256") or ""):
+            return None
+        return self._summary(record)
+
     def status(self) -> BankStatus:
         if self._repository is None:
             return BankStatus(

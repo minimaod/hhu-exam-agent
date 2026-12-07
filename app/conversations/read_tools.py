@@ -39,6 +39,7 @@ READ_ONLY_ACTIONS = frozenset(
         "list_conversation_materials",
         "search_material_pages",
         "read_material_pages",
+        "get_course_exam_profile",
     }
 )
 
@@ -96,10 +97,33 @@ class ReadToolMixin:
         turns = self._repository.list_turns(ctx.conversation_id)
         selection = self._visible_selection(ctx)
         paper_state = self._repository.find_paper_state(ctx.conversation_id)
+        context_row = self._repository.get_context(ctx.conversation_id)
+        plan_ctx: dict[str, Any] | None = None
+        try:
+            sp_svc = self._study_plan_service()
+            if sp_svc is not None:
+                plan_ctx = sp_svc.build_workspace_plan_context(
+                    conversation_id=ctx.conversation_id,
+                    course_hint=(
+                        getattr(context_row, "confirmed_course", None)
+                        if context_row is not None
+                        else None
+                    ),
+                    active_question_id=(
+                        selection.question_id if selection is not None else None
+                    ),
+                    active_exercise_id=(
+                        getattr(ctx.active_exercise, "id", None)
+                        if ctx.active_exercise is not None
+                        else None
+                    ),
+                )
+        except Exception:
+            plan_ctx = None
         ctx.workspace = build_workspace(
             conversation_id=ctx.conversation_id,
             turns=turns,
-            context_row=self._repository.get_context(ctx.conversation_id),
+            context_row=context_row,
             selection=selection,
             selection_card=ctx.question_card if selection is not None else None,
             problem=ctx.active_problem,
@@ -108,6 +132,7 @@ class ReadToolMixin:
             located=self._repository.find_question_context(ctx.conversation_id)
             if paper_state is None
             else None,
+            study_plan=plan_ctx,
         )
         ctx.ref_table = build_ref_table(
             ctx.conversation_id,
@@ -430,3 +455,58 @@ class ReadToolMixin:
         except QuestionError as exc:
             return None, exc.code, exc.message
         return card, None, None
+
+    # ------------------------------------------------------------------
+    # R009 A：只读课程考情画像
+    # ------------------------------------------------------------------
+    def _get_course_exam_profile_outcome(
+        self, prepared: ExecuteTurn, action: ActionPlan, ctx: _DynamicContext
+    ) -> ActionOutcome:
+        course = str(action.parameters.get("course") or "").strip()
+        exam_type = action.parameters.get("exam_type")
+        if not course:
+            return self._read_failure(
+                prepared,
+                ctx,
+                "get_course_exam_profile",
+                "MISSING_COURSE",
+                "请先说明要查询哪门课程的考情。",
+                details={},
+            )
+        profile = self.questions.course_exam_profile(course, exam_type=exam_type)
+        bank_status = str(profile.get("bank_status") or "unavailable")
+        if bank_status == "unavailable":
+            return self._read_failure(
+                prepared,
+                ctx,
+                "get_course_exam_profile",
+                "BANK_UNAVAILABLE",
+                str(profile.get("message") or "题目库暂时不可用，请稍后重试。"),
+                details={"course": profile.get("course") or course, "bank_status": bank_status},
+                retryable=True,
+            )
+        details = {
+            "course": profile.get("course") or course,
+            "exam_type": profile.get("exam_type"),
+            "bank_status": bank_status,
+            "build_id": profile.get("build_id"),
+            "paper_count": profile.get("paper_count", 0),
+            "question_count": profile.get("question_count", 0),
+            "known_years": profile.get("known_years", []),
+            "missing_year_paper_count": profile.get("missing_year_paper_count", 0),
+            "question_type_distribution": profile.get("question_type_distribution", {}),
+            "verified_kp_coverage_ratio": profile.get("verified_kp_coverage_ratio", 0.0),
+            "low_kp_coverage": bool(profile.get("low_kp_coverage", False)),
+            "knowledge_points": list(profile.get("knowledge_points") or [])[:15],
+            "exam_profile": profile,
+        }
+        return self._action_result(
+            prepared,
+            ctx,
+            ActionOutcome(
+                "get_course_exam_profile",
+                "success",
+                str(profile.get("message") or "已读取课程考情画像。"),
+                details,
+            ),
+        )

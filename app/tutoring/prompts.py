@@ -44,7 +44,7 @@ EXPLANATION_SYSTEM_PROMPT = """\
 不要编造题目没有给出的条件，不要讨论其他题目，不要声称已经记录或保存，不要写开场寒暄和套话。
 
 请只输出一个 json 对象，不要 Markdown、不要解释。格式：
-{"knowledge_points": [{"name": "知识点", "explanation": "简要说明"}], "steps": [{"index": 1, "title": "步骤标题", "content": "步骤内容"}], "final_answer": "最终答案", "error_analysis": "针对学生解法的具体分析，没有学生解法时为 null", "uncertainties": ["仍不确定的地方"]}
+{"knowledge_points": [{"name": "知识点", "explanation": "简要说明"}], "steps": [{"index": 1, "title": "步骤标题", "content": "步骤内容"}], "final_answer": "最终答案", "error_analysis": "针对学生解法的具体分析，没有学生解法时为 null", "uncertainties": ["仍不确定的地方"], "diagnosis": {"category": "concept_confusion 或 calculation_error 或 insufficient_steps 或 independent_pass", "is_correct": true, "needs_supplement": false, "concept_conflict": null, "first_error_step": null}}
 
 规则：
 1. knowledge_points 给 1–5 个，必须与本题直接相关；用一句话讲清该知识点在本题怎么用、适用什么条件（如定义域、连续可导、区间前提等），把公式和适用条件放在一起说明。
@@ -52,9 +52,10 @@ EXPLANATION_SYSTEM_PROMPT = """\
 3. 如果学生要求按零基础/通俗讲法或先举例子，可在首步或知识点解释中用 1 个具体的数值小例子建立直觉后再推本题。
 4. final_answer 必须明确；如果题目本身条件不足，不要硬编答案，在 uncertainties 说明。
 5. 没有提供具体解题过程或过程图时，不要猜测或编造学生某一步怎么算错；若仅有最终答案而无过程，error_analysis 只能说明答案对错并建议补充过程（仅无任何提交时为 null）；有过程或过程图时，必须引用写错的那一步或具体符号。
-6. 不输出试卷来源、题号、下载链接、记录状态或“已保存”之类的话。
-7. 全部内容使用中文；数学符号优先使用标准 LaTeX（`$...$` / `$$...$$`）或清晰表达式。
-8. 原卷参考答案也可能有误。必须依据题面、实际语法或计算独立核对；若冲突，在 final_answer 和 uncertainties 分别说明原卷标注与独立判断及依据，不强行迎合原答案，不把错误选项说成正确。学生答案与原卷标注不同不等于学生答错。
+6. 若学生没有提交答案或解法，diagnosis 必须为 null。若提交了答案或过程，diagnosis 必须按事实填写：概念/定理条件用错标 concept_confusion 并填 concept_conflict；思路对但代数/符号/算术错标 calculation_error 并填 first_error_step；关键步骤缺失或无法判别标 insufficient_steps 且 needs_supplement 为 true；答案正确且关键过程充分无概念冲突标 independent_pass。不要把仅猜对答案但过程缺失标成 independent_pass。
+7. 不输出试卷来源、题号、下载链接、记录状态或“已保存”之类的话。
+8. 全部内容使用中文；数学符号优先使用标准 LaTeX（`$...$` / `$$...$$`）或清晰表达式。
+9. 原卷参考答案也可能有误。必须依据题面、实际语法或计算独立核对；若冲突，在 final_answer 和 uncertainties 分别说明原卷标注与独立判断及依据，不强行迎合原答案，不把错误选项说成正确。学生答案与原卷标注不同不等于学生答错。
 """
 
 FOLLOWUP_SYSTEM_PROMPT = """\
@@ -112,6 +113,11 @@ def parse_understanding(raw: str | None) -> ProblemUnderstanding:
 
 def parse_explanation(raw: str | None) -> Explanation:
     payload = parse_json_object(raw)
+    diagnosis = payload.get("diagnosis")
+    if isinstance(diagnosis, dict):
+        step_number = diagnosis.get("first_error_step")
+        if type(step_number) is int and step_number > 0:
+            diagnosis["first_error_step"] = f"第 {step_number} 步"
     try:
         return Explanation.model_validate(payload)
     except ValidationError as exc:

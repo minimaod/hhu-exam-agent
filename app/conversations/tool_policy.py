@@ -20,6 +20,7 @@ ToolGroup = Literal[
     "exercise_flow",
     "memory_flow",
     "material_flow",
+    "study_plan_flow",
 ]
 
 
@@ -59,6 +60,9 @@ TOOL_CAPABILITIES: tuple[ToolCapability, ...] = (
     ToolCapability("solve_uploaded_exam", "material_flow", False, "依赖当前会话已关联 PDF 资料或本轮发现资料"),
     ToolCapability("search_material_pages", "material_flow", False, "依赖当前会话已关联 PDF 资料或本轮发现资料：只读检索已缓存页"),
     ToolCapability("read_material_pages", "material_flow", False, "依赖当前会话已关联 PDF 资料或本轮发现资料：只读精读最多 3 个缓存页"),
+    ToolCapability("get_course_exam_profile", "study_plan_flow", True, "始终开放：只读查询课程真实考情画像"),
+    ToolCapability("propose_study_plan", "study_plan_flow", True, "始终开放：仅在学生明确要求制定/调整/重排冲刺计划时生成待确认提案卡"),
+    ToolCapability("start_verification_question", "study_plan_flow", True, "始终开放：在冲刺计划单元内纠偏后换一道不同题独立验证"),
 )
 
 CAPABILITIES_BY_NAME: dict[str, ToolCapability] = {

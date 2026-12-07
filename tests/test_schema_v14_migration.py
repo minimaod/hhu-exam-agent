@@ -33,7 +33,7 @@ def test_fresh_database_includes_trace_and_pending_tables(tmp_path: Path) -> Non
     conn = schema._open(db_path)
     try:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
-        assert schema._is_compatible_v16(conn)
+        assert schema._is_compatible_v18(conn)
     finally:
         conn.close()
 
@@ -58,7 +58,7 @@ def test_v13_backup_migrate_to_current_version_and_restore_drill(tmp_path: Path)
     # 核对新表可写且受外键与 CHECK 约束保护
     conn = schema._open(db_path)
     try:
-        assert schema._is_compatible_v16(conn)
+        assert schema._is_compatible_v18(conn)
         conn.execute(
             """
             INSERT INTO turn_traces (

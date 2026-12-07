@@ -403,10 +403,10 @@ class TurnInputRulesMixin:
         elif kind in _QUESTION_KINDS:
             if not data.question_id or not data.question_source_turn:
                 raise TurnInvalidError("使用真题轮次时必须指定题目和查题轮次。")
-            if data.attachments or data.solution_text or (
-                data.student_answer_text and kind != "explain_question"
-            ):
-                raise TurnInvalidError("仅真题讲解可以携带所选答案；不支持附件或解题过程。")
+            if kind != "explain_question" and (data.attachments or data.student_answer_text or data.solution_text):
+                raise TurnInvalidError("只有真题作答可以携带答案或解题过程。")
+            if any(role != "solution" for _, role in data.attachments):
+                raise TurnInvalidError("真题作答只接受过程图片。")
             if data.source.type != "none":
                 raise TurnInvalidError("真题轮次不能另外指定题目来源。")
             if data.problem_id is not None or data.start_new:

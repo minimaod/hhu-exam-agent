@@ -27,6 +27,7 @@ from app.api.mistakes import router as mistakes_router
 from app.api.model_settings import router as model_settings_router
 from app.api.papers import router as papers_router
 from app.api.query import router as query_router
+from app.api.study_plans import router as study_plans_router
 from app.api.usage import router as usage_router
 from app.auth.dependencies import require_admin, require_user
 from app.auth.service import AuthService, AuthSettings
@@ -98,6 +99,12 @@ from app.conversations.service import build_store_state
 from app.papers.errors import CatalogUnavailableError, PaperUnavailableError
 from app.questions.errors import QuestionError
 from app.questions.runtime import build_question_runtime
+from app.study_plans.errors import (
+    StudyPlanConflictError,
+    StudyPlanInvalidError,
+    StudyPlanNotFoundError,
+    StudyPlanStorageError,
+)
 
 
 @asynccontextmanager
@@ -241,6 +248,9 @@ app.include_router(
 )
 app.include_router(
     contributions_router, prefix="/api", dependencies=[Depends(require_user)]
+)
+app.include_router(
+    study_plans_router, prefix="/api", dependencies=[Depends(require_user)]
 )
 app.include_router(
     admin_router, prefix="/api", dependencies=[Depends(require_admin)]
@@ -627,5 +637,37 @@ async def handle_contribution_timeout(
 async def handle_contribution_storage(
     request: Request,
     exc: ContributionStorageError,
+) -> JSONResponse:
+    return _detail_response(503, str(exc))
+
+
+@app.exception_handler(StudyPlanNotFoundError)
+async def handle_study_plan_not_found(
+    request: Request,
+    exc: StudyPlanNotFoundError,
+) -> JSONResponse:
+    return _detail_response(404, str(exc))
+
+
+@app.exception_handler(StudyPlanConflictError)
+async def handle_study_plan_conflict(
+    request: Request,
+    exc: StudyPlanConflictError,
+) -> JSONResponse:
+    return _detail_response(409, str(exc))
+
+
+@app.exception_handler(StudyPlanInvalidError)
+async def handle_study_plan_invalid(
+    request: Request,
+    exc: StudyPlanInvalidError,
+) -> JSONResponse:
+    return _detail_response(422, str(exc))
+
+
+@app.exception_handler(StudyPlanStorageError)
+async def handle_study_plan_storage(
+    request: Request,
+    exc: StudyPlanStorageError,
 ) -> JSONResponse:
     return _detail_response(503, str(exc))

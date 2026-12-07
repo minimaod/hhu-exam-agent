@@ -44,6 +44,9 @@ EXPECTED_ACTIONS = {
     "solve_uploaded_exam": "solve_uploaded_exam",
     "search_material_pages": "search_material_pages",
     "read_material_pages": "read_material_pages",
+    "get_course_exam_profile": "get_course_exam_profile",
+    "propose_study_plan": "propose_study_plan",
+    "start_verification_question": "start_verification_question",
 }
 
 
@@ -61,10 +64,10 @@ def test_note_and_followup_target_are_typed_and_validated():
 def test_tool_count_and_one_to_one_action_mapping() -> None:
     """工具集合固定为 26 个（含 F009 记忆 3 个 + F010 只读 4 个 + F019 资料 3 个 + R008 B 资料检索精读 2 个），且与内部动作一一对应。"""
 
-    assert len(TOOL_SPECS) == 26
+    assert len(TOOL_SPECS) == 29
     assert {spec.name for spec in TOOL_SPECS} == set(EXPECTED_ACTIONS)
     assert {spec.action for spec in TOOL_SPECS} == set(EXPECTED_ACTIONS.values())
-    assert len({spec.action for spec in TOOL_SPECS}) == 26
+    assert len({spec.action for spec in TOOL_SPECS}) == 29
     for spec in TOOL_SPECS:
         assert spec.description.strip(), spec.name
         assert spec.args_model.model_json_schema()["type"] == "object"
@@ -74,7 +77,7 @@ def test_openai_schema_is_flat_and_declares_all_parameters() -> None:
     """工具定义可直接交给 bind_tools；参数模型字段与描述全部出现在 schema 中。"""
 
     payload = openai_tools()
-    assert len(payload) == 26
+    assert len(payload) == 29
     for item in payload:
         assert item["type"] == "function"
         function = item["function"]
@@ -191,7 +194,7 @@ def test_public_details_whitelist_blocks_answer_material() -> None:
 
 def test_tool_lookup_table_matches_specs() -> None:
     assert set(TOOLS_BY_NAME) == {spec.name for spec in TOOL_SPECS}
-    assert len(TOOLS_BY_NAME) == 26
+    assert len(TOOLS_BY_NAME) == 29
     assert TOOLS_BY_NAME["query_papers"].action == "query_papers"
     assert TOOLS_BY_NAME["search_material_pages"].action == "search_material_pages"
     assert TOOLS_BY_NAME["read_material_pages"].action == "read_material_pages"

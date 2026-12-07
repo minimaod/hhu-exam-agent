@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from app.study_plans.models import MAX_DAILY_MINUTES
 from app.conversations.protocol import ActionPlan
 from app.question_bank.models import QUESTION_TYPES, QuestionType
 
@@ -53,6 +54,10 @@ ToolName = Literal[
     # R008 B：私有讲义缓存检索与精读。
     "search_material_pages",
     "read_material_pages",
+    # R009 A/B：课程考情画像、冲刺计划提案与换题独立验证。
+    "get_course_exam_profile",
+    "propose_study_plan",
+    "start_verification_question",
 ]
 
 ExamType = Literal["midterm", "final", "other"]
@@ -156,6 +161,25 @@ _PUBLIC_DETAIL_KEYS = frozenset(
         "recall_signal",
         "rag_rewrite_allowed",
         "rag_rewrite_count",
+        # R009 A：考情画像与冲刺计划提案公开摘要（不含答案正文与私有讲义原文）。
+        "exam_profile",
+        "plan_id",
+        "plan_item_id",
+        "pending_action_id",
+        "target_date",
+        "days_remaining",
+        "daily_minutes",
+        "scheduled_minutes",
+        "total_budget_minutes",
+        "plan_items",
+        "deferred_items",
+        "basis_summary",
+        "known_years",
+        "missing_year_paper_count",
+        "question_type_distribution",
+        "verified_kp_coverage_ratio",
+        "low_kp_coverage",
+        "knowledge_points",
     }
 )
 
@@ -424,6 +448,34 @@ class ReadMaterialPagesArgs(_Strict):
             if page_no < 1:
                 raise ValueError("页码必须为正整数。")
         return self
+
+
+class GetCourseExamProfileArgs(_Strict):
+    course: str = Field(min_length=1, max_length=40)
+    exam_type: ExamType | None = None
+
+
+class ProposeStudyPlanArgs(_Strict):
+    course: str = Field(min_length=1, max_length=40)
+    target_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    days_until_exam: int | None = Field(default=None, ge=0)
+    daily_minutes: int = Field(strict=True, ge=1, le=MAX_DAILY_MINUTES)
+    exam_type: ExamType | None = None
+    must_cover: list[str] | None = Field(default=None, max_length=12)
+    mode: Literal["create", "update", "replan"] = "create"
+    reason: str | None = Field(default=None, max_length=160)
+
+    @model_validator(mode="after")
+    def _require_date_or_days(self) -> "ProposeStudyPlanArgs":
+        if self.mode == "create" and self.target_date is None and self.days_until_exam is None:
+            raise ValueError("新建计划必须提供 target_date（YYYY-MM-DD）或 days_until_exam。")
+        return self
+
+
+class StartVerificationQuestionArgs(_Strict):
+    plan_id: str | None = Field(default=None, max_length=80)
+    item_id: str | None = Field(default=None, max_length=80)
+    reason: str | None = Field(default=None, max_length=160)
 
 
 @dataclass(frozen=True)
@@ -1172,6 +1224,94 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             required=("page_numbers",),
         ),
     ),
+    ToolSpec(
+        name="get_course_exam_profile",
+        action="get_course_exam_profile",
+        description=(
+            "只读查询指定课程的真实考情画像（复用课程归一、审核状态与内容版本校验）："
+            "返回题库状态、构建版本、覆盖试卷数、已知学年范围、缺失学年卷数、题型分布、"
+            "以及已验证知识点的出现卷数与题数。禁止凭空编造考频。"
+        ),
+        args_model=GetCourseExamProfileArgs,
+        schema=_object(
+            {
+                "course": {"type": "string", "description": "课程名，如 高等数学、Python、线代"},
+                "exam_type": {
+                    "type": ["string", "null"],
+                    "enum": ["midterm", "final", "other", None],
+                    "description": "可选：按期中/期末/其他筛选考情；未指定时留空",
+                },
+            },
+            required=("course",),
+        ),
+    ),
+    ToolSpec(
+        name="propose_study_plan",
+        action="propose_study_plan",
+        description=(
+            "仅当学生明确提出制定或调整考试复习/冲刺计划（给出考试日期或剩余天数、每日可用时间或重点）时调用。"
+            "生成一份可编辑的冲刺计划待确认卡片交由学生确认，绝不直接写入或覆盖计划。"
+            "非计划请求（如普通查卷、查题、讲题）禁止调用本工具。"
+        ),
+        args_model=ProposeStudyPlanArgs,
+        schema=_object(
+            {
+                "course": {"type": "string", "description": "课程名"},
+                "target_date": {
+                    "type": ["string", "null"],
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "description": "目标考试日期（YYYY-MM-DD，北京时间）；与 days_until_exam 二选一或同时提供",
+                },
+                "days_until_exam": {
+                    "type": ["integer", "null"],
+                    "minimum": 0,
+                    "description": "距离考试的天数（如“还有 7 天”填 7），服务端按北京时间换算具体日期",
+                },
+                "daily_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_DAILY_MINUTES,
+                    "description": "每日可用学习分钟数（如“每天 2 小时”填 120）",
+                },
+                "exam_type": {
+                    "type": ["string", "null"],
+                    "enum": ["midterm", "final", "other", None],
+                },
+                "must_cover": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                    "maxItems": 12,
+                    "description": "学生明确指定的必复习考点或章节列表",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["create", "update", "replan"],
+                    "description": "create=新建或替换同课计划，update/replan=调整或重排现有活跃计划的剩余安排",
+                },
+                "reason": {
+                    "type": ["string", "null"],
+                    "description": "可选：触发重排或调整的原因（如时间变化、连续卡点）",
+                },
+            },
+            required=("course", "daily_minutes"),
+        ),
+    ),
+    ToolSpec(
+        name="start_verification_question",
+        action="start_verification_question",
+        description=(
+            "为当前冲刺计划单元换一道不同题进行独立验证（优先未做真题，其次关联讲义题或生成变式，禁止回退刚失败题）。"
+            "仅在学生处于冲刺计划单元中、纠偏后或需要独立验证过关时调用。"
+        ),
+        args_model=StartVerificationQuestionArgs,
+        schema=_object(
+            {
+                "plan_id": {"type": ["string", "null"], "description": "可选：计划 ID；留空按当前会话绑定定位"},
+                "item_id": {"type": ["string", "null"], "description": "可选：单元 ID；留空按当前会话绑定定位"},
+                "reason": {"type": ["string", "null"], "description": "可选：换题原因"},
+            },
+        ),
+    ),
 )
 
 
@@ -1352,4 +1492,7 @@ def tool_label(tool: str | None) -> str:
         "solve_uploaded_exam": "解答上传试卷",
         "search_material_pages": "检索讲义缓存页",
         "read_material_pages": "精读讲义原页",
+        "get_course_exam_profile": "查询课程考情画像",
+        "propose_study_plan": "生成冲刺计划提案",
+        "start_verification_question": "换一道不同题验证",
     }.get(tool, tool)

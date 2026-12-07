@@ -21,6 +21,7 @@ export type PdfUploadStatus = {
 
 type TurnComposerProps = {
   value: string;
+  compact?: boolean;
   notices?: ReactNode;
   pdfUploadStatus?: PdfUploadStatus | null;
   onRetryPdfUpload?: () => void;
@@ -53,6 +54,7 @@ type TurnComposerProps = {
 
 export default function TurnComposer({
   value,
+  compact = false,
   notices,
   pdfUploadStatus = null,
   onRetryPdfUpload,
@@ -160,6 +162,22 @@ export default function TurnComposer({
 
   const composingRef = useRef(false);
   const textRef = useRef<HTMLTextAreaElement>(null);
+  const expandButtonRef = useRef<HTMLButtonElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const focusAfterExpand = useRef(false);
+  const collapsed = compact && !expanded && mode === "auto" && !uploadingPdf && !pdfUploadStatus;
+
+  useEffect(() => {
+    if (!compact) setExpanded(false);
+  }, [compact]);
+
+  useLayoutEffect(() => {
+    if (!collapsed && focusAfterExpand.current) {
+      focusAfterExpand.current = false;
+      textRef.current?.focus({ preventScroll: true });
+    }
+  }, [collapsed]);
+
   useLayoutEffect(() => {
     const element = textRef.current;
     if (!element) return;
@@ -173,12 +191,13 @@ export default function TurnComposer({
     resize();
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
-  }, [value]);
+  }, [collapsed, value]);
   const canSend = !running && !disabled && !quotaBlocked && (value.trim().length > 0 || files.length > 0);
 
   function submitDraft() {
     if (!canSend) return;
     onSubmit();
+    if (compact) setExpanded(false);
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -254,6 +273,7 @@ export default function TurnComposer({
       )}
 
       <form
+        hidden={collapsed}
         onSubmit={(event) => {
           event.preventDefault();
           submitDraft();
@@ -417,6 +437,13 @@ export default function TurnComposer({
                     : <span className="composer-key-hint">Enter 发送 · Shift+Enter 换行</span>}
           </span>
           <div className="composer-actions">
+            {compact && expanded && mode === "auto" && !uploadingPdf && !pdfUploadStatus && (
+              <button type="button" className="quiet-button" onClick={() => {
+                setAddMenuOpen(false);
+                setExpanded(false);
+                requestAnimationFrame(() => expandButtonRef.current?.focus({ preventScroll: true }));
+              }}>收起</button>
+            )}
             {canCancel && (
               <button
                 type="button"
@@ -436,6 +463,17 @@ export default function TurnComposer({
           </div>
         </div>
       </form>
+      {collapsed && (
+        <div className="composer-compact-row">
+          <button ref={expandButtonRef} type="button" disabled={quotaBlocked} onClick={() => {
+            focusAfterExpand.current = true;
+            setExpanded(true);
+          }}>
+            {value.trim() || files.length ? "继续编辑追问" : "有问题随时追问…"}
+          </button>
+          {canCancel && <button type="button" className="quiet-button" onClick={onCancel}>停止</button>}
+        </div>
+      )}
     </div>
   );
 }

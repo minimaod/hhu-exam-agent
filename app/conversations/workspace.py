@@ -210,6 +210,7 @@ def build_workspace(
     exercise: Any | None,
     paper_state: dict[str, Any] | None,
     located: dict[str, Any] | None,
+    study_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """派生一份公开工作区；``paper_state`` 优先于更早的成功定位。"""
 
@@ -328,6 +329,7 @@ def build_workspace(
         "shown": shown,
         "shown_count": len(shown),
         "exercise": exercise_info,
+        "study_plan": study_plan,
         "problem": (
             {
                 "problem_id": getattr(problem, "id", None),

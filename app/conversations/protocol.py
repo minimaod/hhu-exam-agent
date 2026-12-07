@@ -45,6 +45,10 @@ ActionType = Literal[
     # R008 B：个人讲义缓存只读检索与精读。
     "search_material_pages",
     "read_material_pages",
+    # R009 A/B：课程考情画像、冲刺计划提案与换题独立验证。
+    "get_course_exam_profile",
+    "propose_study_plan",
+    "start_verification_question",
 ]
 
 ActionStatus = Literal["success", "failed", "clarification"]

@@ -5,8 +5,10 @@ from contextlib import suppress
 import inspect
 import logging
 import re
+import unicodedata
 import uuid
 from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 from app import images
@@ -39,6 +41,7 @@ from app.questions.models import (
     QuestionSelection,
 )
 from app.tutoring.models import (
+    AttemptDiagnosis,
     Explanation,
     FollowupResult,
     KnowledgePoint,
@@ -511,13 +514,12 @@ class ExplainMixin:
     ) -> tuple[TutoringResult, ProblemRecord, QuestionCard]:
         """用真实题目材料讲解，并把题目绑定为当前原题。"""
 
-        if self._make_tutor is None:
-            raise TutoringUnavailableError(
-                self._tutoring_error or "辅导模型尚未配置。"
-            )
         material = await asyncio.to_thread(self.questions.material, selection)
         card = material.card or self.questions.card_for_selection(selection)
         effective_answer = (student_answer or prepared.input.student_answer_text or "").strip() or None
+        effective_solution = (prepared.input.solution_text or "").strip() or None
+        solution_links = list(prepared.input.attachments) if prepared.input.kind == "explain_question" else []
+        has_process = bool(effective_solution or solution_links)
         if (
             effective_answer
             and card.question_type == "choice"
@@ -525,17 +527,98 @@ class ExplainMixin:
             and effective_answer not in {option.label for option in card.options}
         ):
             raise TurnInvalidError("请选择这道选择题实际提供的选项。")
-        tutor = self._make_tutor()
-        explain_kwargs: dict[str, Any] = {
-            "statement": material.text,
-            "statement_images": material.images,
-            "solution_images": [],
-            "student_answer": effective_answer,
-            "solution_text": None,
-        }
-        if focus and "focus" in inspect.signature(tutor.explain).parameters:
-            explain_kwargs["focus"] = str(focus)
-        explanation = await tutor.explain(**explain_kwargs)
+        # 冻结本次提交前的时点与已揭示状态（防止后续 reveal_question_answer 反向污染）
+        submission_iso = datetime.now(timezone.utc).isoformat()
+        prior_revealed = bool(selection.answer_revealed_at)
+        has_student_submission = bool(effective_answer or has_process)
+        sp_svc = self._study_plan_service(prepared.conversation_id)
+        choice_feedback = None
+        choice_gate_reason = None
+        if (
+            effective_answer and card.question_type == "choice" and card.options
+            and card.review.approved and not card.review.stale
+            and sp_svc is not None
+            and sp_svc.repository.find_active_item_for_question(
+                selection.question_id, build_id=selection.build_id,
+                content_sha256=selection.content_sha256, conversation_id=prepared.conversation_id,
+            )
+        ):
+            # A published, versioned option key can grade a choice without interpreting the student's steps.
+            bundle = material.evidence
+            reference = bundle.answer_detail if bundle is not None and bundle.status == "ok" else None
+            official_option = None
+            if reference is not None and reference.state == "original":
+                raw = unicodedata.normalize("NFKC", reference.text or "").strip()
+                match = re.fullmatch(r"(?:(?:参考答案|答案)\s*:\s*)?([A-Za-z])\s*[.。]?", raw)
+                labels = {option.label.upper(): option.label for option in card.options}
+                if match and len(labels) == len(card.options):
+                    official_option = labels.get(match.group(1).upper())
+                    reference_label = labels.get(unicodedata.normalize("NFKC", reference.label or "").strip().upper())
+                    if reference_label and reference_label != official_option:
+                        official_option = None
+            correct = effective_answer == official_option if official_option is not None else None
+            if correct is None:
+                choice_feedback = "暂时无法核对这道题的参考答案。你的作答已保存。"
+                choice_gate_reason = "choice_unverified"
+            elif correct:
+                choice_feedback = "所选选项正确。"
+            else:
+                choice_feedback = "所选选项不正确。"
+                choice_gate_reason = "choice_incorrect"
+            explanation = Explanation(
+                knowledge_points=[KnowledgePoint(name="选项核对", explanation=choice_feedback)],
+                steps=[Step(index=1, title="选项核对", content=choice_feedback)],
+                final_answer=choice_feedback,
+                error_analysis=choice_feedback,
+                diagnosis=AttemptDiagnosis(
+                    category="independent_pass" if correct else "insufficient_steps",
+                    is_correct=correct, needs_supplement=False,
+                ),
+            )
+        else:
+            try:
+                if self._make_tutor is None:
+                    raise TutoringUnavailableError(self._tutoring_error or "辅导模型尚未配置。")
+                tutor = self._make_tutor()
+                solution_images = load_images(
+                    self._attachments_by_ids(prepared.conversation_id, solution_links),
+                    root=self._attachments_root, roles={"solution"},
+                ) if solution_links else []
+                explain_kwargs: dict[str, Any] = {
+                    "statement": material.text,
+                    "statement_images": material.images,
+                    "solution_images": solution_images,
+                    "student_answer": effective_answer,
+                    "solution_text": effective_solution,
+                }
+                photo_focus = (
+                    f"末尾 {len(solution_images)} 张图片是学生的手写作答。请只评价其中可辨认的内容，"
+                    "图片模糊或步骤缺失时标记证据不足，勿用题面或原卷解答推定学生已经完成。"
+                    if solution_images else ""
+                )
+                if (focus or photo_focus) and "focus" in inspect.signature(tutor.explain).parameters:
+                    explain_kwargs["focus"] = "\n".join(part for part in (str(focus or ""), photo_focus) if part)
+                explanation = await tutor.explain(**explain_kwargs)
+            except Exception:
+                if has_student_submission and sp_svc is not None:
+                    with suppress(Exception):
+                        sp_svc.record_plan_attempt_and_diagnose(
+                            conversation_id=prepared.conversation_id,
+                            turn_request_id=prepared.request_id,
+                            source_kind="real_question",
+                            question_key=selection.question_id,
+                            before_iso=submission_iso,
+                            question_id=selection.question_id,
+                            build_id=selection.build_id,
+                            content_sha256=selection.content_sha256,
+                            answered_after_revealed=prior_revealed,
+                            raw_diagnosis="evaluation_failed",
+                            is_correct=None,
+                            needs_supplement=False,
+                            evaluation_failed=True,
+                            detail={"error": "tutor_explain_failed"},
+                        )
+                raise
         links = self._import_question_images(
             prepared.conversation_id, material.images
         )
@@ -551,7 +634,33 @@ class ExplainMixin:
         )
         if existing_problem is not None and existing_problem.conversation_id != prepared.conversation_id:
             existing_problem = None
+        hold_answer = choice_feedback is not None
         with self._repository.action_write():
+            tx_conn = self._repository._action_connection.get()
+            diag = explanation.diagnosis
+            needs_steps = (
+                diag is None or diag.category is None or diag.is_correct is None or diag.needs_supplement
+                or diag.category == "insufficient_steps"
+                or (card.question_type in ("solve", "proof", "code") and not has_process
+                    and diag.is_correct is not False)
+            )
+            if (not hold_answer and has_student_submission and needs_steps and sp_svc is not None
+                    and sp_svc.repository.find_active_item_for_question(
+                        selection.question_id, build_id=selection.build_id,
+                        content_sha256=selection.content_sha256,
+                        conversation_id=prepared.conversation_id, conn=tx_conn,
+                    )):
+                hold_answer = True
+                # 反馈、历史和后续追问共用这份安全内容，不能只在卡片上折叠模型给出的解答。
+                explanation = Explanation(
+                    knowledge_points=[KnowledgePoint(name="作答过程", explanation="需要关键步骤才能评价。")],
+                    steps=[Step(index=1, title="补充关键步骤", content="请上传写有关键变形或中间计算的过程照片。")],
+                    final_answer="待补充步骤后核对",
+                    diagnosis=AttemptDiagnosis(
+                        category="insufficient_steps", is_correct=diag.is_correct if diag else None,
+                        needs_supplement=True,
+                    ),
+                )
             saved = self._repository.create_problem_version(
                 conversation_id=prepared.conversation_id,
                 problem=NewProblem(
@@ -562,7 +671,7 @@ class ExplainMixin:
                     uncertainties=[],
                     source=source,
                     student_answer_text=effective_answer,
-                    solution_text=None,
+                    solution_text=effective_solution,
                     explanation=explanation,
                     root_problem_id=(
                         existing_problem.root_problem_id
@@ -575,24 +684,77 @@ class ExplainMixin:
                         else None
                     ),
                 ),
-                attachments=links,
+                attachments=[*links, *solution_links],
             )
             self._repository.bind_question_problem(selection.id, saved.id)
             self._repository.activate_question_selection(prepared.conversation_id, selection.id)
-            self._repository.reveal_question_answer(
-                prepared.conversation_id,
-                selection.question_id,
-                source="explain",
-                selection_id=selection.id,
-            )
+            # R009 B：在同写事务内（reveal_question_answer 之前）原子落盘诊断证据，不吞异常、避免崩溃重试变看过答案
+            if sp_svc is not None and has_student_submission:
+                diag = getattr(explanation, "diagnosis", None)
+                if diag is None or diag.category is None:
+                    raw_diag = "insufficient_steps"
+                    is_corr = None
+                    needs_supp = True
+                    detail = {"contract_fallback": True}
+                else:
+                    raw_diag = diag.category
+                    is_corr = diag.is_correct
+                    needs_supp = bool(diag.needs_supplement)
+                    detail = {
+                        "concept_conflict": diag.concept_conflict,
+                        "first_error_step": diag.first_error_step,
+                        "has_solution_text": bool(effective_solution),
+                        "has_solution_images": bool(solution_links),
+                        "error_analysis": explanation.error_analysis,
+                    }
+                if choice_gate_reason is not None:
+                    detail["gate_reason"] = choice_gate_reason
+                sp_svc.record_plan_attempt_and_diagnose(
+                    conversation_id=prepared.conversation_id,
+                    turn_request_id=prepared.request_id,
+                    source_kind="real_question",
+                    question_key=selection.question_id,
+                    before_iso=submission_iso,
+                    question_id=selection.question_id,
+                    build_id=selection.build_id,
+                    content_sha256=selection.content_sha256,
+                    problem_id=saved.id,
+                    answered_after_revealed=prior_revealed,
+                    raw_diagnosis=raw_diag,  # type: ignore[arg-type]
+                    is_correct=is_corr,
+                    needs_supplement=needs_supp,
+                    evaluation_failed=False,
+                    detail=detail,
+                    conn=tx_conn,
+                )
+            if not hold_answer:
+                self._repository.reveal_question_answer(
+                    prepared.conversation_id,
+                    selection.question_id,
+                    source="explain",
+                    selection_id=selection.id,
+                )
             self._repository.clear_active_exercise(prepared.conversation_id)
+        if sp_svc is not None and not has_student_submission:
+            sp_svc.record_plan_hint(
+                conversation_id=prepared.conversation_id,
+                turn_request_id=prepared.request_id,
+                hint_level="substantive",
+                source_action="explain_question_no_answer",
+                question_id=selection.question_id,
+                build_id=selection.build_id,
+                content_sha256=selection.content_sha256,
+            )
         payload = build_explanation_result(
             saved, explanation, record_id=self._record_id_for(saved)
         )
+        if choice_feedback is not None:
+            payload = payload.model_copy(update={"knowledge_points": [], "steps": [], "final_answer": ""})
         question = self.questions.card_for_selection(selection, selected=True)
-        question = question.model_copy(update={"answer_revealed": True})
-        if material.evidence is not None and material.evidence.status == "ok":
-            question = attach_answer(question, material.evidence)
+        if not hold_answer:
+            question = question.model_copy(update={"answer_revealed": True})
+            if material.evidence is not None and material.evidence.status == "ok":
+                question = attach_answer(question, material.evidence)
         return payload, saved, question
 
     def _import_question_images(
@@ -996,6 +1158,38 @@ class ExplainMixin:
             answer=answer.answer,
             related_steps=answer.related_steps,
         )
+        # R009 B：按实际输出与追问意图记录提示等级（给出关键步骤/方法/较长推导记 substantive，否则记 light）
+        with suppress(Exception):
+            sp_svc = self._study_plan_service()
+            if sp_svc is not None:
+                q_text = (prepared.input.text or "")
+                ans_text = (answer.answer or "")
+                is_substantive = bool(
+                    answer.related_steps
+                    or intent in {"alternative_method", "why_step"}
+                    or any(k in q_text for k in ("怎么做", "步骤", "提示", "推导", "怎么求", "怎么算", "思路"))
+                    or any(k in ans_text for k in ("第一步", "第二步", "代入", "等价无穷小", "换元", "洛必达", "公式"))
+                    or len(ans_text) >= 120
+                )
+                hint_level = "substantive" if is_substantive else "light"
+                if use_exercise and exercise is not None:
+                    sp_svc.record_plan_hint(
+                        conversation_id=prepared.conversation_id,
+                        turn_request_id=prepared.request_id,
+                        hint_level=hint_level,
+                        source_action="answer_followup",
+                        exercise_id=exercise.id,
+                    )
+                elif card is not None:
+                    sp_svc.record_plan_hint(
+                        conversation_id=prepared.conversation_id,
+                        turn_request_id=prepared.request_id,
+                        hint_level=hint_level,
+                        source_action="answer_followup",
+                        question_id=card.question_id,
+                        build_id=card.build_id,
+                        content_sha256=card.content_sha256,
+                    )
         if followup_target == "question" and card is not None:
             selection = ctx.question_selection
             ctx.answer_grant = answer_gate.AnswerGrant(

@@ -367,3 +367,50 @@ class QuestionRepository:
     def question_hashes(self) -> dict[str, str]:
         rows = self.conn.execute("SELECT question_id, content_sha256 FROM questions").fetchall()
         return {str(row["question_id"]): str(row["content_sha256"]) for row in rows}
+
+    def course_exam_profile_rows(
+        self,
+        course: str,
+        *,
+        exam_type: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        """读取指定课程（可选考试类型）下所有可检索题及其知识点标签，供考情统计按审核集过滤。"""
+
+        clauses = ["q.searchable = 1", "q.course = ?"]
+        params: list[Any] = [course]
+        if exam_type:
+            clauses.append("p.exam_type = ?")
+            params.append(exam_type)
+        where = " AND ".join(clauses)
+        q_rows = self.conn.execute(
+            "SELECT q.question_id, q.paper_id, q.question_type, q.content_sha256, "
+            "q.section_code, q.number_label, p.academic_year, p.exam_type, p.title AS paper_title "
+            "FROM questions q JOIN papers p ON p.paper_id = q.paper_id "
+            f"WHERE {where} "
+            "ORDER BY p.academic_year DESC, p.exam_type DESC, q.section_code, "
+            "CAST(q.number_label AS INTEGER), q.question_id",
+            params,
+        ).fetchall()
+        questions = [dict(row) for row in q_rows]
+        if not questions:
+            return [], {}
+        qids = [str(item["question_id"]) for item in questions]
+        placeholders = ",".join("?" for _ in qids)
+        kp_rows = self.conn.execute(
+            "SELECT k.question_id, k.kp_slug, k.status, p.name "
+            "FROM question_knowledge_points k "
+            "JOIN knowledge_points p ON p.slug = k.kp_slug "
+            f"WHERE k.question_id IN ({placeholders}) "
+            "ORDER BY k.ordinal",
+            qids,
+        ).fetchall()
+        kps_by_qid: dict[str, list[dict[str, Any]]] = {}
+        for row in kp_rows:
+            kps_by_qid.setdefault(str(row["question_id"]), []).append(
+                {
+                    "slug": str(row["kp_slug"]),
+                    "name": str(row["name"]),
+                    "status": str(row["status"]),
+                }
+            )
+        return questions, kps_by_qid

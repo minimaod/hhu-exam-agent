@@ -1,6 +1,9 @@
-import { useId, useState } from "react";
-import type { QuestionCard, QuestionCodeBlock } from "../lib/conversationsApi";
+import { useId, useRef, useState } from "react";
+import type { AttachmentInput, AttachmentView, QuestionCard, QuestionCodeBlock } from "../lib/conversationsApi";
+import AnswerForm from "./AnswerForm";
+import type { ExerciseDraftImage } from "./ExerciseCard";
 import MathText from "./MathText";
+import { ProcessImageDrafts, ProcessImageInputs } from "./ProcessImagePicker";
 
 const TYPE_LABELS: Record<QuestionCard["question_type"], string> = {
   choice: "选择题",
@@ -11,24 +14,41 @@ const TYPE_LABELS: Record<QuestionCard["question_type"], string> = {
   judge: "判断题",
 };
 
-const STATE_LABELS: Record<QuestionCard["answer"]["state"], string> = {
-  original: "原卷答案",
-  missing: "原卷未提供答案",
-  pending_review: "答案待核对",
-  conflict: "答案存在冲突",
-};
-
 export type QuestionAction = "select" | "explain" | "view" | "exercise" | "record" | "answer";
+export const questionCardKey = (card: QuestionCard) =>
+  `${card.question_id}:${card.build_id}:${card.content_sha256}`;
+
+export type QuestionContinuation = { requestId: string; answer: string; solution: string; attachments?: AttachmentView[] };
+export type StudyPlanQuestionPosition = { unit: number; total: number; topic: string; canPracticeAfterReveal?: boolean };
+export type OnQuestionAction = (
+  action: QuestionAction, card: QuestionCard, answer?: string, solutionText?: string, attachments?: AttachmentInput[],
+) => void;
+export type QuestionImageControls = {
+  images?: Readonly<Record<string, ExerciseDraftImage[]>>;
+  notices?: Readonly<Record<string, string | null>>;
+  blocked?: boolean;
+  add: (key: string, files: File[], limit: number) => void;
+  remove: (key: string, localId: string) => void;
+  retry: (key: string, localId: string) => void;
+};
 
 type QuestionCardProps = {
   card: QuestionCard;
   busy?: boolean;
   compact?: boolean;
-  onAction?: (action: QuestionAction, card: QuestionCard, answer?: string) => void;
+  continuation?: QuestionContinuation;
+  planPosition?: StudyPlanQuestionPosition;
+  onAction?: OnQuestionAction;
+  processImages?: QuestionImageControls;
 };
 
 function sourceTitle(card: QuestionCard): string {
-  return card.source.paper_title ?? card.source.paper_id;
+  const title = card.source.paper_title || card.source.paper_id;
+  const year = card.source.academic_year;
+  const normalizeYear = (value: string) => value.replace(/\s/gu, "").replace(/[‐‑–—－至]/gu, "-");
+  return year && !normalizeYear(title).includes(normalizeYear(year))
+    ? `${title} · ${year}`
+    : title;
 }
 
 function isCodePlaceholder(text: string | null | undefined): boolean {
@@ -119,66 +139,109 @@ function CodeBlocks({
   );
 }
 
-export function QuestionCardView({ card, busy, compact, onAction }: QuestionCardProps) {
+export function QuestionCardView({ card, busy, compact, continuation, planPosition, onAction, processImages }: QuestionCardProps) {
   const groupId = useId();
-  const identity = `${card.question_id}:${card.build_id}:${card.content_sha256}`;
-  const [choiceDraft, setChoiceDraft] = useState({ identity, answer: "" });
-  const [textDraft, setTextDraft] = useState({ identity, answer: "" });
-  const picked = choiceDraft.identity === identity ? choiceDraft.answer : "";
-  const draftAnswer = textDraft.identity === identity ? textDraft.answer : "";
-  const setDraftAnswer = (value: string) => setTextDraft({ identity, answer: value });
+  const identity = questionCardKey(card);
+  const draftKey = continuation ? `${identity}:${continuation.requestId}` : identity;
+  const [choiceDraft, setChoiceDraft] = useState({ key: draftKey, answer: continuation?.answer ?? "" });
+  const [textDraft, setTextDraft] = useState({ key: draftKey, answer: continuation?.answer ?? "" });
+  const [stepsVisibility, setStepsVisibility] = useState<{ key: string; continuation?: QuestionContinuation; open: boolean }>();
+  const stepsOpen = stepsVisibility?.key === identity && stepsVisibility.continuation === continuation
+    ? stepsVisibility.open : Boolean(continuation);
+  const answerPanel = useRef<HTMLDetailsElement>(null);
+  const [openAnswerKey, setOpenAnswerKey] = useState<string | null>(null);
+  const [excludedPhotos, setExcludedPhotos] = useState<{ key: string; ids: string[] }>();
+  const picked = choiceDraft.key === draftKey ? choiceDraft.answer : continuation?.answer ?? "";
+  const draftAnswer = textDraft.key === draftKey ? textDraft.answer : continuation?.answer ?? "";
+  const draftSolution = continuation?.solution ?? "";
   const hasChoiceOptions = card.question_type === "choice" && card.options.length > 0;
+  const isPlanChoice = Boolean(planPosition && card.question_type === "choice");
+  const photoControls = card.question_type !== "choice" ? processImages : undefined;
+  const photoKey = `question:${identity}`;
+  const photoDrafts = photoControls?.images?.[photoKey] ?? [];
+  const excludedPhotoIds = excludedPhotos?.key === draftKey ? excludedPhotos.ids : [];
+  const retainedPhotos = (continuation?.attachments ?? []).filter((item) => item.role === "solution" &&
+    !excludedPhotoIds.includes(item.id) && !photoDrafts.some(({ uploadedId }) => uploadedId === item.id));
+  const photos = [
+    ...retainedPhotos.map(({ id, url }) => ({ localId: id, uploadedId: id, previewUrl: url, status: "ready" as const })),
+    ...photoDrafts,
+  ];
+  const readyPhotos: AttachmentInput[] = photos.flatMap(({ uploadedId, status }) =>
+    uploadedId && status === "ready" ? [{ id: uploadedId, role: "solution" }] : []);
+  const photosPending = photos.some(({ status }) => status !== "ready");
+  const canAddPhotos = photoControls && !busy && !photoControls.blocked && photos.length < 2;
+  const addPhotos = (files: File[]) => {
+    if (!canAddPhotos) return;
+    setStepsVisibility({ key: identity, continuation, open: true });
+    photoControls.add(photoKey, files, 2 - retainedPhotos.length);
+  };
   const canAnswer = hasChoiceOptions && Boolean(onAction) && !card.review.stale;
   const statementAssets = card.assets.filter(
     (asset) => asset.page == null || card.pages.statement.includes(asset.page),
   );
   const revealed = Boolean(!compact && card.answer_revealed && card.answer_detail);
-  const canTextAnswer = !compact && card.selected && Boolean(onAction) && !hasChoiceOptions && !revealed;
+  const canTextAnswer = !compact && card.selected && Boolean(onAction) && !card.review.stale &&
+    (!isPlanChoice || !hasChoiceOptions) &&
+    (Boolean(continuation) || (!hasChoiceOptions && (!revealed || planPosition?.canPracticeAfterReveal)));
+  const statementPage = card.pages.statement[0];
+  const statementUrl = card.source_url && statementPage
+    ? `${card.source_url}&kind=statement&page=${statementPage}`
+    : null;
+  const downloadUrl = !card.source.may_show_answer || card.answer_revealed
+    ? card.source.download_url
+    : null;
   const answerText = card.answer_detail?.text ?? "";
   const blocks = card.code_blocks ?? [];
   const examples = card.code_examples ?? [];
   const solutions = card.independent_solutions ?? [];
+  const referenceAction = revealed ? (
+    <button type="button" className="answer-form-action" aria-controls={`q-reference-${groupId}`}
+      aria-expanded={openAnswerKey === identity}
+      onClick={() => { if (answerPanel.current) answerPanel.current.open = !answerPanel.current.open; }}>
+      {openAnswerKey === identity ? "收起参考答案" : "展开参考答案"}
+    </button>
+  ) : !compact && card.answer.available && onAction ? (
+    <button type="button" className="answer-form-action" disabled={busy} aria-label="查看参考答案"
+      onClick={() => onAction("view", card)}>
+      不会做？<span>查看参考答案</span>
+    </button>
+  ) : null;
   return (
-    <article id={`question-${identity}`} className="lesson-sheet min-w-0">
-      <header className="sheet-meta mb-3">
+    <article id={`question-${identity}`} className="rounded-2xl practice-sheet question-sheet">
+      <header className="sheet-meta">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="sheet-badge">
             第 {card.number_label} 题 · {TYPE_LABELS[card.question_type]}
           </span>
-          <span className="max-w-full break-words text-xs text-slate-600">
-            {sourceTitle(card)}
-            {card.source.academic_year ? ` · ${card.source.academic_year}` : ""}
-          </span>
+          {planPosition && (
+            <span className="question-unit text-xs">
+              第 {planPosition.unit}/{planPosition.total} 单元 · {planPosition.topic}
+            </span>
+          )}
+        </div>
+        {card.review.stale ? (
+          <p className="text-xs text-amber-800">题目内容已更新，请重新查找后再作答。</p>
+        ) : null}
+        <details className="question-source">
+          <summary className="cursor-pointer text-xs font-medium">题目出处</summary>
+          <p className="break-words text-xs text-slate-700">{sourceTitle(card)}</p>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs">
+            {statementUrl && (
+              <a className="text-river underline" href={statementUrl} target="_blank" rel="noreferrer">
+                查看题面原页{card.source.may_show_answer ? "（可能含答案）" : ""}
+              </a>
+            )}
+            {downloadUrl && <a className="text-river underline" href={downloadUrl}>下载原卷</a>}
+          </div>
           {card.knowledge_points?.length ? (
-            <ul className="flex flex-wrap gap-1.5">
-              {card.knowledge_points.map((point) => (
-                <li
-                  key={point.slug}
-                  className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs text-slate-600"
-                >
-                  <MathText text={point.name} />
-                </li>
-              ))}
+            <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600" aria-label="考点">
+              {card.knowledge_points.map((point) => <li key={point.slug}><MathText text={point.name} /></li>)}
             </ul>
           ) : null}
-        </div>
-        {(card.answer.state !== "original" || card.review.stale) ? (
-          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-            {card.answer.state !== "original" ? (
-              <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5">
-                {STATE_LABELS[card.answer.state]}
-              </span>
-            ) : null}
-            {card.review.stale ? (
-              <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-700">
-                题目内容已变化
-              </span>
-            ) : null}
-          </div>
-        ) : null}
+        </details>
       </header>
 
-      <div className="min-w-0 space-y-3 overflow-x-auto">
+      <div className="min-w-0 space-y-3">
         <p className="lesson-statement break-words"><MathText text={card.statement} /></p>
 
         {card.formulas.length ? (
@@ -216,7 +279,7 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
                     aria-label={`${option.label}. ${option.text}`}
                     checked={picked === option.label} disabled={busy}
                     className="mt-1 accent-river"
-                    onChange={() => setChoiceDraft({ identity, answer: option.label })} />
+                    onChange={() => setChoiceDraft({ key: draftKey, answer: option.label })} />
                 ) : null}
                 <span className="font-medium text-slate-500">{option.label}.</span>
                 <span className="min-w-0 whitespace-pre-wrap break-words"><MathText text={option.text} /></span>
@@ -228,75 +291,80 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
 
       {card.question_type === "choice" && card.options.length === 0 ? (
         <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
-          本题结构化选项暂缺，请点击下方“查看题面原页”或“查看原卷”核对选项后，在下方输入你选择的答案提交核对。
+          {statementUrl || downloadUrl ? "请在题目出处查看选项，再填写答案。" : "这道题暂时缺少选项。"}
         </p>
       ) : null}
 
-      {canAnswer ? (
-        <div className="mt-3 flex flex-wrap items-center gap-3">
+      {canAnswer && !canTextAnswer ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <button type="button" disabled={busy || !picked}
             className="primary-button"
             onClick={() => { if (picked) onAction?.("answer", card, picked); }}>
-            提交并讲解
+            {isPlanChoice ? "核对答案" : "提交并讲解"}
           </button>
-          <span className="text-xs text-slate-500">{picked ? `已选 ${picked}` : "请选择一个选项"}</span>
+          {referenceAction}
         </div>
       ) : null}
 
       {canTextAnswer ? (
-        <form
-          className="mt-4 space-y-2.5"
+        <AnswerForm
+          answer={!hasChoiceOptions ? {
+            id: `q-ans-${groupId}`, value: draftAnswer, disabled: busy,
+            onChange: (event) => setTextDraft({ key: draftKey, answer: event.target.value }),
+            onPaste: photoControls ? (event) => {
+              const files = Array.from(event.clipboardData.files).filter(({ type }) => type.startsWith("image/"));
+              if (!files.length) return;
+              event.preventDefault();
+              addPhotos(files);
+            } : undefined,
+          } : undefined}
+          submitLabel={photos.some(({ status }) => status === "uploading") ? "正在上传过程图…" : "提交作答并评价"}
+          submitDisabled={busy || photosPending || (!(hasChoiceOptions ? picked : draftAnswer).trim() && !readyPhotos.length)}
           onSubmit={(event) => {
             event.preventDefault();
-            const trimmed = draftAnswer.trim();
-            if (!trimmed || busy) return;
-            onAction?.("answer", card, trimmed);
-            setDraftAnswer("");
+            const trimmed = (hasChoiceOptions ? picked : draftAnswer).trim();
+            const trimmedSolution = draftSolution.trim();
+            if (busy || photosPending || (!trimmed && !readyPhotos.length)) return;
+            if (readyPhotos.length) {
+              onAction?.("answer", card, trimmed, trimmedSolution || undefined, readyPhotos);
+            } else if (trimmedSolution) {
+              onAction?.("answer", card, trimmed, trimmedSolution);
+            } else {
+              onAction?.("answer", card, trimmed);
+            }
           }}
+          actions={(
+            <>
+              {photoControls && (
+                <button type="button" className="answer-form-action" disabled={busy}
+                  aria-expanded={stepsOpen} aria-controls={`q-steps-${groupId}`}
+                  onClick={() => setStepsVisibility({ key: identity, continuation, open: !stepsOpen })}>
+                  {stepsOpen ? "收起步骤" : "上传步骤图片"}
+                </button>
+              )}
+              {referenceAction}
+            </>
+          )}
         >
-          <div>
-            <label
-              htmlFor={`q-ans-${groupId}`}
-              className="block text-xs font-medium text-slate-600"
-            >
-              最终答案
-            </label>
-            <input
-              id={`q-ans-${groupId}`}
-              type="text"
-              value={draftAnswer}
-              onChange={(event) => setDraftAnswer(event.target.value)}
-              disabled={busy}
-              placeholder="请输入最终答案，例如：x = 2 或 1/2"
-              aria-label="最终答案"
-              className="field-control"
-            />
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <button
-              type="submit"
-              disabled={busy || !draftAnswer.trim()}
-              className="primary-button disabled:opacity-50"
-            >
-              提交作答并评价
-            </button>
-            {onAction ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onAction(card.answer.available && !revealed ? "view" : "explain", card)}
-                className="text-xs text-slate-500 underline decoration-slate-300 hover:text-indigo-600 disabled:opacity-40"
-              >
-                {card.answer.available && !revealed ? "不会做？查看参考答案" : "不会做？讲解这道题"}
-              </button>
-            ) : null}
-          </div>
-        </form>
+          {photoControls && (
+            <div id={`q-steps-${groupId}`} hidden={!stepsOpen} className="space-y-2" aria-label="步骤图片">
+              <ProcessImageInputs camera onFiles={addPhotos} disabled={!canAddPhotos} />
+              {draftSolution && <p className="text-xs text-slate-600">已保留原有文字步骤。</p>}
+              <ProcessImageDrafts images={photos} notice={photoControls.notices?.[photoKey]} busy={busy}
+                blocked={photoControls.blocked} onRetry={(id) => photoControls.retry(photoKey, id)}
+                onRemove={(id) => {
+                  const photo = photos.find(({ localId }) => localId === id);
+                  if (photo?.uploadedId) setExcludedPhotos({ key: draftKey, ids: [...excludedPhotoIds, photo.uploadedId] });
+                  photoControls.remove(photoKey, id);
+                }} />
+            </div>
+          )}
+        </AnswerForm>
       ) : null}
 
-      {!compact && onAction ? (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5">
-          {!card.selected ? (
+      {!compact && !canTextAnswer && !canAnswer && (referenceAction || (!card.selected && onAction)) ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          {!card.selected && onAction ? (
             <button
               type="button"
               className="primary-button"
@@ -306,54 +374,19 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
               选这道题
             </button>
           ) : null}
-          <button
-            type="button"
-            className="rounded-lg border border-river/40 px-3 py-1.5 text-xs text-river disabled:opacity-50"
-            disabled={busy}
-            onClick={() => onAction("explain", card)}
-          >
-            讲解这道题
-          </button>
-          {card.answer.available && !revealed ? (
-            <button
-              type="button"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
-              disabled={busy}
-              onClick={() => onAction("view", card)}
-            >
-              查看参考答案
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
-            disabled={busy}
-            onClick={() => onAction("exercise", card)}
-          >
-            生成一道变式
-          </button>
-          <button
-            type="button"
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
-            disabled={busy}
-            onClick={() => onAction("record", card)}
-          >
-            保存到错题本
-          </button>
+          {referenceAction}
         </div>
       ) : null}
 
       {revealed ? (
-        <details data-question-answer className="lesson-disclosure">
-          <summary className="cursor-pointer text-xs font-medium text-emerald-800">参考答案（已查看，点击展开）</summary>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            {card.answer_revealed ? (
-              <span className="text-xs text-emerald-700">本题答案已在本会话开放
-              {card.answer_revealed_at
-                ? ` · ${new Date(card.answer_revealed_at).toLocaleString("zh-CN")}`
-                : ""}</span>
-            ) : null}
-          </div>
+        <details key={identity} id={`q-reference-${groupId}`} ref={answerPanel} data-question-answer className="lesson-answer"
+          onToggle={(event) => setOpenAnswerKey(event.currentTarget.open ? identity : null)}>
+          <summary hidden>参考答案（已查看，点击展开）</summary>
+          {card.source_url && card.pages.answer[0] && (
+            <a className="text-xs text-river underline" href={`${card.source_url}&kind=answer&page=${card.pages.answer[0]}`} target="_blank" rel="noreferrer">
+              查看答案原页
+            </a>
+          )}
           {!isCodePlaceholder(answerText) ? (
             <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-emerald-900">
               <MathText text={answerText} />
@@ -403,6 +436,17 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
           ) : null}
         </details>
       ) : null}
+
+      {!compact && onAction && (
+        <details className="mt-3">
+          <summary className="answer-form-action cursor-pointer">更多操作</summary>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button type="button" className="quiet-button" disabled={busy} onClick={() => onAction("explain", card)}>讲解这道题</button>
+            <button type="button" className="quiet-button" disabled={busy} onClick={() => onAction("exercise", card)}>生成一道变式</button>
+            <button type="button" className="quiet-button" disabled={busy} onClick={() => onAction("record", card)}>保存到错题本</button>
+          </div>
+        </details>
+      )}
     </article>
   );
 }
@@ -413,12 +457,18 @@ export function QuestionResultList({
   message,
   busy,
   onAction,
+  continuations,
+  planPositions,
+  processImages,
 }: {
   cards: QuestionCard[];
   status?: string | null;
   message?: string | null;
   busy?: boolean;
-  onAction?: (action: QuestionAction, card: QuestionCard, answer?: string) => void;
+  continuations?: ReadonlyMap<string, QuestionContinuation>;
+  planPositions?: ReadonlyMap<string, StudyPlanQuestionPosition>;
+  onAction?: OnQuestionAction;
+  processImages?: QuestionImageControls;
 }) {
   if (!cards.length) {
     return message ? (
@@ -443,7 +493,9 @@ export function QuestionResultList({
             </span>
           ) : null}
           <div className="min-w-0 flex-1">
-            <QuestionCardView card={card} compact={!card.selected} busy={busy} onAction={onAction} />
+            <QuestionCardView card={card} compact={!card.selected} busy={busy} onAction={onAction}
+              continuation={continuations?.get(questionCardKey(card))}
+              planPosition={planPositions?.get(questionCardKey(card))} processImages={processImages} />
             {!card.selected ? <div className="mt-1 flex flex-wrap gap-2">
               <button
                 type="button"

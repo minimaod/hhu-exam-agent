@@ -292,21 +292,77 @@ def _assert_v16(db_path: Path) -> tuple[int, int]:
         connection.close()
 
 
+def _assert_v17(db_path: Path) -> tuple[int, int]:
+    connection = schema._open(db_path)
+    try:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != 17 or not schema._is_compatible_v17(connection):
+            raise ConversationStorageError("v17 结构校验失败。")
+        unowned = connection.execute(
+            "SELECT COUNT(*) FROM conversations WHERE owner_id IS NULL"
+        ).fetchone()[0]
+        if unowned:
+            raise ConversationStorageError("v17 仍存在无归属会话。")
+        if connection.execute("PRAGMA foreign_key_check").fetchall():
+            raise ConversationStorageError("v17 外键检查失败。")
+        if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ConversationStorageError("v17 完整性检查失败。")
+        conversations = connection.execute(
+            "SELECT COUNT(*) FROM conversations"
+        ).fetchone()[0]
+        memory_rows = connection.execute(
+            "SELECT COUNT(*) FROM memory_corrections"
+        ).fetchone()[0] + connection.execute(
+            "SELECT COUNT(*) FROM memory_exclusions"
+        ).fetchone()[0]
+        return int(conversations), int(memory_rows)
+    finally:
+        connection.close()
+
+
+def _assert_v18(db_path: Path) -> tuple[int, int]:
+    connection = schema._open(db_path)
+    try:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != schema.SCHEMA_VERSION or not schema._is_compatible_v18(connection):
+            raise ConversationStorageError("v18 结构校验失败。")
+        unowned = connection.execute(
+            "SELECT COUNT(*) FROM conversations WHERE owner_id IS NULL"
+        ).fetchone()[0]
+        if unowned:
+            raise ConversationStorageError("v18 仍存在无归属会话。")
+        if connection.execute("PRAGMA foreign_key_check").fetchall():
+            raise ConversationStorageError("v18 外键检查失败。")
+        if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ConversationStorageError("v18 完整性检查失败。")
+        conversations = connection.execute(
+            "SELECT COUNT(*) FROM conversations"
+        ).fetchone()[0]
+        memory_rows = connection.execute(
+            "SELECT COUNT(*) FROM memory_corrections"
+        ).fetchone()[0] + connection.execute(
+            "SELECT COUNT(*) FROM memory_exclusions"
+        ).fetchone()[0]
+        return int(conversations), int(memory_rows)
+    finally:
+        connection.close()
+
+
 def migrate_database(
     db_path: Path,
     *,
     owner: schema.SchemaOwner | None = None,
     backup_dir: Path,
 ) -> MigrationReport:
-    """先备份，再把 v6–v15 升级到 v16。v6 迁移需要管理员账号。"""
+    """先备份，再把 v6–v17 升级到 v18。v6 迁移需要管理员账号。"""
 
     version = _read_version(db_path)
     if version == schema.SCHEMA_VERSION:
-        conversations, memory_rows = _assert_v16(db_path)
+        conversations, memory_rows = _assert_v18(db_path)
         return MigrationReport(schema.SCHEMA_VERSION, True, None, conversations, memory_rows)
     if not 6 <= version < schema.SCHEMA_VERSION:
         raise ConversationStorageError(
-            "迁移只支持 v6–v15 数据库，请先升级到 v6。"
+            "迁移只支持 v6–v17 数据库，请先升级到 v6。"
         )
     if version == 6 and owner is None:
         raise ConversationStorageError("v6 升级需要管理员账号。")
@@ -325,10 +381,10 @@ def migrate_database(
             f"迁移事务已回滚，数据库仍为 v{actual_version}；备份：{backup_path}；原因：{exc}"
         ) from exc
     try:
-        conversations, memory_rows = _assert_v16(db_path)
+        conversations, memory_rows = _assert_v18(db_path)
     except ConversationStorageError as exc:
         raise MigrationCommittedCheckError(
-            f"迁移已提交为 v16，提交后校验失败：{exc}。请从备份恢复：{backup_path}"
+            f"迁移已提交为 v18，提交后校验失败：{exc}。请从备份恢复：{backup_path}"
         ) from exc
     return MigrationReport(
         schema.SCHEMA_VERSION, False, backup_path, conversations, memory_rows

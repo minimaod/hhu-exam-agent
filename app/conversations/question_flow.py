@@ -114,6 +114,20 @@ class QuestionFlowMixin:
                 self._repository.reveal_question_answer(
                     conversation_id, question_id, source="view", selection_id=selection.id
                 )
+                try:
+                    sp_svc = self._study_plan_service()
+                    if sp_svc is not None:
+                        sp_svc.record_plan_hint(
+                            conversation_id=conversation_id,
+                            turn_request_id=f"source:{selection.id}:{page}",
+                            hint_level="substantive",
+                            source_action="question_source_may_show_answer",
+                            question_id=card.question_id,
+                            build_id=card.build_id,
+                            content_sha256=card.content_sha256,
+                        )
+                except Exception:
+                    pass
         return payload
 
     def question_answer(

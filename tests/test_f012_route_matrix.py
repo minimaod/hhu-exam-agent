@@ -117,6 +117,13 @@ PRIVATE_ROUTES = ADMIN_ROUTES | CONFIRMATION_ROUTES | {
     ("PUT", "/api/model-settings/personal-key"),
     ("PATCH", "/api/model-settings/mode"),
     ("DELETE", "/api/model-settings/personal-key"),
+    ("GET", "/api/study-plans/exam-profile"),
+    ("GET", "/api/study-plans"),
+    ("GET", "/api/study-plans/{plan_id}"),
+    ("POST", "/api/study-plans/{plan_id}/propose-update"),
+    ("POST", "/api/study-plans/{plan_id}/items/{item_id}/propose-skip"),
+    ("POST", "/api/study-plans/{plan_id}/items/{item_id}/start"),
+    ("POST", "/api/study-plans/{plan_id}/items/{item_id}/next-question"),
 }
 
 ALL_ROUTES = PUBLIC_ROUTES | PRIVATE_ROUTES
@@ -170,6 +177,11 @@ OWNED_ROUTES = CONFIRMATION_ROUTES | {
     ("GET", "/api/conversations/{conversation_id}/materials/progress"),
     ("GET", "/api/conversations/{conversation_id}/delete-impact"),
     ("DELETE", "/api/conversations/{conversation_id}"),
+    ("GET", "/api/study-plans/{plan_id}"),
+    ("POST", "/api/study-plans/{plan_id}/propose-update"),
+    ("POST", "/api/study-plans/{plan_id}/items/{item_id}/propose-skip"),
+    ("POST", "/api/study-plans/{plan_id}/items/{item_id}/start"),
+    ("POST", "/api/study-plans/{plan_id}/items/{item_id}/next-question"),
 }
 
 COLLECTION_ROUTES = {
@@ -182,6 +194,7 @@ COLLECTION_ROUTES = {
     ("GET", "/api/materials/pdfs"),
     ("POST", "/api/materials/pdfs"),
     ("GET", "/api/materials/library"),
+    ("GET", "/api/study-plans"),
 }
 
 SESSION_ROUTES = {
@@ -196,6 +209,7 @@ SESSION_ROUTES = {
     ("PUT", "/api/model-settings/personal-key"),
     ("PATCH", "/api/model-settings/mode"),
     ("DELETE", "/api/model-settings/personal-key"),
+    ("GET", "/api/study-plans/exam-profile"),
 }
 
 
@@ -678,6 +692,80 @@ def test_a_b_isolation_on_owned_routes(
             finally:
                 mat_storage.MATERIALS_ROOT = old_mat_root
 
+        # R009 A：冲刺计划跨账号隔离覆盖（A 写入一份计划，B 列表为空、单查/操作均 404）。
+        a_plan_id = "22222222-2222-4222-8222-222222222222"
+        a_item_id = "33333333-3333-4333-8333-333333333333"
+        conn_plan = sqlite3.connect(db)
+        try:
+            conn_plan.execute(
+                """
+                INSERT INTO study_plans (
+                    id, owner_id, course, exam_type, target_date, daily_minutes,
+                    status, version, source_action_id, profile_snapshot_json,
+                    deferred_items_json, created_at, updated_at
+                ) VALUES (?, ?, '高等数学', 'final', '2026-12-30', 120,
+                          'active', 1, NULL, '{}', '[]',
+                          '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00')
+                """,
+                (a_plan_id, a_user["id"]),
+            )
+            conn_plan.execute(
+                """
+                INSERT INTO study_plan_items (
+                    id, plan_id, sort_order, knowledge_point, kp_slug,
+                    estimated_minutes, status, priority_reason, evidence_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, 0, '极限', 'limit', 45, 'pending', '考频高', '{}',
+                          '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00')
+                """,
+                (a_item_id, a_plan_id),
+            )
+            conn_plan.commit()
+        finally:
+            conn_plan.close()
+
+        collection_executed.add(("GET", "/api/study-plans"))
+        assert b.get("/api/study-plans").json()["items"] == []
+        assert len(a.get("/api/study-plans").json()["items"]) == 1
+        for method, path, body in (
+            ("GET", f"/api/study-plans/{a_plan_id}", None),
+            (
+                "POST",
+                f"/api/study-plans/{a_plan_id}/propose-update",
+                {"conversation_id": b_conversation, "daily_minutes": 90},
+            ),
+            (
+                "POST",
+                f"/api/study-plans/{a_plan_id}/items/{a_item_id}/propose-skip",
+                {"conversation_id": b_conversation},
+            ),
+            (
+                "POST",
+                f"/api/study-plans/{a_plan_id}/items/{a_item_id}/start",
+                {"conversation_id": b_conversation},
+            ),
+            (
+                "POST",
+                f"/api/study-plans/{a_plan_id}/items/{a_item_id}/next-question",
+                {"conversation_id": b_conversation},
+            ),
+        ):
+            if method == "GET":
+                assert b.get(path).status_code == 404
+            else:
+                assert (
+                    b.post(path, json=body, headers=TEST_CSRF_HEADERS).status_code == 404
+                )
+        executed.update(
+            {
+                ("GET", "/api/study-plans/{plan_id}"),
+                ("POST", "/api/study-plans/{plan_id}/propose-update"),
+                ("POST", "/api/study-plans/{plan_id}/items/{item_id}/propose-skip"),
+                ("POST", "/api/study-plans/{plan_id}/items/{item_id}/start"),
+    ("POST", "/api/study-plans/{plan_id}/items/{item_id}/next-question"),
+            }
+        )
+
         assert collection_executed == COLLECTION_ROUTES
 
         session_executed: set[tuple[str, str]] = set()
@@ -721,6 +809,8 @@ def test_a_b_isolation_on_owned_routes(
             json={"mode": "platform"},
             headers=TEST_CSRF_HEADERS,
         ).status_code == 200
+        session_executed.add(("GET", "/api/study-plans/exam-profile"))
+        assert a.get("/api/study-plans/exam-profile?course=高等数学").status_code == 200
         session_executed.add(("DELETE", "/api/model-settings/personal-key"))
         assert a.delete(
             "/api/model-settings/personal-key",

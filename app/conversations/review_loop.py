@@ -3170,6 +3170,14 @@ class ReviewLoopMixin:
         if name == "read_material_pages":
             return self._read_material_pages_outcome(prepared, action, ctx, emit)
 
+        if name == "get_course_exam_profile":
+            return self._get_course_exam_profile_outcome(prepared, action, ctx)
+
+        if name == "propose_study_plan":
+            return self._propose_study_plan_outcome(prepared, action, ctx)
+        if name == "start_verification_question":
+            return await self._start_verification_question_outcome(prepared, action, ctx)
+
         if name == "solve_uploaded_exam" or (
             name == "generate_material_artifact" and action.parameters.get("exam_scope")
         ):
@@ -3428,6 +3436,241 @@ class ReviewLoopMixin:
                 "remedies": ["ask_user"],
             },
             needs_user=True,
+        )
+
+    def _propose_study_plan_outcome(
+        self,
+        prepared: ExecuteTurn,
+        action: ActionPlan,
+        ctx: _DynamicContext,
+    ) -> ActionOutcome:
+        """R009 A：生成可编辑的冲刺计划待确认卡，不直接写入计划。"""
+
+        from app.study_plans.errors import (
+            StudyPlanConflictError,
+            StudyPlanInvalidError,
+            StudyPlanNotFoundError,
+            StudyPlanStorageError,
+        )
+        from app.study_plans.service import StudyPlanService
+
+        owner_id = getattr(self._repository, "_owner_id", None)
+        db_path = getattr(self._repository, "db_path", None)
+        if not owner_id or db_path is None:
+            return self._action_result(
+                prepared,
+                ctx,
+                ActionOutcome(
+                    "propose_study_plan",
+                    "failed",
+                    "本地学习数据暂时不可用，无法生成冲刺计划提案。",
+                    {"error_code": "STORAGE_UNAVAILABLE", "retryable": True},
+                    needs_user=False,
+                ),
+            )
+
+        course = str(action.parameters.get("course") or ctx.confirmed_course or "").strip()
+        if not course:
+            return self._action_result(
+                prepared,
+                ctx,
+                ActionOutcome(
+                    "propose_study_plan",
+                    "clarification",
+                    "请先告诉我你要冲刺复习哪一门课程。",
+                    {"error_code": "MISSING_COURSE"},
+                    needs_user=True,
+                ),
+            )
+
+        svc = StudyPlanService(
+            db_path,
+            owner_id=owner_id,
+            question_runtime=self.questions,
+            papers=getattr(self, "_papers", None),
+        )
+        raw_mode = str(action.parameters.get("mode") or "create").strip().lower()
+        effective_mode = "update" if raw_mode in ("update", "replan") else "create"
+        try:
+            pending, proposal = svc.create_plan_pending_action(
+                conversation_id=prepared.conversation_id,
+                turn_request_id=prepared.request_id,
+                course=course,
+                exam_type=action.parameters.get("exam_type"),
+                target_date=action.parameters.get("target_date"),
+                days_until_exam=action.parameters.get("days_until_exam"),
+                daily_minutes=int(action.parameters.get("daily_minutes") or 120),
+                must_cover=action.parameters.get("must_cover"),
+                mode=effective_mode,
+            )
+        except (StudyPlanInvalidError, StudyPlanNotFoundError, StudyPlanConflictError) as exc:
+            return self._action_result(
+                prepared,
+                ctx,
+                ActionOutcome(
+                    "propose_study_plan",
+                    "clarification",
+                    str(exc),
+                    {"error_code": "PLAN_PROPOSAL_NEEDS_INPUT", "course": course},
+                    needs_user=True,
+                ),
+            )
+        except StudyPlanStorageError as exc:
+            return self._action_result(
+                prepared,
+                ctx,
+                ActionOutcome(
+                    "propose_study_plan",
+                    "failed",
+                    str(exc),
+                    {"error_code": "STORAGE_UNAVAILABLE", "retryable": True},
+                    needs_user=False,
+                ),
+            )
+
+        recorder = current_trace_recorder()
+        if recorder is not None:
+            recorder.record_pending_action(
+                pending.action_type,
+                status="pending",
+                action_id=pending.id,
+            )
+
+        msg = (
+            f"已为你整理《{proposal.course}》冲刺计划提案（目标日期 {proposal.target_date}，"
+            f"每日 {proposal.daily_minutes} 分钟，排入 {len(proposal.items)} 个单元"
+            + (
+                f"，另有 {len(proposal.deferred_items)} 个单元列入待补清单"
+                if proposal.deferred_items
+                else ""
+            )
+            + "）。请在下方确认卡核对或编辑后点击确认保存。"
+        )
+        return self._action_result(
+            prepared,
+            ctx,
+            ActionOutcome(
+                "propose_study_plan",
+                "clarification",
+                msg,
+                {
+                    "course": proposal.course,
+                    "exam_type": proposal.exam_type,
+                    "pending_action_id": pending.id,
+                    "target_date": proposal.target_date,
+                    "days_remaining": proposal.days_remaining,
+                    "daily_minutes": proposal.daily_minutes,
+                    "scheduled_minutes": proposal.scheduled_minutes,
+                    "total_budget_minutes": proposal.total_budget_minutes,
+                    "plan_items": [item.model_dump(mode="json") for item in proposal.items],
+                    "deferred_items": [item.model_dump(mode="json") for item in proposal.deferred_items],
+                    "basis_summary": proposal.basis_summary,
+                },
+                needs_user=True,
+            ),
+        )
+
+    async def _start_verification_question_outcome(
+        self,
+        prepared: ExecuteTurn,
+        action: ActionPlan,
+        ctx: _DynamicContext,
+    ) -> ActionOutcome:
+        from app.study_plans.errors import (
+            StudyPlanConflictError,
+            StudyPlanInvalidError,
+            StudyPlanNotFoundError,
+            StudyPlanStorageError,
+        )
+
+        svc = self._study_plan_service()
+        if svc is None:
+            return self._action_result(
+                prepared,
+                ctx,
+                ActionOutcome(
+                    "start_verification_question",
+                    "failed",
+                    "本地学习数据暂时不可用，无法切换验证题。",
+                    {"error_code": "STORAGE_UNAVAILABLE", "retryable": True},
+                    needs_user=False,
+                ),
+            )
+        plan_id = str(action.parameters.get("plan_id") or "").strip()
+        item_id = str(action.parameters.get("item_id") or "").strip()
+        if not plan_id or not item_id:
+            ws = self._workspace(ctx)
+            sp = ws.get("study_plan") if isinstance(ws, dict) else None
+            if isinstance(sp, dict) and sp.get("status") == "disambiguation_required":
+                return self._action_result(
+                    prepared,
+                    ctx,
+                    ActionOutcome(
+                        "start_verification_question",
+                        "clarification",
+                        "你当前有多个活跃冲刺计划，请先说明要继续哪一门课的单元。",
+                        {"error_code": "AMBIGUOUS_STUDY_PLAN"},
+                        needs_user=True,
+                    ),
+                )
+            if isinstance(sp, dict) and sp.get("status") == "active":
+                plan_id = plan_id or str(sp.get("plan_id") or "")
+                cur = sp.get("current_item")
+                if isinstance(cur, dict):
+                    item_id = item_id or str(cur.get("id") or "")
+        if not plan_id or not item_id:
+            return self._action_result(
+                prepared,
+                ctx,
+                ActionOutcome(
+                    "start_verification_question",
+                    "clarification",
+                    "当前会话尚未绑定具体的冲刺计划单元，请先从顶部冲刺计划面板选择一个单元。",
+                    {"error_code": "MISSING_PLAN_ITEM"},
+                    needs_user=True,
+                ),
+            )
+        try:
+            resp = await svc.start_next_verification_question(
+                plan_id=plan_id,
+                item_id=item_id,
+                conversation_id=prepared.conversation_id,
+                conversation_service=self,
+                reason=action.parameters.get("reason"),
+            )
+        except (
+            StudyPlanInvalidError,
+            StudyPlanNotFoundError,
+            StudyPlanConflictError,
+            StudyPlanStorageError,
+        ) as exc:
+            return self._action_result(
+                prepared,
+                ctx,
+                ActionOutcome(
+                    "start_verification_question",
+                    "failed",
+                    exc.message,
+                    {"error_code": exc.code},
+                    needs_user=False,
+                ),
+            )
+        return self._action_result(
+            prepared,
+            ctx,
+            ActionOutcome(
+                "start_verification_question",
+                "success" if resp.status != "no_question_available" else "failed",
+                resp.message,
+                {
+                    "plan_id": resp.plan.id,
+                    "item_id": resp.item.id,
+                    "source_kind": resp.source_kind,
+                    "source_label": resp.source_label,
+                    "status": resp.status,
+                },
+                needs_user=True,
+            ),
         )
 
     def _search_material_pages_outcome(

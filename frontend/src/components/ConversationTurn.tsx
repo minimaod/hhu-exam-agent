@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { PaperItem } from "../lib/papersApi";
+import type { StudyPlanView } from "../lib/studyPlansApi";
 import { looksLikeExam, materialPreviewUrl, type ArtifactInputMode, type ArtifactOutputSource, type ArtifactSummary, type OutputKind } from "../lib/materialsApi";
 import type {
   AttachmentInput,
@@ -19,7 +20,10 @@ import MathText from "./MathText";
 import ProblemCard from "./ProblemCard";
 import PendingActionCard, { type PendingActionView } from "./PendingActionCard";
 import TurnSteps, { type ExecutionStep } from "./TurnSteps";
-import QuestionCardView, { QuestionResultList, type QuestionAction } from "./QuestionCard";
+import QuestionCardView, {
+  questionCardKey, QuestionResultList, type OnQuestionAction, type QuestionContinuation,
+  type QuestionImageControls, type StudyPlanQuestionPosition,
+} from "./QuestionCard";
 import QueryResult from "./QueryResult";
 import { turnBusinessStatus } from "../lib/conversationsApi";
 import {
@@ -41,6 +45,8 @@ type ConversationTurnProps = {
   pendingActions?: PendingActionView[];
   onConfirmPendingAction?: (actionId: string, overrides: Record<string, unknown>) => Promise<void> | void;
   onCancelPendingAction?: (actionId: string) => Promise<void> | void;
+  onRefreshPlanProposal?: (action: PendingActionView) => Promise<void> | void;
+  studyPlans?: readonly StudyPlanView[];
   unsavedDraft?: boolean;
   downloads?: DownloadStates;
   onDownload: (paper: PaperItem) => void;
@@ -77,13 +83,17 @@ type ConversationTurnProps = {
   ) => void;
   onRevealExerciseSolution?: (exerciseId: string) => void;
   onSuggestionClick?: (turn: StoredTurn, suggestion: SuggestionItem) => void;
-  onQuestionAction?: (
-    action: QuestionAction,
-    question: import("../lib/conversationsApi").QuestionCard,
-    answer?: string,
-  ) => void;
+  onQuestionAction?: OnQuestionAction;
+  questionImages?: QuestionImageControls;
   questionOwners?: ReadonlyMap<string, string>;
   questionSnapshots?: ReadonlyMap<string, QuestionCard>;
+  questionContinuations?: ReadonlyMap<string, QuestionContinuation>;
+  planQuestionPositions?: ReadonlyMap<string, StudyPlanQuestionPosition>;
+  planStarts?: ReadonlyMap<string, { label: string; onStart: () => void }>;
+  planFeedbackAction?: ReactNode;
+  isPlanFeedback?: boolean;
+  planFeedbackCorrect?: boolean;
+  planCompletion?: string;
   onJumpToQuestion?: (key: string) => void;
   onJumpToExercise?: (exerciseId: string) => void;
   onCorrectExercise?: (exerciseId: string) => void;
@@ -109,6 +119,33 @@ type ConversationTurnProps = {
   correctionToken?: number;
   busy: boolean;
 };
+
+export function opensPlanQuestion(turn: StoredTurn): boolean {
+  return Boolean(turn.question?.selected && turn.question.source_request_id === turn.request_id &&
+    ["开始冲刺单元：", "继续冲刺单元："].some((prefix) => turn.query.startsWith(prefix)) &&
+    turn.composite_results?.length === 1 && turn.composite_results.some(({ action, status, details }) =>
+      action === "search_questions" && status === "success" &&
+      typeof details?.plan_id === "string" && typeof details.plan_item_id === "string" &&
+      details.question_id === turn.question?.question_id));
+}
+
+function planOpeningText(turn: StoredTurn, succeeded: boolean): string | null {
+  if (!succeeded || turn.status !== "completed" || turn.error || turn.workbench_source) return null;
+  const [opening, ...rest] = (turn.assistant_message ?? "").split("\n\n");
+  // 练习开题的计划 ID 只在服务端输入里。公开轮次同时保留固定开题文案和练习对象。
+  const opensExercise = turn.kind === "exercise" && turn.exercise &&
+    !turn.exercise.attempts?.some((attempt) => attempt.request_id === turn.request_id) &&
+    !turn.result && !turn.tutoring && !turn.composite_results?.length &&
+    ((turn.query.startsWith("换题独立验证：") &&
+      /^已为《.+》冲刺单元「.*」生成【.+】，请独立作答以验证过关。$/u.test(opening)) ||
+     (turn.query.startsWith("继续冲刺单元：") &&
+      /^已从《.+》冲刺计划恢复单元「.*」的(?:讲义验证题|生成变式题)，请继续作答。$/u.test(opening)));
+  if (opensExercise) return rest.join("\n\n");
+  if (opensPlanQuestion(turn) && /^已从《.+》冲刺计划(?:开始|继续)单元「.*」，为你打开第 .+ 题（可在下方真题卡直接作答或请求讲解）。$/u.test(opening)) {
+    return rest.join("\n\n");
+  }
+  return null;
+}
 
 const STATUS_LABELS: Record<StoredTurn["status"], string> = {
   running: "进行中",
@@ -220,6 +257,8 @@ export default function ConversationTurn({
   pendingActions,
   onConfirmPendingAction,
   onCancelPendingAction,
+  onRefreshPlanProposal,
+  studyPlans,
   unsavedDraft = false,
   downloads,
   onDownload,
@@ -238,8 +277,16 @@ export default function ConversationTurn({
   onRevealExerciseSolution,
   onSuggestionClick,
   onQuestionAction,
+  questionImages,
   questionOwners,
   questionSnapshots,
+  questionContinuations,
+  planQuestionPositions,
+  planStarts,
+  planFeedbackAction,
+  isPlanFeedback = false,
+  planFeedbackCorrect = false,
+  planCompletion,
   onJumpToQuestion,
   onJumpToExercise,
   onCorrectExercise,
@@ -274,12 +321,20 @@ export default function ConversationTurn({
   onSaveExerciseMistake,
 }: ConversationTurnProps) {
   const tutoring = turn.tutoring;
-  const business = turnBusinessStatus(turn);
+  const businessOutcome = turnBusinessStatus(turn);
+  const compositeItems = turn.composite_results ?? [];
+  const planProposalOnly = turn.status === "completed" && !turn.error &&
+    !!pendingActions?.some(({ action_type }) => action_type.startsWith("study_plan_")) &&
+    (businessOutcome === "needs_input" || businessOutcome === "succeeded" || !businessOutcome) &&
+    compositeItems.every(({ action, status }) => status !== "failed" &&
+      (action === "get_course_exam_profile" || action === "propose_study_plan"));
+  const business = planProposalOnly ? "succeeded" : businessOutcome;
   const hasIncompleteReply =
     turn.reply_status === "truncated" || turn.reply_status === "failed";
   const isNormalSuccess =
     !hasIncompleteReply &&
     (business === "succeeded" || (!business && turn.status === "completed"));
+  const planOpening = planOpeningText(turn, isNormalSuccess);
   const hasSavedResults = turn.status === "completed" || business === "partial" || business === "succeeded";
   const labels = { succeeded: "成功", partial: "部分完成", failed: "未完成", needs_input: "待补充" };
   const badgeClass = business === "succeeded" ? statusClass("completed") :
@@ -287,7 +342,6 @@ export default function ConversationTurn({
 
   const resultMessage =
     turn.result && "message" in turn.result ? turn.result.message : null;
-  const compositeItems = turn.composite_results ?? [];
   const questionId = turn.question?.question_id;
   const isBankLesson = turn.question?.review.approved && (
     turn.kind === "explain_question" || compositeItems.some((item) =>
@@ -297,7 +351,11 @@ export default function ConversationTurn({
       ),
     )
   );
-  const lesson = hasSavedResults && tutoring?.kind === "explanation" ? explanationBody(tutoring) : "";
+  const needsPlanSteps = tutoring?.kind === "explanation" && tutoring.final_answer === "待补充步骤后核对";
+  const lesson = hasSavedResults && tutoring?.kind === "explanation" ? explanationBody(tutoring, {
+    neutralFeedback: planFeedbackCorrect || isPlanFeedback,
+    stepsOnly: needsPlanSteps,
+  }) : "";
   const standaloneLesson = !!lesson && compositeItems.every((item) =>
     item.status === "success" &&
     ["tutoring", "explain_problem", "explain_question", "search_questions", "select_question", "introduce"].includes(item.action),
@@ -312,7 +370,8 @@ export default function ConversationTurn({
   const trimOldArtifactHint = (message: string) => hasMaterialReceipt
     ? message.replace(/(?:章节笔记(?:、知识图谱)?|知识图谱)已展示在下方。|点成果卡即可打开。|点「在会话中答题」开始。/gu, "")
     : message;
-  const rawAssistantText = trimOldArtifactHint(turn.assistant_message ?? "");
+  const rawAssistantText = planOpening ?? (planProposalOnly ? "" : (isPlanFeedback && turn.exercise &&
+      turn.assistant_message === "已完成作答评价。" ? "" : trimOldArtifactHint(turn.assistant_message ?? "")));
   const narration =
     turn.result?.kind === "found"
       ? stripDuplicatePaperList(rawAssistantText, turn.result.items)
@@ -345,6 +404,7 @@ export default function ConversationTurn({
     hasExerciseCard;
   const compositeRows = compositeItems
     .filter((item) => {
+      if (planProposalOnly) return false;
       if (assistantText && item.details?.rejected &&
           (item.details.tool === "generate_material_artifact" || item.details.tool === "solve_uploaded_exam")) {
         return false;
@@ -372,6 +432,7 @@ export default function ConversationTurn({
     compositeItems.some((item) =>
       [
         "select_question",
+        "search_questions",
         "explain_question",
         "view_question_answer",
         "generate_exercise",
@@ -399,8 +460,7 @@ export default function ConversationTurn({
     (turn.kind === "exercise" || turn.kind === "exercise_answer");
   const userText = turn.query.trim() || bubbleFallback(turn);
   // 一次查题可同时返回候选和选中对象；同一版本只保留一张，选中快照优先。
-  const questionKey = (card: NonNullable<StoredTurn["question"]>) =>
-    `${card.question_id}:${card.build_id}:${card.content_sha256}`;
+  const questionKey = questionCardKey;
   const selectedThisTurn = Boolean(turn.question?.selected && compositeItems.some((item) =>
     item.status === "success" && item.action === "select_question"));
   const candidates = selectedThisTurn && turn.question ? [turn.question] : (turn.question_results ?? []);
@@ -416,13 +476,17 @@ export default function ConversationTurn({
       references.set(key, snapshot ?? card);
       return null;
     }
-    return snapshot ? { ...card, ...snapshot, source_request_id: card.source_request_id ?? snapshot.source_request_id } : card;
+    return snapshot ? {
+      ...card, ...snapshot,
+      source_request_id: (card.selected && card.source_request_id) || snapshot.source_request_id || card.source_request_id,
+    } : card;
   };
   const shownQuestions = Array.from(questionRows.values()).map(presentCard).filter((card): card is QuestionCard => card !== null);
   const standaloneQuestion = turn.question && !selectedInResults ? presentCard(turn.question) : null;
   const hasQuestionCardButtons = shownQuestions.length > 0 || standaloneQuestion !== null;
   const suggestions = usableSuggestions(turn, isLatestTurn, hasActiveProblem).filter(
     (sug) => {
+      if (planFeedbackAction || planCompletion || planOpening !== null || planProposalOnly) return false;
       const intent = classifySuggestion(sug.label);
       if (hasQuestionCardButtons && (intent === "save" || intent === "practice")) {
         return false;
@@ -434,9 +498,14 @@ export default function ConversationTurn({
     },
   );
 
+  if (planOpening === "" && !hasQuestionCardButtons && exerciseRole !== "full" &&
+      !pendingActions?.length && !turn.rag_citations?.length) return null;
+  if (planOpening === "" && !hasQuestionCardButtons && !exercise &&
+      !pendingActions?.length && !turn.rag_citations?.length) return null;
+
   return (
     <li className="space-y-3" data-turn-request-id={turn.request_id}>
-      <div className="turn-user">
+      {planOpening === null && <div className="turn-user">
         {turn.workbench_source && onOpenWorkbenchSource && (
           <button type="button" className="quiet-button text-xs" onClick={() => onOpenWorkbenchSource(turn.workbench_source!)}>
             来自复习工作台 · {turn.workbench_source.label}
@@ -445,10 +514,10 @@ export default function ConversationTurn({
         <p className="turn-user-note whitespace-pre-wrap break-words">
           <MathText text={userText} />
         </p>
-      </div>
+      </div>}
 
-      <div className="turn-assistant">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="turn-assistant" id={`plan-evaluation-${turn.request_id}`}>
+        {planOpening === null && <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             {!isNormalSuccess && (
               <span
@@ -471,9 +540,10 @@ export default function ConversationTurn({
               {turn.kind === "exercise" ? "重试评价" : "重试未完成步骤"}
             </button>
           )}
-        </div>
+        </div>}
 
         <div className="min-w-0 space-y-3">
+          {planCompletion && <p role="status" className="plan-feedback-summary">{planCompletion}</p>}
           {business && business !== "succeeded" && turn.retry_hint && (
             <p className="text-xs leading-6 text-amber-900">{turn.retry_hint}</p>
           )}
@@ -500,7 +570,7 @@ export default function ConversationTurn({
                 interrupted={unsavedDraft && turn.status === "interrupted"}
               />
             ))}
-          {executionSteps && executionSteps.length > 0 && (
+          {executionSteps && executionSteps.length > 0 && !isPlanFeedback && !planProposalOnly && planOpening === null && (
             <TurnSteps steps={executionSteps} running={turn.status === "running" && !assistantText} />
           )}
 
@@ -519,6 +589,9 @@ export default function ConversationTurn({
                   busy={busy}
                   onConfirm={onConfirmPendingAction}
                   onCancel={onCancelPendingAction}
+                  onRefreshProposal={pa.action_type.startsWith("study_plan_") ? onRefreshPlanProposal : undefined}
+                  studyPlans={studyPlans}
+                  planStart={planStarts?.get(pa.id)}
                 />
               ))}
             </div>
@@ -827,6 +900,9 @@ export default function ConversationTurn({
               message={turn.question_result_message}
               busy={busy}
               onAction={onQuestionAction}
+              continuations={questionContinuations}
+              planPositions={planQuestionPositions}
+              processImages={questionImages}
             />
           )}
 
@@ -835,9 +911,12 @@ export default function ConversationTurn({
               card={standaloneQuestion}
               busy={busy}
               onAction={onQuestionAction}
+              continuation={questionContinuations?.get(questionKey(standaloneQuestion))}
+              planPosition={planQuestionPositions?.get(questionKey(standaloneQuestion))}
+              processImages={questionImages}
             />
           )}
-          {hasSavedResults && isQuestionRelatedTurn && Array.from(references, ([key, card]) => (
+          {hasSavedResults && planOpening === null && !isPlanFeedback && isQuestionRelatedTurn && Array.from(references, ([key, card]) => (
             <div key={key} className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600"
               data-question-reference={key}>
               <span>当前关联第 {card.number_label} 题</span>
@@ -853,7 +932,7 @@ export default function ConversationTurn({
               busy={busy}
               onJump={() => onJumpToExercise?.(exercise.id)}
               onCorrect={
-                onCorrectExercise ? () => onCorrectExercise(exercise.id) : undefined
+                !planFeedbackAction && onCorrectExercise ? () => onCorrectExercise(exercise.id) : undefined
               }
               mistakeRecord={hasRecordCard ? null : mistakeRecordForExercise}
               savingMistake={savingMistakeRootId === exercise.root_problem_id}
@@ -906,6 +985,8 @@ export default function ConversationTurn({
 
           {hasSavedResults &&
             tutoring?.kind === "explanation" && (
+              <div className={needsPlanSteps ? "plan-feedback-result plan-feedback-result--supplement"
+                : isPlanFeedback && turn.question ? "plan-feedback-result" : undefined}>
               <ProblemCard
                 result={tutoring}
                 showStatement={!turn.question}
@@ -916,6 +997,7 @@ export default function ConversationTurn({
                 onCorrect={onCorrect}
                 onSupplement={onSupplement}
               />
+              </div>
             )}
 
           {hasSavedResults &&
@@ -1041,6 +1123,8 @@ export default function ConversationTurn({
               这一轮仍在进行中。若长时间没有变化，请刷新会话记录确认状态。
             </p>
           )}
+
+          {planFeedbackAction}
 
           {/* 快捷建议操作：只在最新一轮展示仍然有效的建议 */}
           {suggestions.length > 0 && (

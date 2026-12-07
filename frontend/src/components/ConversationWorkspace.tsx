@@ -9,7 +9,20 @@ import {
 } from "react";
 import ConversationList from "./ConversationList";
 import ConversationMaterialPanel from "./ConversationMaterialPanel";
-import ConversationTurn from "./ConversationTurn";
+import ConversationTurn, { opensPlanQuestion } from "./ConversationTurn";
+import { questionCardKey, type QuestionContinuation, type StudyPlanQuestionPosition } from "./QuestionCard";
+import PendingActionCard, { type PendingActionView } from "./PendingActionCard";
+import StudyPlanPanel from "./StudyPlanPanel";
+import {
+  listStudyPlans,
+  MAX_STUDY_PLAN_DAILY_MINUTES,
+  proposeStudyPlanSkipItem,
+  proposeStudyPlanUpdate,
+  requestNextVerificationQuestion,
+  startStudyPlanItem,
+  type StudyPlanItemView,
+  type StudyPlanView,
+} from "../lib/studyPlansApi";
 import { type ExecutionStep } from "./TurnSteps";
 import { type ExerciseDraftImage } from "./ExerciseCard";
 import ReviewWorkbench from "./ReviewWorkbench";
@@ -165,6 +178,18 @@ const MAX_FILES = 4;
 const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 const MATERIAL_PROGRESS_POLL_MS = 1_200;
 const MATERIAL_PROGRESS_MAX_POLL_MS = 30_000;
+
+function matchesPlanQuestion(item: StudyPlanItemView, question: QuestionCard): boolean {
+  return item.active_question_id === question.question_id &&
+    item.active_build_id === question.build_id &&
+    item.active_content_sha256 === question.content_sha256;
+}
+
+function planItemAnchor(item: StudyPlanItemView): string | null {
+  if (item.active_exercise_id) return `exercise-card-${item.active_exercise_id}`;
+  if (!item.active_question_id || !item.active_build_id || !item.active_content_sha256) return null;
+  return `question-${item.active_question_id}:${item.active_build_id}:${item.active_content_sha256}`;
+}
 
 function readStoredId(key: string): string | null {
   try {
@@ -376,6 +401,11 @@ export default function ConversationWorkspace({
   const regeneratingReplyRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const positionedPlanRef = useRef(false);
+  const readerMovementRef = useRef(0);
+  const restorePlanPositionRef = useRef<string | null>(null);
+  const firstSendConversationRef = useRef<string | null>(null);
+  const creatingConversationRef = useRef(false);
 
   const updateLive = useCallback((value: LiveState | null) => {
     liveRef.current = value;
@@ -410,10 +440,17 @@ export default function ConversationWorkspace({
   }, []);
 
   const handleMessageScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
+    if (positionedPlanRef.current) return;
     const container = event.currentTarget;
     stickToBottomRef.current =
       container.scrollHeight - container.scrollTop - container.clientHeight < 120;
   }, []);
+
+  const noteReaderMovement = () => {
+    readerMovementRef.current += 1;
+    restorePlanPositionRef.current = null;
+    positionedPlanRef.current = false;
+  };
 
   // 启动时读取会话列表；只有列表确认存在时才恢复上次打开的会话。
   useEffect(() => {
@@ -435,6 +472,7 @@ export default function ConversationWorkspace({
           return;
         }
         if (payload.items.some((item) => item.id === stored)) {
+          if (!target) restorePlanPositionRef.current = stored;
           currentIdRef.current = stored;
           setCurrentId(stored);
         } else {
@@ -491,9 +529,175 @@ export default function ConversationWorkspace({
     [],
   );
 
+  const [studyPlans, setStudyPlans] = useState<StudyPlanView[]>([]);
+  const [planExpanded, setPlanExpanded] = useState(false);
+  const [planOperation, setPlanOperation] = useState<{ conversationId: string; turnId?: string } | null>(null);
+  const planOperationRef = useRef(planOperation);
+  const planReadRef = useRef(0);
+  const [planScroll, setPlanScroll] = useState<{
+    conversationId: string; anchor: string; movement: number; focusSteps?: boolean;
+  } | null>(null);
+  const [questionContinuation, setQuestionContinuation] = useState<{
+    conversationId: string; key: string; draft: QuestionContinuation;
+  } | null>(null);
+  const [studyPlanNotice, setStudyPlanNotice] = useState<string | null>(null);
+  const [planFeedbackError, setPlanFeedbackError] = useState<{
+    turnId: string; message: string; noPracticeAvailable?: boolean;
+  } | null>(null);
+
+  const loadStudyPlans = useCallback(async () => {
+    const token = ++planReadRef.current;
+    try {
+      const items = await listStudyPlans();
+      if (token === planReadRef.current) setStudyPlans(items);
+    } catch {
+      // 计划列表读取失败不阻断既有会话与查题流程
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStudyPlans();
+  }, [currentId, loadStudyPlans]);
+
+  const openPlanItem = useCallback(
+    async (planId: string, itemId: string, verify = false, turnId?: string, continueElsewhere = false) => {
+      const cid = currentIdRef.current;
+      if (!cid || planOperationRef.current?.conversationId === cid ||
+          submittingRef.current || liveRef.current || regeneratingReplyRef.current) return;
+      const operation = { conversationId: cid, turnId };
+      const sequence = streamSeqRef.current;
+      const movement = readerMovementRef.current;
+      planOperationRef.current = operation;
+      setPlanOperation(operation);
+      setPlanExpanded(false);
+      restorePlanPositionRef.current = null;
+      setStudyPlanNotice(null);
+      setPlanFeedbackError(null);
+      const showError = (message: string, noPracticeAvailable = false) => {
+        if (turnId) setPlanFeedbackError({ turnId, message, noPracticeAvailable });
+        else setStudyPlanNotice(message);
+      };
+      try {
+        const attempted = new Set<string>();
+        let target = itemId;
+        let res: Awaited<ReturnType<typeof startStudyPlanItem> | ReturnType<typeof requestNextVerificationQuestion>>;
+        for (;;) {
+          attempted.add(target);
+          res = verify && target === itemId
+            ? await requestNextVerificationQuestion(planId, target, cid)
+            : await startStudyPlanItem(planId, target, cid);
+          if (!isCurrentOperation(cid, sequence)) {
+            void loadStudyPlans();
+            return;
+          }
+          if (res.plan.id !== planId || res.item.id !== target) {
+            showError("暂时无法确认题目归属，请刷新会话后重试。");
+            return;
+          }
+          ++planReadRef.current;
+          const updatedPlan = res.plan;
+          setStudyPlans((prev) => prev.map((plan) => plan.id === planId ? updatedPlan : plan));
+          if (res.status !== "no_question_available") break;
+
+          const fallback = continueElsewhere && updatedPlan.status === "active" &&
+            updatedPlan.items.find(({ id, status }) => !attempted.has(id) && status !== "passed" && status !== "skipped");
+          if (!fallback) {
+            showError(continueElsewhere ? "暂时没有新的题可以练。" : res.message, continueElsewhere);
+            return;
+          }
+          target = fallback.id;
+        }
+        stickToBottomRef.current = false;
+        const detail = await loadDetail(cid, { preserveOnError: true });
+        if (!isCurrentOperation(cid, sequence)) return;
+        const item = res.item;
+        const opened = detail?.turns.find((turn) => turn.request_id === res.turn_request_id);
+        const candidates = [
+          opened?.question, ...(opened?.question_results ?? []), detail?.active_question,
+          ...(detail?.turns.flatMap((turn) => [turn.question, ...(turn.question_results ?? [])]) ?? []),
+        ];
+        const question = candidates.find((card) => card && matchesPlanQuestion(item, card) && !card.review.stale);
+        const exercise = [opened?.exercise, detail?.active_exercise, ...(detail?.turns.map((turn) => turn.exercise) ?? [])]
+          .find((candidate) => candidate?.id === item.active_exercise_id && candidate?.conversation_id === cid);
+        const anchor = item.active_conversation_id !== cid ? null
+          : item.active_exercise_id && exercise?.id === item.active_exercise_id && exercise.conversation_id === cid
+            ? `exercise-card-${exercise.id}`
+            : question
+              ? `question-${questionCardKey(question)}`
+              : null;
+        if (detail && anchor) {
+          if (target !== itemId) {
+            setStudyPlanNotice(`原单元暂无可用新题，先练「${item.knowledge_point}」。`);
+          }
+          setPlanScroll({ conversationId: cid, anchor, movement });
+          setListState((prev) => prev.phase === "ready" ? {
+            ...prev, items: prev.items.map((entry) => entry.id === cid ? detail.conversation : entry),
+          } : prev);
+        } else {
+          showError("题目已保存，暂时没有定位到。可以从计划继续打开。");
+        }
+      } catch (error) {
+        if (isCurrentOperation(cid, sequence)) {
+          showError(error instanceof Error ? error.message : "打开题目失败，请稍后重试。");
+        }
+      } finally {
+        if (planOperationRef.current === operation) {
+          planOperationRef.current = null;
+          setPlanOperation(null);
+        }
+      }
+    },
+    [isCurrentOperation, loadDetail, loadStudyPlans],
+  );
+
+  const openPlanProposal = useCallback(
+    async (makeProposal: (conversationId: string) => Promise<PendingActionView>, fallback: string) => {
+      const cid = currentIdRef.current;
+      if (!cid || planOperationRef.current?.conversationId === cid || submittingRef.current || liveRef.current) return;
+      const sequence = streamSeqRef.current;
+      const movement = readerMovementRef.current;
+      const operation = { conversationId: cid };
+      planOperationRef.current = operation;
+      setPlanOperation(operation);
+      setPlanExpanded(false);
+      setStudyPlanNotice(null);
+      try {
+        const proposal = await makeProposal(cid);
+        if (!isCurrentOperation(cid, sequence)) return;
+        stickToBottomRef.current = false;
+        await loadDetail(cid, { preserveOnError: true });
+        if (isCurrentOperation(cid, sequence)) {
+          setPlanScroll({ conversationId: cid, anchor: `plan-proposal-${proposal.id}`, movement });
+        }
+      } catch (error) {
+        if (isCurrentOperation(cid, sequence)) setStudyPlanNotice(error instanceof Error ? error.message : fallback);
+      } finally {
+        if (planOperationRef.current === operation) {
+          planOperationRef.current = null;
+          setPlanOperation(null);
+        }
+      }
+    },
+    [isCurrentOperation, loadDetail],
+  );
+
+  const handleProposePlanUpdate = (plan: StudyPlanView) => openPlanProposal((cid) => proposeStudyPlanUpdate(plan.id, {
+    conversation_id: cid, target_date: plan.target_date,
+    // 历史计划可能已保存不合理的分钟数，仍允许打开提案纠正。
+    daily_minutes: plan.daily_minutes <= MAX_STUDY_PLAN_DAILY_MINUTES ? plan.daily_minutes : 120,
+  }), "生成调整提案失败。");
+
+  const handleProposePlanSkipItem = (planId: string, itemId: string) => openPlanProposal(
+    (cid) => proposeStudyPlanSkipItem(planId, itemId, { conversation_id: cid }), "生成跳过确认失败。",
+  );
+
   useEffect(() => {
     if (!currentId) {
       setDetailState({ phase: "idle" });
+      return;
+    }
+    if (firstSendConversationRef.current === currentId) {
+      firstSendConversationRef.current = null;
       return;
     }
     setDetailState({ phase: "loading" });
@@ -540,12 +744,19 @@ export default function ConversationWorkspace({
       submittingRef.current = false;
       setSubmitting(false);
       stickToBottomRef.current = true;
+      positionedPlanRef.current = false;
       updateLive(null);
       // 切换会话时旧请求的临时正文必须一起清掉：迟到的片段会因操作序号变化
       // 被忽略，但已经显示出来的半截文字不能留在新会话页面上。
       setStreamDraft(null);
       setNotice(null);
       setErrorNotice(null);
+      setPlanScroll(null);
+      restorePlanPositionRef.current = null;
+      setPlanExpanded(false);
+      setQuestionContinuation(null);
+      setPlanFeedbackError(null);
+      setStudyPlanNotice(null);
       if (initialReview.current?.conversationId !== conversationId) closeWorkbench();
       setLibraryOpen(false);
       setDeleteConfirm(null);
@@ -565,10 +776,9 @@ export default function ConversationWorkspace({
     [activeStorageKey, closeWorkbench, setPendingFiles, updateLive],
   );
 
-  const handleCreate = useCallback(async () => {
-    if (creating) {
-      return;
-    }
+  const createWorkspaceConversation = useCallback(async () => {
+    if (creatingConversationRef.current) return null;
+    creatingConversationRef.current = true;
     setCreating(true);
     setNotice(null);
 
@@ -579,13 +789,21 @@ export default function ConversationWorkspace({
           ? { phase: "ready", items: [created, ...current.items] }
           : { phase: "ready", items: [created] },
       );
-      openConversation(created.id);
+      return created;
     } catch (error) {
       setNotice(toMessage(error));
+      return null;
     } finally {
+      creatingConversationRef.current = false;
       setCreating(false);
     }
-  }, [creating, openConversation]);
+  }, []);
+
+  const handleCreate = useCallback(async () => {
+    const previous = currentIdRef.current;
+    const created = await createWorkspaceConversation();
+    if (created && currentIdRef.current === previous) openConversation(created.id);
+  }, [createWorkspaceConversation, openConversation]);
 
   // 从学习记忆跳回某次会话：同一个 id 只切一次，之后仍可自由切换。
   const openedRequestRef = useRef<string | null>(null);
@@ -794,20 +1012,13 @@ export default function ConversationWorkspace({
             },
           };
         });
-        setExerciseImageNotices((current) => ({
-          ...current,
-          [conversationId]: {
-            ...(current[conversationId] ?? {}),
-            [exerciseId]: msg,
-          },
-        }));
       }
     },
     [refreshUsage],
   );
 
   const addExerciseImages = useCallback(
-    (exerciseId: string, incoming: File[]) => {
+    (exerciseId: string, incoming: File[], limit = MAX_FILES) => {
       const conversationId = currentIdRef.current;
       if (!conversationId || incoming.length === 0) {
         return;
@@ -828,8 +1039,8 @@ export default function ConversationWorkspace({
       let noticeText: string | null = null;
 
       for (const file of incoming) {
-        if (existing.length + accepted.length >= MAX_FILES) {
-          noticeText = "一题最多上传 4 张过程图。";
+        if (existing.length + accepted.length >= limit) {
+          noticeText = exerciseId.startsWith("question:") ? "一题最多上传 2 张过程图。" : "一题最多上传 4 张过程图。";
           break;
         }
         const localError = validateLocalImage(file);
@@ -980,8 +1191,8 @@ export default function ConversationWorkspace({
       if (submittingRef.current || regeneratingReplyRef.current) {
         return;
       }
-      const conversationId = currentIdRef.current;
-      if (!conversationId) {
+      let targetConversationId = currentIdRef.current;
+      if (targetConversationId && planOperationRef.current?.conversationId === targetConversationId) {
         return;
       }
       // 题卡选中、查看答案、保存错题等操作后端明确不调用模型；额度耗尽时
@@ -1012,6 +1223,17 @@ export default function ConversationWorkspace({
           !(kindOverride === "exercise" && (options.studentAnswer?.trim() || options.solutionText?.trim() || uploadedAttachments.length > 0))) {
         return;
       }
+      if (!targetConversationId) {
+        if (kindOverride || !text) return;
+        const created = await createWorkspaceConversation();
+        if (!created || currentIdRef.current !== null) return;
+        targetConversationId = created.id;
+        firstSendConversationRef.current = created.id;
+        openConversation(created.id);
+        setDraft(text);
+        setDetailState({ phase: "ready", detail: { conversation: created, active_problem: null, turns: [], record: null } });
+      }
+      const conversationId = targetConversationId;
 
       let kind: TurnKind | "auto" = kindOverride ?? "auto";
       if (!kindOverride) {
@@ -1046,8 +1268,16 @@ export default function ConversationWorkspace({
       chatAbortByConvRef.current.set(conversationId, controller);
       setNotice(null);
       setErrorNotice(null);
-      stickToBottomRef.current = true;
-      scrollToBottom("auto");
+      const evaluationMovement = readerMovementRef.current;
+      const hasWork = options.studentAnswer || options.solutionText || uploadedAttachments.some(({ role }) => role === "solution");
+      const evaluatingPlan = Boolean(hasWork && studyPlans.some((plan) => plan.items.some((item) =>
+        item.active_conversation_id === conversationId && (
+          (options.questionId && item.active_question_id === options.questionId) ||
+          (options.exerciseId && item.active_exercise_id === options.exerciseId)
+        ))));
+      stickToBottomRef.current = !evaluatingPlan;
+      positionedPlanRef.current = evaluatingPlan;
+      if (!evaluatingPlan) scrollToBottom("auto");
       let paperQueryActive = false;
       let triggeredMaterialProgress = false;
       const submittedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -1280,10 +1510,21 @@ export default function ConversationWorkspace({
         }
         const stored = detail?.turns.find((turn) => turn.request_id === requestId);
         const outcome = stored ? turnBusinessStatus(stored) : result.business_status;
+        const savedExerciseAssessmentFailed = evaluatingPlan && stored?.kind === "exercise" &&
+          Boolean(stored.exercise?.attempts?.some((attempt) => attempt.request_id === requestId && !attempt.evaluation));
+        const proposal = detail?.pending_actions?.find((action) => action.turn_request_id === requestId &&
+          action.status === "pending" && action.action_type.startsWith("study_plan_"));
+        if (proposal) {
+          stickToBottomRef.current = false;
+          setPlanScroll({ conversationId, anchor: `plan-proposal-${proposal.id}`, movement: evaluationMovement });
+        } else if (savedExerciseAssessmentFailed || (evaluatingPlan && outcome !== "failed" && outcome !== "partial" &&
+            (result.tutoring?.kind === "explanation" || result.evaluation))) {
+          setPlanScroll({ conversationId, anchor: `plan-evaluation-${requestId}`, movement: evaluationMovement });
+        }
         if (outcome === "failed" || outcome === "partial") {
           const actions = stored?.composite_results ?? result.composite_results ?? [];
           const isExamReply = actions.some((item) => item.action === "solve_uploaded_exam");
-          if (!isExamReply || !result.assistant_message) {
+          if (!savedExerciseAssessmentFailed && (!isExamReply || !result.assistant_message)) {
             setErrorNotice(result.assistant_message ?? "本轮业务尚未完成，草稿已保留，请查看结果并按提示恢复。");
           }
         } else {
@@ -1383,7 +1624,11 @@ export default function ConversationWorkspace({
             return;
           }
           const stored = detail?.turns.find((turn) => turn.request_id === requestId);
-          if (stored && stored.status !== "running" && turnBusinessStatus(stored) === "succeeded") {
+          if (evaluatingPlan && stored?.kind === "explain_question" && stored.status === "failed" &&
+              stored.error?.code === "TUTORING_FAILED") {
+            setErrorNotice(null);
+            setPlanScroll({ conversationId, anchor: `plan-evaluation-${requestId}`, movement: evaluationMovement });
+          } else if (stored && stored.status !== "running" && turnBusinessStatus(stored) === "succeeded") {
             setErrorNotice(null);
             setNotice("服务端已完成这一轮；已恢复记录，输入草稿保留。");
           } else if (uncertain && !stored) {
@@ -1406,18 +1651,24 @@ export default function ConversationWorkspace({
           submittingRef.current = false;
           setSubmitting(false);
           abortRef.current = null;
+          if (options.studentAnswer || options.retryOf || studyPlans.length > 0) {
+            void loadStudyPlans();
+          }
         }
         void refreshUsage();
       }
     },
     [
       activeProblem,
+      createWorkspaceConversation,
       detailState,
       draft,
       isCurrentOperation,
       loadDetail,
+      loadStudyPlans,
       materialStudyTarget,
       mode,
+      openConversation,
       onLearningChanged,
       refreshList,
       refreshUsage,
@@ -1425,6 +1676,7 @@ export default function ConversationWorkspace({
       sourceOptions,
       sourcePaperId,
         scrollToBottom,
+      studyPlans,
       targetProblem,
       updateLive,
       usage,
@@ -1729,6 +1981,8 @@ export default function ConversationWorkspace({
       action: "select" | "explain" | "view" | "exercise" | "record" | "answer",
       card: QuestionCard,
       answer?: string,
+      solutionText?: string,
+      attachments?: AttachmentInput[],
     ) => {
       if (action === "exercise" || action === "record") {
         if (!card.source_request_id) {
@@ -1752,20 +2006,24 @@ export default function ConversationWorkspace({
       }
       if (action === "answer") {
         const trimmed = answer?.trim() ?? "";
-        if (!trimmed) return;
+        const trimmedSol = solutionText?.trim() ?? "";
+        if (!trimmed && !attachments?.length) return;
         if (card.options.length > 0) {
           if (!card.options.some((option) => option.label === trimmed)) return;
           void submit("explain_question", `这道题我选 ${trimmed}，请核对并讲解。`, {
             questionId: card.question_id,
             questionSourceTurn: card.source_request_id,
             studentAnswer: trimmed,
+            ...(trimmedSol ? { solutionText: trimmedSol } : {}),
           });
           return;
         }
-        void submit("explain_question", `我的答案是：${trimmed}，请核对并讲解。`, {
+        void submit("explain_question", trimmed ? `我的答案是：${trimmed}，请核对并讲解。` : "请评价我上传的手写过程。", {
           questionId: card.question_id,
           questionSourceTurn: card.source_request_id,
           studentAnswer: trimmed,
+          ...(trimmedSol ? { solutionText: trimmedSol } : {}),
+          ...(attachments?.length ? { uploadedAttachments: attachments } : {}),
         });
         return;
       }
@@ -1783,7 +2041,7 @@ export default function ConversationWorkspace({
         // Explicitly asking to view the answer opens the existing main card.
         // Later lecture/history turns still keep it collapsed by default.
         window.setTimeout(() => {
-          const key = `${card.question_id}:${card.build_id}:${card.content_sha256}`;
+          const key = questionCardKey(card);
           const answer = document.getElementById(`question-${key}`)?.querySelector<HTMLDetailsElement>("details[data-question-answer]");
           if (answer) {
             answer.open = true;
@@ -2700,13 +2958,14 @@ export default function ConversationWorkspace({
   }, [listState.phase, visibleConversations.length, onCountChange]);
   const currentConversation =
     detailState.phase === "ready" ? detailState.detail.conversation : null;
+  const openingPlanItem = planOperation !== null && planOperation.conversationId === currentId;
   const canSubmit =
     currentId !== null &&
     detailState.phase === "ready" &&
-    !submitting &&
+    !submitting && !openingPlanItem &&
     regeneratingReplyId === null &&
     !quotaBlocksRequests(usage);
-  const busy = submitting || live !== null || regeneratingReplyId !== null;
+  const busy = submitting || live !== null || regeneratingReplyId !== null || openingPlanItem;
   const imagesBlocked = quotaBlocksImages(usage);
 
   // 每道练习只保留一张题目主卡；其余出现该练习的轮次按 request_id 对应到具体一次作答，
@@ -2723,29 +2982,295 @@ export default function ConversationWorkspace({
   const questionPresentation = useMemo(() => {
     const owners = new Map<string, string>();
     const snapshots = new Map<string, QuestionCard>();
+    const planQuestionKeys = new Set<string>();
+    const merge = (card: QuestionCard) => {
+      const key = questionCardKey(card);
+      const previous = snapshots.get(key);
+      snapshots.set(key, {
+        ...previous, ...card,
+        selected: Boolean(previous?.selected || card.selected),
+        answer_revealed: Boolean(previous?.answer_revealed || card.answer_revealed),
+        answer_detail: card.answer_detail ?? previous?.answer_detail,
+        answer_revealed_at: card.answer_revealed_at ?? previous?.answer_revealed_at,
+        source_request_id: (card.selected && card.source_request_id) || previous?.source_request_id || card.source_request_id,
+        reference_code: card.reference_code ?? previous?.reference_code,
+        code_blocks: card.code_blocks?.length ? card.code_blocks : previous?.code_blocks,
+        code_annotations: card.code_annotations?.length ? card.code_annotations : previous?.code_annotations,
+        independent_solutions: card.independent_solutions?.length ? card.independent_solutions : previous?.independent_solutions,
+        code_examples: card.code_examples?.length ? card.code_examples : previous?.code_examples,
+      });
+    };
     if (detailState.phase === "ready") {
       for (const turn of detailState.detail.turns) {
-        if (!turn.question) continue;
-        const card = turn.question;
-        const key = `${card.question_id}:${card.build_id}:${card.content_sha256}`;
-        if (!owners.has(key)) owners.set(key, turn.request_id);
-        const previous = snapshots.get(key);
-        snapshots.set(key, {
-          ...previous, ...card,
-          answer_revealed: Boolean(previous?.answer_revealed || card.answer_revealed),
-          answer_detail: card.answer_detail ?? previous?.answer_detail,
-          answer_revealed_at: card.answer_revealed_at ?? previous?.answer_revealed_at,
-          source_request_id: previous?.source_request_id ?? card.source_request_id,
-          reference_code: card.reference_code ?? previous?.reference_code,
-          code_blocks: card.code_blocks?.length ? card.code_blocks : previous?.code_blocks,
-          code_annotations: card.code_annotations?.length ? card.code_annotations : previous?.code_annotations,
-          independent_solutions: card.independent_solutions?.length ? card.independent_solutions : previous?.independent_solutions,
-          code_examples: card.code_examples?.length ? card.code_examples : previous?.code_examples,
-        });
+        const outcome = turnBusinessStatus(turn);
+        if (turn.status !== "completed" && outcome !== "succeeded" && outcome !== "partial") continue;
+        if (turn.question && opensPlanQuestion(turn)) planQuestionKeys.add(questionCardKey(turn.question));
+        const selected = turn.question?.selected && turn.composite_results?.some(
+          ({ action, status }) => action === "select_question" && status === "success",
+        );
+        const cards = selected ? [] : [...(turn.question_results ?? [])];
+        if (turn.question) cards.push(turn.question);
+        for (const card of cards) {
+          const key = questionCardKey(card);
+          if (!owners.has(key)) owners.set(key, turn.request_id);
+          merge(card);
+        }
+      }
+      const active = detailState.detail.active_question;
+      if (active && owners.has(questionCardKey(active))) merge(active);
+    }
+    return { owners, snapshots, planQuestionKeys };
+  }, [detailState]);
+
+  const planQuestionPositions = useMemo(() => {
+    const positions = new Map<string, StudyPlanQuestionPosition>();
+    if (detailState.phase !== "ready") return positions;
+    const plansById = new Map(studyPlans.map((plan) => [plan.id, plan]));
+    for (const turn of detailState.detail.turns) {
+      if (!turn.question || !opensPlanQuestion(turn)) continue;
+      const ids = turn.composite_results?.[0]?.details;
+      const plan = plansById.get(String(ids?.plan_id));
+      const index = plan?.items.findIndex(({ id }) => id === ids?.plan_item_id) ?? -1;
+      if (plan && index >= 0) {
+        positions.set(questionCardKey(turn.question), { unit: index + 1, total: plan.items.length, topic: plan.items[index].knowledge_point });
       }
     }
-    return { owners, snapshots };
-  }, [detailState]);
+    for (const plan of studyPlans) plan.items.forEach((item, index) => {
+      if (item.active_conversation_id !== currentId || !item.active_question_id) return;
+      const key = planItemAnchor(item)?.slice("question-".length);
+      if (key && questionPresentation.owners.has(key)) {
+        positions.set(key, {
+          unit: index + 1, total: plan.items.length, topic: item.knowledge_point,
+          canPracticeAfterReveal: plan.status === "active" && (item.status === "in_progress" || item.status === "needs_review"),
+        });
+      }
+    });
+    return positions;
+  }, [currentId, detailState, questionPresentation.owners, studyPlans]);
+
+  const planFeedback = useMemo(() => {
+    const actions = new Map<string, {
+      planId: string; itemId: string;
+      label: "继续练习" | "换题验证" | "下一单元" | "重新核对";
+      editLabel?: "补充步骤" | "订正本题";
+      message?: string | null;
+      selectedAnswer?: string;
+      resumeTopic?: string;
+    }>();
+    const evaluatedTurns = new Set<string>();
+    const correctTurns = new Set<string>();
+    const summaries = new Map<string, { text: string; completed?: boolean }>();
+    const inlineItems = new Set<string>();
+    if (detailState.phase !== "ready" || detailState.detail.conversation.id !== currentId) {
+      return { actions, evaluatedTurns, correctTurns, summaries, inlineItems };
+    }
+    const turns = detailState.detail.turns;
+    const turnsById = new Map(turns.map((turn) => [turn.request_id, turn]));
+    for (const plan of studyPlans) {
+      const next = plan.items.find(({ status }) => status !== "passed" && status !== "skipped");
+      let hasNextAction = false;
+      let hasCompletion = false;
+      for (const turn of [...turns].reverse()) {
+        const problem = turn.tutoring?.kind === "explanation" ? turn.tutoring.problem : null;
+        const attempt = turn.exercise?.attempts?.find(({ request_id }) => request_id === turn.request_id);
+        const question = turn.question;
+        const item = plan.items.find((candidate) => candidate.active_conversation_id === currentId && (
+          (question && problem && (problem.student_answer_text || problem.solution_text ||
+            problem.attachments.some(({ role }) => role === "solution")) && candidate.active_attempt_id === problem.id &&
+            matchesPlanQuestion(candidate, question)) ||
+          (attempt?.evaluation && candidate.active_attempt_id === attempt.id &&
+            candidate.active_exercise_id === turn.exercise?.id)
+        ));
+        if (!item) continue;
+        evaluatedTurns.add(turn.request_id);
+        if (item.attempt_feedback?.is_correct || item.status === "passed") correctTurns.add(turn.request_id);
+        if ((plan.status !== "active" && plan.status !== "completed") || turn.status !== "completed" || turn.error ||
+            question?.review.stale || item.status === "skipped") continue;
+        if (item.status === "passed") {
+          if (plan.status === "completed" && !hasCompletion) {
+            const skipped = plan.counts.skipped ? ` · 跳过 ${plan.counts.skipped}` : "";
+            summaries.set(turn.request_id, {
+              text: `冲刺完成 · 过关 ${plan.counts.passed}/${plan.counts.total}${skipped}`,
+              completed: true,
+            });
+            hasCompletion = true;
+            continue;
+          }
+          summaries.set(turn.request_id, { text: "本单元已过关" });
+          if (!next || hasNextAction) continue;
+          const nextOwner = next.active_conversation_id !== currentId ? undefined
+            : next.active_exercise_id
+              ? turns.find((entry) => entry.exercise?.id === next.active_exercise_id)?.request_id
+              : questionPresentation.owners.get(`${next.active_question_id}:${next.active_build_id}:${next.active_content_sha256}`);
+          if (nextOwner && (turnsById.get(nextOwner)?.seq ?? 0) > turn.seq) {
+            hasNextAction = true;
+            continue;
+          }
+          actions.set(turn.request_id, {
+            planId: plan.id, itemId: next.id, label: "下一单元",
+            resumeTopic: next.status !== "pending" ? next.knowledge_point : undefined,
+          });
+          summaries.set(turn.request_id, { text: `本单元已过关 · ${plan.counts.passed}/${plan.counts.total}` });
+          inlineItems.add(next.id);
+          hasNextAction = true;
+        } else if (plan.status === "active") {
+          const feedback = item.attempt_feedback;
+          const verify = feedback
+            ? feedback.action === "verify_with_new_question" || feedback.action === "check_material_and_retest"
+            : item.recent_diagnosis !== "calculation_error" &&
+              (item.status === "needs_review" || item.recent_diagnosis === "concept_confusion");
+          const selectedAnswer = problem?.student_answer_text?.trim();
+          const recheck = !verify && question?.question_type === "choice" &&
+            question.options.some((option) => option.label === selectedAnswer);
+          const canSupplement = question?.question_type !== "choice";
+          actions.set(turn.request_id, {
+            planId: plan.id, itemId: item.id,
+            label: recheck ? "重新核对" : verify || !canSupplement ? "换题验证" : "继续练习",
+            editLabel: !verify && canSupplement
+              ? feedback?.action === "retry_calculation" || item.recent_diagnosis === "calculation_error"
+                ? "订正本题" : "补充步骤"
+              : undefined,
+            message: feedback?.message ?? (verify ? "请用一道同类题独立验证这个单元。" : null),
+            selectedAnswer: recheck ? selectedAnswer : undefined,
+          });
+          inlineItems.add(item.id);
+        }
+      }
+    }
+    return { actions, evaluatedTurns, correctTurns, summaries, inlineItems };
+  }, [currentId, detailState, questionPresentation, studyPlans]);
+
+  const questionContinuations = questionContinuation?.conversationId === currentId &&
+    planFeedback.actions.get(questionContinuation.draft.requestId)?.editLabel
+    ? new Map([[questionContinuation.key, questionContinuation.draft]]) : undefined;
+
+  const planStarts = new Map<string, { label: string; onStart: () => void }>();
+  const primaryPlanItems = new Set(planFeedback.inlineItems);
+  const pendingActions = detailState.phase === "ready" ? detailState.detail.pending_actions ?? [] : [];
+  for (const action of [...pendingActions].reverse()) {
+    if (action.status !== "confirmed" || action.action_type !== "study_plan_create") continue;
+    const plan = studyPlans.find(({ id, status }) => id === action.result?.plan_id && status === "active");
+    const item = plan?.items[0];
+    if (!plan || !item || item.status !== "pending" || primaryPlanItems.has(item.id)) continue;
+    planStarts.set(action.id, { label: `开始第 1 单元 · ${item.knowledge_point}`,
+      onStart: () => void openPlanItem(plan.id, item.id, false, action.turn_request_id) });
+    primaryPlanItems.add(item.id);
+  }
+  const activeDetail = detailState.phase === "ready" && detailState.detail.conversation.id === currentId
+    ? detailState.detail : null;
+  const currentPlanItems = studyPlans.flatMap((plan) => plan.status !== "active" ? [] : plan.items.filter((item) =>
+    item.active_conversation_id === currentId && (item.status === "in_progress" || item.status === "needs_review")));
+  const activeContextItem = currentPlanItems.find((item) =>
+    (activeDetail?.active_question && matchesPlanQuestion(item, activeDetail.active_question)) ||
+    (activeDetail?.active_exercise && item.active_exercise_id === activeDetail.active_exercise.id));
+  const contextItem = activeContextItem ?? currentPlanItems[0];
+  const contextPlan = studyPlans.find((plan) => plan.id === contextItem?.plan_id);
+  const lastSavedTurnId = savedTurns[savedTurns.length - 1]?.request_id;
+  const useCompactComposer = Boolean(contextPlan || planFeedback.actions.size || planStarts.size ||
+    (lastSavedTurnId && planFeedback.summaries.has(lastSavedTurnId)) ||
+    pendingActions.some((action) => action.status === "pending" && action.action_type.startsWith("study_plan_")));
+
+  const refreshPlanProposal = async (action: PendingActionView) => {
+    const cid = currentIdRef.current;
+    if (!cid || action.conversation_id !== cid) return;
+    if (action.action_type === "study_plan_skip_item") {
+      const planId = String(action.defaults.plan_id ?? "");
+      const itemId = String(action.defaults.item_id ?? action.target_ref ?? "");
+      if (!planId || !itemId) throw new Error("请从冲刺计划重新选择要跳过的单元。");
+      await proposeStudyPlanSkipItem(planId, itemId, {
+        conversation_id: cid,
+        reason: String(action.defaults.reason ?? "") || undefined,
+      });
+    } else if (action.action_type === "study_plan_update") {
+      const plan = studyPlans.find((candidate) => candidate.id === action.target_ref);
+      if (!plan) throw new Error("请打开当前冲刺计划并重新发起调整。");
+      await proposeStudyPlanUpdate(plan.id, {
+        conversation_id: cid,
+        target_date: String(action.defaults.target_date || plan.target_date),
+        daily_minutes: Number(action.defaults.daily_minutes || plan.daily_minutes) <= MAX_STUDY_PLAN_DAILY_MINUTES
+          ? Number(action.defaults.daily_minutes || plan.daily_minutes) : 120,
+      });
+    } else if (action.action_type === "study_plan_create") {
+      const { course, target_date, daily_minutes, must_cover } = action.defaults;
+      const topics = Array.isArray(must_cover) ? must_cover.map(String).filter(Boolean) : [];
+      await submit("auto",
+        `重新生成${String(course ?? "")}冲刺计划，目标日期 ${String(target_date ?? "")}，每天 ${Number(daily_minutes ?? 120)} 分钟` +
+        (topics.length ? `，必复习重点：${topics.join("、")}` : ""));
+      return;
+    } else {
+      return;
+    }
+    await loadDetail(cid, { preserveOnError: true });
+  };
+
+  const confirmAction = async (actionId: string, overrides: Record<string, unknown>) => {
+    if (!currentId) return;
+    const action = pendingActions.find(({ id }) => id === actionId);
+    const movement = readerMovementRef.current;
+    try {
+      await confirmPendingAction(currentId, actionId, overrides, actionId);
+    } catch (error) {
+      if (!(error instanceof ConversationsApiError) || error.status !== 409) throw error;
+      const updated = await loadDetail(currentId, { preserveOnError: true });
+      await loadStudyPlans();
+      if (updated?.pending_actions?.some((action) => action.id === actionId &&
+        action.status === "expired" && action.action_type.startsWith("study_plan_"))) return;
+      throw new Error(error.message || "确认未完成。请查看卡片状态，如资料缺页可调整缺页处理方式后重试。");
+    }
+    await loadDetail(currentId, { preserveOnError: true });
+    await loadStudyPlans();
+    if (currentIdRef.current === currentId && action?.action_type.startsWith("study_plan_")) {
+      stickToBottomRef.current = false;
+      setPlanScroll({ conversationId: currentId, anchor: `plan-proposal-${actionId}`, movement });
+    }
+  };
+
+  const cancelAction = async (actionId: string) => {
+    if (!currentId) return;
+    await cancelPendingAction(currentId, actionId);
+    await loadDetail(currentId, { preserveOnError: true });
+    await loadStudyPlans();
+  };
+
+  useEffect(() => {
+    if (!currentId || restorePlanPositionRef.current !== currentId ||
+        detailState.phase !== "ready" || !contextPlan) return;
+    const item = contextPlan.items.find((candidate) => candidate.active_conversation_id === currentId &&
+      (candidate.status === "in_progress" || candidate.status === "needs_review"));
+    const anchor = item && planItemAnchor(item);
+    restorePlanPositionRef.current = null;
+    if (!anchor) return;
+    stickToBottomRef.current = false;
+    setPlanScroll({ conversationId: currentId, anchor, movement: readerMovementRef.current });
+  }, [currentId, contextPlan, detailState.phase]);
+
+  useEffect(() => {
+    if (!planScroll || planScroll.conversationId !== currentId || detailState.phase !== "ready") return;
+    const deadline = performance.now() + 1200;
+    let frame: number;
+    const position = () => {
+      if (currentIdRef.current !== planScroll.conversationId || readerMovementRef.current !== planScroll.movement) {
+        setPlanScroll(null);
+        return;
+      }
+      const card = document.getElementById(planScroll.anchor);
+      const container = scrollRef.current;
+      if (!card || !container?.contains(card)) {
+        if (performance.now() < deadline) frame = requestAnimationFrame(position);
+        else setPlanScroll(null);
+        return;
+      }
+      stickToBottomRef.current = false;
+      positionedPlanRef.current = true;
+      if (planScroll.focusSteps && !window.matchMedia?.("(pointer: coarse)").matches) {
+        card.querySelector<HTMLButtonElement>("[data-process-image-trigger]")?.focus({ preventScroll: true });
+      }
+      card.scrollIntoView?.({ block: "start", behavior: "auto" });
+      setPlanScroll(null);
+    };
+    frame = requestAnimationFrame(position);
+    return () => window.cancelAnimationFrame(frame);
+  }, [currentId, detailState.phase, planScroll]);
 
   const exercisePresentation = useMemo(() => {
     const ownerByExercise = new Map<string, string>();
@@ -2789,6 +3314,15 @@ export default function ConversationWorkspace({
     detailState.phase === "ready" && detailState.detail.turns.length > 0
       ? detailState.detail.turns[detailState.detail.turns.length - 1]
       : null;
+  const failedQuestion = latestTurn?.kind === "explain_question" && latestTurn.status === "failed" &&
+    latestTurn.error?.code === "TUTORING_FAILED" ? activeDetail?.active_question : null;
+  const latestExercise = latestTurn?.kind === "exercise" ? latestTurn.exercise : null;
+  const latestExerciseAttempt = latestTurn && latestExercise?.attempts?.find(({ request_id }) => request_id === latestTurn.request_id);
+  const failedExercise = latestExercise && (latestExerciseAttempt ? !latestExerciseAttempt.evaluation
+    : !latestExercise.evaluation && Boolean(latestExercise.student_answer_text || latestExercise.student_solution_text));
+  const failedPlanItem = activeContextItem && (
+    (failedQuestion && matchesPlanQuestion(activeContextItem, failedQuestion)) ||
+    (failedExercise && latestExercise.id === activeContextItem.active_exercise_id)) ? activeContextItem : undefined;
   const composerDisabledReason: "no-conversation" | "loading" | null =
     currentId === null
       ? "no-conversation"
@@ -2914,7 +3448,9 @@ export default function ConversationWorkspace({
     if (detailState.phase !== "ready" || !stickToBottomRef.current) {
       return;
     }
-    const timer = window.setTimeout(() => scrollToBottom("auto"), 0);
+    const timer = window.setTimeout(() => {
+      if (stickToBottomRef.current) scrollToBottom("auto");
+    }, 0);
     return () => window.clearTimeout(timer);
   }, [
     currentId,
@@ -2977,7 +3513,7 @@ export default function ConversationWorkspace({
       {rail?.history && createPortal(conversationList, rail.history)}
       {rail?.usage && createPortal(<UsageNotice usage={usage} error={usageError} placement={dockAvailable ? "summary" : "all"} onOpenModelSettings={onOpenModelSettings} onUsageChanged={() => void refreshUsage()} />, rail.usage)}
 
-      <header className="context-header">
+      <header className={`context-header${dockAvailable && studyPlans.some(({ status }) => status !== "archived") ? " context-header--plan" : ""}${useCompactComposer ? " context-header--studying" : ""}`}>
         <div className="context-path">
           {!rail && (
             <button type="button" aria-expanded={sidebarOpen} aria-controls="conversation-list-panel"
@@ -2995,6 +3531,22 @@ export default function ConversationWorkspace({
             <h2 id="conversation-heading">{currentConversation?.title ?? "新建学习会话"}</h2>
           )}
         </div>
+        {dockAvailable && (
+          <StudyPlanPanel
+            plans={studyPlans}
+            busy={busy}
+            notice={studyPlanNotice}
+            inlineItems={primaryPlanItems}
+            expanded={planExpanded}
+            onExpandedChange={setPlanExpanded}
+            preferredPlanId={contextPlan?.id}
+            preferredItemId={contextItem?.id}
+            onStartItem={openPlanItem}
+            onNextQuestion={(planId, itemId) => openPlanItem(planId, itemId, true)}
+            onProposeUpdate={handleProposePlanUpdate}
+            onProposeSkipItem={handleProposePlanSkipItem}
+          />
+        )}
       </header>
 
       <div className={`conversation-body ${!rail && sidebarOpen ? "conversation-body--with-list" : ""}`}>
@@ -3007,16 +3559,33 @@ export default function ConversationWorkspace({
         <div className="conversation-content">
           {!dockAvailable && renderNotice()}
           {currentId === null && (
+            <>
             <div className="reading-scroll">
               <div className="empty-study">
-                <p className="eyebrow">学习会话</p>
                 <h3>今天准备复习哪一门科目？</h3>
-                <p>新建一个会话，就能输入题目、上传手写解法或检索真题。</p>
-                <button type="button" onClick={() => void handleCreate()} disabled={creating} className="primary-button">
-                  {creating ? "创建中…" : "新建会话"}
-                </button>
+                <p>试试「高数 7 天，每天 2 小时」。</p>
               </div>
             </div>
+            <div className="composer-position">
+              <form className="command-dock starter-composer" onSubmit={(event) => {
+                event.preventDefault();
+                void submit();
+              }}>
+                <textarea aria-label="学习指令" className="composer-input" rows={2} maxLength={2000}
+                  value={draft} onChange={(event) => setDraft(event.target.value)}
+                  placeholder="输入复习需求或题目" enterKeyHint="send"
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing ||
+                        event.nativeEvent.keyCode === 229) return;
+                    event.preventDefault();
+                    if (!event.repeat) void submit();
+                  }}
+                />
+                <button type="submit" className="primary-button"
+                  disabled={creating || !draft.trim() || quotaBlocksRequests(usage)}>{creating ? "开始中…" : "发送"}</button>
+              </form>
+            </div>
+            </>
           )}
 
           {currentId !== null && detailState.phase === "loading" && (
@@ -3051,7 +3620,13 @@ export default function ConversationWorkspace({
 
           {currentId !== null && detailState.phase === "ready" && (
             <div className="conversation-content">
-              <div ref={scrollRef} onScroll={handleMessageScroll} data-testid="message-scroll" className="reading-scroll">
+              <div ref={scrollRef} onScroll={handleMessageScroll} onWheel={noteReaderMovement} onTouchMove={noteReaderMovement}
+                onKeyDown={(event) => {
+                  if (["PageUp", "PageDown", "Home", "End"].includes(event.key) &&
+                      !(event.target instanceof HTMLElement && event.target.closest("textarea, input, [contenteditable]"))) {
+                    noteReaderMovement();
+                  }
+                }} data-testid="message-scroll" className="reading-scroll">
                 <div className="reading-column">
                   {conversationMaterials.length > 0 && (
                     <ConversationMaterialPanel
@@ -3073,6 +3648,30 @@ export default function ConversationWorkspace({
                       onDetach={(materialId) => void handleDetachMaterial(materialId)}
                     />
                   )}
+
+                  {(() => {
+                    const turnIds = new Set(visibleTurns.map((t) => t.request_id));
+                    const standaloneActions = (
+                      detailState.detail.pending_actions ?? []
+                    ).filter((pa) => !turnIds.has(pa.turn_request_id));
+                    if (standaloneActions.length === 0) return null;
+                    return (
+                      <div data-testid="standalone-pending-actions">
+                        {standaloneActions.map((pa) => (
+                          <PendingActionCard
+                            key={pa.id}
+                            action={pa}
+                            busy={busy}
+                            studyPlans={studyPlans}
+                            planStart={planStarts.get(pa.id)}
+                            onConfirm={confirmAction}
+                            onCancel={cancelAction}
+                            onRefreshProposal={pa.action_type.startsWith("study_plan_") ? refreshPlanProposal : undefined}
+                          />
+                        ))}
+                      </div>
+                    );
+                  })()}
 
 
                   {visibleTurns.length === 0 && (
@@ -3097,37 +3696,153 @@ export default function ConversationWorkspace({
                               ? "attempt"
                               : "reference";
                         const materialOutputs = outputsByTurn.get(turn.request_id);
+                        const previousStep = planFeedback.actions.get(turn.request_id);
+                        const nextStep = failedPlanItem && failedPlanItem.id === previousStep?.itemId &&
+                          previousStep.label !== "重新核对" ? undefined : previousStep;
+                        const legacyChoiceFeedback = turn.question?.question_type === "choice" &&
+                          planQuestionPositions.has(questionCardKey(turn.question)) &&
+                          turn.tutoring?.kind === "explanation" && turn.tutoring.final_answer === "待补充步骤后核对";
+                        const displayedTurn = legacyChoiceFeedback && turn.tutoring?.kind === "explanation" ? {
+                          ...turn, tutoring: { ...turn.tutoring, final_answer: "", steps: [], knowledge_points: [],
+                            error_analysis: "已记录所选选项。" },
+                        } : turn;
+                        const planSummary = planFeedback.summaries.get(turn.request_id);
+                        const inlineSummary = planSummary?.completed ? undefined : planSummary?.text;
+                        const feedbackError = planFeedbackError?.turnId === turn.request_id ? planFeedbackError : null;
+                        const failedItem = turn.request_id === latestTurn?.request_id ? failedPlanItem : undefined;
+                        const feedbackPlan = studyPlans.find(({ id }) => id === (nextStep?.planId ?? failedItem?.plan_id));
+                        const alternativeUnits = !feedbackError?.noPracticeAvailable ? feedbackPlan?.items.filter(({ id, status }) =>
+                          status !== "passed" && status !== "skipped" && id !== (nextStep?.itemId ?? failedItem?.id)) ?? [] : [];
+                        const reviewQuestion = nextStep ? turn.question : failedItem ? failedQuestion : null;
+                        const canReview = Boolean((reviewQuestion?.source_request_id && !reviewQuestion.review.stale) ||
+                          (exercise && (nextStep || failedItem)));
+                        const canRevisit = nextStep?.label === "换题验证" && Boolean(turn.question || exercise);
+                        const editLabel = nextStep?.editLabel;
+                        const reviewedSinceAttempt = editLabel && (turn.question
+                          ? !turn.question.answer_revealed && questionPresentation.snapshots.get(questionCardKey(turn.question))?.answer_revealed
+                          : exercise?.revealed_solution_at);
+                        const feedbackReason = reviewedSinceAttempt
+                          ? "已查看解答，可以继续练这题。过关需另做一道题。" : nextStep?.message;
+                        const practiceAlternative = nextStep?.label === "重新核对" && !feedbackError?.noPracticeAvailable;
+                        const hasAlternatives = Boolean(feedbackPlan && (alternativeUnits.length || practiceAlternative || canRevisit));
+                        const reviewLabel = reviewQuestion ? "看讲解" : "看解答";
+                        const exhausted = feedbackError?.noPracticeAvailable && nextStep?.label !== "重新核对";
+                        const primaryLabel = exhausted ? (canReview ? reviewLabel : editLabel)
+                          : nextStep?.resumeTopic ? `继续 ${nextStep.resumeTopic}` : nextStep?.label ?? (failedItem ? "继续练习" : null);
+                        const review = () => {
+                          if (reviewQuestion) handleQuestionAction("explain", reviewQuestion);
+                          else if (exercise) void handleExerciseReveal(exercise.id);
+                        };
+                        const edit = () => {
+                          if (turn.question && turn.tutoring?.kind === "explanation") {
+                            const key = questionCardKey(turn.question);
+                            const problem = turn.tutoring.problem;
+                            stickToBottomRef.current = false;
+                            setQuestionContinuation({
+                              conversationId: currentId,
+                              key,
+                              draft: {
+                                requestId: turn.request_id,
+                                answer: problem.student_answer_text ?? "",
+                                solution: problem.solution_text ?? "",
+                                attachments: problem.attachments,
+                              },
+                            });
+                            setPlanScroll({ conversationId: currentId, anchor: `question-${key}`, focusSteps: true,
+                              movement: readerMovementRef.current });
+                          } else if (exercise) handleCorrectExercise(exercise.id);
+                        };
+                        const inlineAction = primaryLabel || feedbackError || inlineSummary || hasAlternatives ? (
+                          <div className="plan-feedback-actions">
+                            {inlineSummary && <p className="plan-feedback-summary">{inlineSummary}</p>}
+                            {feedbackReason && <p className="plan-feedback-reason">{feedbackReason}</p>}
+                            {primaryLabel && (
+                              <button
+                                type="button"
+                                className="primary-button"
+                                disabled={busy}
+                                onClick={() => {
+                                  if (exhausted) {
+                                    if (canReview) review();
+                                    else edit();
+                                  } else if (nextStep?.label === "重新核对" && turn.question && nextStep.selectedAnswer) {
+                                    handleQuestionAction("answer", turn.question, nextStep.selectedAnswer);
+                                  } else if (nextStep) {
+                                    void openPlanItem(nextStep.planId, nextStep.itemId, nextStep.label !== "下一单元", turn.request_id, true);
+                                  } else if (failedItem) {
+                                    void openPlanItem(failedItem.plan_id, failedItem.id, true, turn.request_id, true);
+                                  }
+                                }}
+                              >
+                                {openingPlanItem && planOperation?.turnId === turn.request_id ? "正在找题…" : primaryLabel}
+                              </button>
+                            )}
+                            {canReview && primaryLabel !== reviewLabel && (
+                              <button type="button" className="quiet-button" disabled={busy} onClick={review}>{reviewLabel}</button>
+                            )}
+                            {editLabel && primaryLabel !== editLabel && (
+                              <button type="button" className="quiet-button" disabled={busy} onClick={edit}>{editLabel}</button>
+                            )}
+                            {hasAlternatives && feedbackPlan && (
+                              <details className="text-sm" onToggle={(event) => {
+                                const disclosure = event.currentTarget;
+                                const scroll = scrollRef.current;
+                                if (!disclosure.open || !scroll) return;
+                                const overflow = disclosure.getBoundingClientRect().bottom - scroll.getBoundingClientRect().bottom;
+                                if (overflow > 0) scroll.scrollBy?.({ top: overflow + 12, behavior: "smooth" });
+                              }}>
+                                <summary className="cursor-pointer py-2 text-river">其他复习方式</summary>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {canRevisit && <button type="button" className="quiet-button" disabled={busy}
+                                    onClick={() => {
+                                      if (turn.question) {
+                                        stickToBottomRef.current = false;
+                                        setPlanScroll({ conversationId: currentId, anchor: `question-${questionCardKey(turn.question)}`,
+                                          movement: readerMovementRef.current });
+                                      } else if (exercise) handleCorrectExercise(exercise.id);
+                                    }}>回到这题</button>}
+                                  {practiceAlternative && nextStep && <button type="button" className="quiet-button" disabled={busy}
+                                    onClick={() => void openPlanItem(feedbackPlan.id, nextStep.itemId, true, turn.request_id, true)}>继续练习</button>}
+                                  {alternativeUnits.map((unit) => (
+                                    <button key={unit.id} type="button" className="quiet-button" disabled={busy}
+                                      onClick={() => void openPlanItem(feedbackPlan.id, unit.id, false, turn.request_id)}>
+                                      {unit.active_question_id || unit.active_exercise_id ? "继续" : "先练"} {unit.knowledge_point}
+                                    </button>
+                                  ))}
+                                </div>
+                              </details>
+                            )}
+                            {feedbackError && <p role="status" className="text-sm text-amber-800">{feedbackError.message}</p>}
+                          </div>
+                        ) : undefined;
                         return (
                           <ConversationTurn
                             key={turn.request_id}
-                            turn={turn}
+                            turn={displayedTurn}
                             liveProgress={turn.request_id === live?.requestId ? live.message : undefined}
                             executionSteps={stepsByTurn[turn.request_id]}
                             pendingActions={(detailState.detail.pending_actions ?? []).filter(
                               (pa) => pa.turn_request_id === turn.request_id,
                             )}
-                            onConfirmPendingAction={async (actionId, overrides) => {
-                              const cid = detailState.detail.conversation.id;
-                              try {
-                                await confirmPendingAction(cid, actionId, overrides, actionId);
-                              } catch (error) {
-                                if (error instanceof ConversationsApiError && error.status === 409) {
-                                  await loadDetail(cid, { preserveOnError: true });
-                                  throw new Error("确认未完成。请查看卡片状态，如资料缺页可调整缺页处理方式后重试。");
-                                }
-                                throw error;
-                              }
-                              await loadDetail(cid, { preserveOnError: true });
-                            }}
-                            onCancelPendingAction={async (actionId) => {
-                              const cid = detailState.detail.conversation.id;
-                              await cancelPendingAction(cid, actionId);
-                              await loadDetail(cid, { preserveOnError: true });
-                            }}
+                            onConfirmPendingAction={confirmAction}
+                            onCancelPendingAction={cancelAction}
+                            onRefreshPlanProposal={refreshPlanProposal}
+                            studyPlans={studyPlans}
                             unsavedDraft={turn.request_id === draftTurn?.requestId && !!showDraftTurn}
                             questionOwners={questionPresentation.owners}
                             questionSnapshots={questionPresentation.snapshots}
-                            onJumpToQuestion={(key) => document.getElementById(`question-${key}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}
+                            questionContinuations={questionContinuations}
+                            planQuestionPositions={planQuestionPositions}
+                            planStarts={planStarts}
+                            planFeedbackCorrect={planFeedback.correctTurns.has(turn.request_id)}
+                            planCompletion={planSummary?.completed ? planSummary.text : undefined}
+                            isPlanFeedback={planFeedback.evaluatedTurns.has(turn.request_id) ||
+                              Boolean(turn.question && turn.tutoring?.kind === "explanation" &&
+                                (turn.tutoring.problem.student_answer_text || turn.tutoring.problem.solution_text ||
+                                  turn.tutoring.problem.attachments.some(({ role }) => role === "solution")) &&
+                                questionPresentation.planQuestionKeys.has(questionCardKey(turn.question)))}
+                            planFeedbackAction={inlineAction}
+                            onJumpToQuestion={(key) => document.getElementById(`question-${key}`)?.scrollIntoView?.({ behavior: "smooth", block: "center" })}
                             downloads={downloads}
                             onDownload={onDownload}
                             onRetry={handleRetry}
@@ -3145,6 +3860,9 @@ export default function ConversationWorkspace({
                             onRevealExerciseSolution={handleExerciseReveal}
                             onSuggestionClick={handleSuggestionClick}
                             onQuestionAction={handleQuestionAction}
+                            questionImages={{ images: exerciseDraftImages[currentId], notices: exerciseImageNotices[currentId],
+                              blocked: quotaBlocksImages(usage), add: addExerciseImages,
+                              remove: removeExerciseImage, retry: retryExerciseImage }}
                             onJumpToExercise={handleJumpToExercise}
                             onCorrectExercise={handleCorrectExercise}
                             onGenerateMaterialOutput={generateFromUploadReceipt}
@@ -3234,6 +3952,7 @@ export default function ConversationWorkspace({
                 className="composer-position"
               >
                 <TurnComposer
+                  compact={useCompactComposer}
                   notices={
                     <>
                       <UsageNotice usage={usage} error={usageError} placement={rail ? "warnings" : "all"} onOpenModelSettings={onOpenModelSettings} onUsageChanged={() => void refreshUsage()} />

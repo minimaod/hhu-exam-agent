@@ -196,10 +196,10 @@ class TurnRequest(BaseModel):
         if self.kind in ("select_question", "explain_question", "view_question_answer"):
             if not self.question_id or self.question_source_turn is None:
                 raise ValueError("真题轮次必须提供 question_id 和 question_source_turn。")
-            if self.solution_text or self.attachments or (
-                self.student_answer and self.kind != "explain_question"
-            ):
-                raise ValueError("仅真题讲解可以携带所选答案；不支持附带图片或解题过程。")
+            if self.kind != "explain_question" and (self.attachments or self.student_answer or self.solution_text):
+                raise ValueError("只有真题作答可以携带答案或解题过程。")
+            if any(item.role != "solution" for item in self.attachments):
+                raise ValueError("真题作答只接受过程图片。")
             return self
         if self.question_id or self.question_source_turn is not None:
             raise ValueError("只有真题轮次可以携带题目引用。")
@@ -1151,6 +1151,16 @@ async def confirm_pending_action(
             entry = mem_svc._entry_view(entry_id)
             option = next((item for item in view.options if item.id == entry_id), None)
             return bool(entry and option and memory_target_version(entry) == option.meta.get("target_version"))
+        if view.action_type in ("study_plan_create", "study_plan_update", "study_plan_skip_item"):
+            from app.study_plans.service import StudyPlanService
+
+            plan_svc = StudyPlanService(
+                db_path,
+                owner_id=user.id,
+                question_runtime=service.questions,
+                papers=getattr(service, "_papers", None),
+            )
+            return plan_svc.check_pending_action_version(view, params)
         return True
 
     async def _execute(view: PendingActionView, params: dict) -> dict:
@@ -1242,6 +1252,37 @@ async def confirm_pending_action(
 
         raise PendingActionError(422, "UNSUPPORTED_ACTION", "不支持的待确认动作类型。")
 
+    def _plan_service_for_confirm():
+        from app.study_plans.service import StudyPlanService
+
+        return StudyPlanService(
+            db_path,
+            owner_id=user.id,
+            question_runtime=service.questions,
+            papers=getattr(service, "_papers", None),
+        )
+
+    def _transactional_execute_plan(conn, view: PendingActionView, params: dict) -> dict:
+        from app.study_plans.errors import (
+            StudyPlanConflictError,
+            StudyPlanInvalidError,
+            StudyPlanNotFoundError,
+        )
+
+        try:
+            return _plan_service_for_confirm().execute_pending_action_in_tx(
+                conn, view, params
+            )
+        except StudyPlanConflictError as exc:
+            raise PendingActionError(409, "TARGET_VERSION_CHANGED", str(exc)) from exc
+        except StudyPlanNotFoundError as exc:
+            raise PendingActionError(404, "STUDY_PLAN_NOT_FOUND", str(exc)) from exc
+        except StudyPlanInvalidError as exc:
+            raise PendingActionError(422, "STUDY_PLAN_INVALID", str(exc)) from exc
+
+    def _recover_plan_receipt(conn, view: PendingActionView):
+        return _plan_service_for_confirm().check_recovered_receipt(conn, view)
+
     try:
         return await pa_svc.confirm(
             owner_id=user.id,
@@ -1251,6 +1292,8 @@ async def confirm_pending_action(
             overrides=payload.overrides,
             version_checker=_check_version,
             executor=_execute,
+            transactional_executor=_transactional_execute_plan,
+            recovery_checker=_recover_plan_receipt,
         )
     except PendingActionError as exc:
         raise HTTPException(

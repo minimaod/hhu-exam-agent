@@ -2,7 +2,6 @@ import {
   useEffect,
   useRef,
   useState,
-  type ChangeEvent,
   type ClipboardEvent,
 } from "react";
 import type {
@@ -15,7 +14,9 @@ import type {
 } from "../lib/conversationsApi";
 import { attachmentUrl, validateLocalImage } from "../lib/attachmentsApi";
 import { mathSafeExcerpt } from "../lib/display";
+import AnswerForm from "./AnswerForm";
 import MathText from "./MathText";
+import { ImagePreviewModal, ProcessImageDrafts, ProcessImageInputs } from "./ProcessImagePicker";
 
 type AttemptKind = "supplement" | "correction";
 
@@ -67,39 +68,6 @@ function formatPreviewButton(
       <img src={src} alt={alt} className="attachment-thumb-img" />
       <span className="attachment-thumb-tag">{tag}</span>
     </button>
-  );
-}
-
-function ImagePreviewModal({
-  src,
-  alt,
-  onClose,
-}: {
-  src: string;
-  alt: string;
-  onClose: () => void;
-}) {
-  return (
-    <div
-      role="dialog"
-      aria-label="图片预览"
-      className="image-preview-modal"
-      onClick={onClose}
-    >
-      <div
-        className="image-preview-dialog"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <img src={src} alt={alt} className="image-preview-full" />
-        <button
-          type="button"
-          className="quiet-button image-preview-close"
-          onClick={onClose}
-        >
-          关闭预览
-        </button>
-      </div>
-    </div>
   );
 }
 
@@ -436,11 +404,9 @@ export default function ExerciseCard({
   const [localSolution, setSolutionInput] = useState(baseSolution || "");
   const [localDraftImages, setLocalDraftImages] = useState<ExerciseDraftImage[]>([]);
   const [localImageNotice, setLocalImageNotice] = useState<string | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [revealing, setRevealing] = useState(false);
   const [correcting, setCorrecting] = useState(false);
   const answerRef = useRef<HTMLInputElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   // 记录已处理的令牌，避免切换会话后重新挂载卡片时自动聚焦/展开订正。
   const handledFocusTokenRef = useRef(focusToken);
   const handledCorrectionTokenRef = useRef(correctionToken);
@@ -448,7 +414,6 @@ export default function ExerciseCard({
   useEffect(() => {
     setLocalDraftImages([]);
     setLocalImageNotice(null);
-    setPreviewUrl(null);
   }, [exercise.id]);
 
   useEffect(() => {
@@ -521,12 +486,6 @@ export default function ExerciseCard({
     if (next.length) {
       setLocalDraftImages((prev) => [...prev, ...next]);
     }
-  };
-
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const selected = Array.from(event.target.files ?? []);
-    event.target.value = "";
-    handleIncomingFiles(selected);
   };
 
   const handlePaste = (
@@ -750,150 +709,31 @@ export default function ExerciseCard({
       )}
 
       {showForm && (
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
-          {hasRevealed && (
+        <AnswerForm
+          onSubmit={handleSubmit}
+          answer={{
+            id: `ans-${exercise.id}`,
+            ref: answerRef,
+            value: answerInput,
+            onChange: (event) => {
+              setAnswerInput(event.target.value);
+              onDraftChange?.({ answer: event.target.value, solution: solutionInput });
+            },
+            onPaste: handlePaste,
+            disabled: busy,
+          }}
+          submitLabel={hasUploadingImage ? "图片上传中..." : submitLabel}
+          submitDisabled={busy || hasUploadingImage || hasErrorImage ||
+            (!answerInput.trim() && !solutionInput.trim() && !readyAttachments.length && !solutionImageNames.length)}
+          notice={hasRevealed && (
             <p className="rounded-lg bg-amber-50 p-2 text-xs text-amber-800 border border-amber-200">
               你已查看参考解答，仍可对照思路写出你的答案并提交评价（提交后将标注为“已看解答后作答”）。
             </p>
           )}
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label
-                htmlFor={`ans-${exercise.id}`}
-                className="block text-xs font-medium text-slate-600"
-              >
-                最终答案
-              </label>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={busy || imagesBlocked || activeDraftImages.length >= 4}
-                className="quiet-button text-xs"
-              >
-                ＋ 上传过程图
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/jpeg,image/png,image/gif,image/webp"
-                multiple
-                className="sr-only"
-                aria-label="选择过程图"
-                onChange={handleFileChange}
-              />
-            </div>
-            <input
-              id={`ans-${exercise.id}`}
-              ref={answerRef}
-              type="text"
-              value={answerInput}
-              onChange={(e) => {
-                setAnswerInput(e.target.value);
-                onDraftChange?.({ answer: e.target.value, solution: solutionInput });
-              }}
-              onPaste={handlePaste}
-              placeholder="请输入最终答案，例如：x = 2 或 1/2"
-              disabled={busy}
-              className="field-control"
-            />
-          </div>
-
-          {imagesBlocked && (
-            <p className="text-xs text-amber-800">
-              今日图片解析额度已用完，仍可提交文字作答。
-            </p>
-          )}
-          {activeImageNotice && (
-            <p role="alert" className="text-xs text-rose-700">
-              {activeImageNotice}
-            </p>
-          )}
-
-          {activeDraftImages.length > 0 && (
-            <div className="attachment-thumb-list">
-              {activeDraftImages.map((item, idx) => (
-                <div key={item.localId} className="draft-thumb-card">
-                  <button
-                    type="button"
-                    className="attachment-thumb-card"
-                    onClick={() => {
-                      const src = item.uploadedId
-                        ? attachmentUrl(exercise.conversation_id, item.uploadedId)
-                        : item.previewUrl;
-                      if (src) setPreviewUrl(src);
-                    }}
-                    aria-label={`预览待提交过程图 ${idx + 1}`}
-                  >
-                    {item.previewUrl ? (
-                      <img
-                        src={item.previewUrl}
-                        alt={item.file.name || `过程图 ${idx + 1}`}
-                        className="attachment-thumb-img"
-                      />
-                    ) : (
-                      <span className="attachment-thumb-tag">
-                        {item.file.name}
-                      </span>
-                    )}
-                    <span className="attachment-thumb-tag">
-                      {item.status === "uploading"
-                        ? "上传中…"
-                        : item.status === "error"
-                          ? "上传失败"
-                          : "过程图"}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`移除过程图 ${idx + 1}`}
-                    className="draft-thumb-remove"
-                    disabled={busy}
-                    onClick={() => removeDraftImage(item.localId)}
-                  >
-                    ×
-                  </button>
-                  {item.status === "error" && (
-                    <div className="mt-1 flex items-center gap-1 text-xs text-rose-700">
-                      <span>{item.error || "上传失败"}</span>
-                      {onRetryImage && (
-                        <button
-                          type="button"
-                          className="underline"
-                          onClick={() => onRetryImage(exercise.id, item.localId)}
-                        >
-                          重试
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {solutionImageNames.length > 0 && (
-            <p className="text-xs text-slate-500">
-              本次提交将附上解法图：{solutionImageNames.join("、")}
-            </p>
-          )}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <button
-              type="submit"
-              disabled={
-                busy ||
-                hasUploadingImage ||
-                hasErrorImage ||
-                (!answerInput.trim() &&
-                  !solutionInput.trim() &&
-                  !readyAttachments.length &&
-                  !solutionImageNames.length)
-              }
-              className="primary-button"
-            >
-              {hasUploadingImage ? "图片上传中..." : submitLabel}
-            </button>
-
-            <div className="flex items-center gap-3">
+          answerActions={<ProcessImageInputs onFiles={handleIncomingFiles}
+            disabled={busy || imagesBlocked || activeDraftImages.length >= 4} />}
+          actions={(correcting || (!hasRevealed && onRevealSolution)) && (
+            <>
               {correcting && (
                 <button
                   type="button"
@@ -901,13 +741,10 @@ export default function ExerciseCard({
                     setCorrecting(false);
                     setAnswerInput(baseAnswer || "");
                     setSolutionInput(baseSolution || "");
-                    onDraftChange?.({
-                      answer: baseAnswer || "",
-                      solution: baseSolution || "",
-                    });
+                    onDraftChange?.({ answer: baseAnswer || "", solution: baseSolution || "" });
                   }}
                   disabled={busy}
-                  className="text-xs text-slate-500 underline decoration-slate-300 hover:text-indigo-600 disabled:opacity-40"
+                  className="answer-form-action"
                 >
                   取消订正
                 </button>
@@ -917,15 +754,26 @@ export default function ExerciseCard({
                   type="button"
                   onClick={handleReveal}
                   disabled={busy || revealing}
-                  className="text-xs text-slate-500 underline decoration-slate-300 hover:text-indigo-600 disabled:opacity-40"
+                  className="answer-form-action"
                   title="查看后作答将明确标记为已看解答"
                 >
                   {revealing ? "获取中..." : "不会做？查看参考解答"}
                 </button>
               )}
-            </div>
-          </div>
-        </form>
+            </>
+          )}
+        >
+
+          <ProcessImageDrafts images={activeDraftImages} notice={activeImageNotice} busy={busy}
+            blocked={imagesBlocked} onRemove={removeDraftImage}
+            onRetry={onRetryImage ? (localId) => onRetryImage(exercise.id, localId) : undefined} />
+
+          {solutionImageNames.length > 0 && (
+            <p className="text-xs text-slate-500">
+              本次提交将附上解法图：{solutionImageNames.join("、")}
+            </p>
+          )}
+        </AnswerForm>
       )}
 
       {exercise.reference_solution_text && (
@@ -1053,13 +901,6 @@ export default function ExerciseCard({
             ))}
           </ol>
         </details>
-      )}
-      {previewUrl && (
-        <ImagePreviewModal
-          src={previewUrl}
-          alt="待提交过程图预览"
-          onClose={() => setPreviewUrl(null)}
-        />
       )}
     </div>
   );

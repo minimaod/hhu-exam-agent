@@ -77,7 +77,7 @@ describe("F017 Fix-005 前端定向回归", () => {
 
     const { container } = render(<QuestionCardView card={card} busy={false} onAction={onAction} />);
     expect(container.querySelectorAll("header .katex").length).toBe(1);
-    expect(screen.getByText(/结构化选项暂缺/)).toBeTruthy();
+    expect(screen.getByText("这道题暂时缺少选项。")).toBeTruthy();
     const input = screen.getByLabelText("最终答案") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "C" } });
     fireEvent.click(screen.getByRole("button", { name: "提交作答并评价" }));

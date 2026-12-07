@@ -259,6 +259,8 @@ _ACTION_LABELS = {
     "list_conversation_materials": "查看会话资料", "generate_material_artifact": "生成资料复习成果",
     "solve_uploaded_exam": "解答上传试卷",
     "search_material_pages": "检索讲义缓存页", "read_material_pages": "精读讲义原页",
+    "get_course_exam_profile": "查询课程考情画像", "propose_study_plan": "生成冲刺计划提案",
+    "start_verification_question": "换一道不同题验证",
 }
 
 

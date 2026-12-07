@@ -1115,6 +1115,16 @@ class PracticeMixin:
         revealed = self._repository.reveal_exercise_solution(
             ex.id, conversation_id=prepared.conversation_id
         )
+        with suppress(Exception):
+            sp_svc = self._study_plan_service()
+            if sp_svc is not None:
+                sp_svc.record_plan_hint(
+                    conversation_id=prepared.conversation_id,
+                    turn_request_id=prepared.request_id,
+                    hint_level="substantive",
+                    source_action="reveal_solution",
+                    exercise_id=ex.id,
+                )
         ex_view = self._build_exercise_view(revealed, allow_solution=True)
         try:
             self._repository.complete_dynamic_turn(
@@ -1442,6 +1452,46 @@ class PracticeMixin:
                 exercise=view, evaluation=evaluation_view, assistant_message="已完成作答评价。",
                 problem_id=ex.problem_id, exercise_id=ex.id,
             )
+            # R009 B：在同写事务内原子落盘练习诊断证据（不吞异常；缺失 diagnosis_category 不再推定计算失误，统一降级待验证）
+            tx_conn = self._repository._action_connection.get()
+            sp_svc = self._study_plan_service(prepared.conversation_id)
+            if sp_svc is not None:
+                found = sp_svc.repository.find_active_item_for_exercise(
+                    ex.id, conversation_id=prepared.conversation_id, conn=tx_conn
+                )
+                if found is not None:
+                    _plan, item = found
+                    raw_diag = evaluation.diagnosis_category
+                    is_corr = evaluation.is_correct
+                    needs_supp = bool(evaluation.needs_supplement)
+                    if raw_diag is None:
+                        raw_diag = "insufficient_steps"
+                        needs_supp = True
+                    sp_svc.record_plan_attempt_and_diagnose(
+                        conversation_id=prepared.conversation_id,
+                        turn_request_id=prepared.request_id,
+                        source_kind=item.active_source_kind,
+                        question_key=ex.id,
+                        before_iso=(
+                            attempt.created_at.isoformat()
+                            if hasattr(attempt.created_at, "isoformat")
+                            else str(attempt.created_at)
+                        ),
+                        exercise_id=ex.id,
+                        attempt_id=attempt.id,
+                        answered_after_revealed=bool(attempt.answered_after_revealed),
+                        raw_diagnosis=raw_diag,  # type: ignore[arg-type]
+                        is_correct=is_corr,
+                        needs_supplement=needs_supp,
+                        evaluation_failed=False,
+                        detail={
+                            "concept_conflict": evaluation.concept_conflict,
+                            "first_error_step": evaluation.first_error_step,
+                            "final_answer_assessment": evaluation.final_answer_assessment,
+                            "independence_assessment": evaluation.independence_assessment,
+                        },
+                        conn=tx_conn,
+                    )
         return view, evaluation_view
 
     def _validate_attempt_kind(

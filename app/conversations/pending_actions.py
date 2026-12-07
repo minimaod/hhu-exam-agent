@@ -26,7 +26,17 @@ from typing import Any, Awaitable, Callable, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-PendingActionType = Literal["memory_mutate", "material_generate", "select_question"]
+PendingActionType = Literal[
+    "memory_mutate",
+    "material_generate",
+    "select_question",
+    "study_plan_create",
+    "study_plan_update",
+    "study_plan_skip_item",
+]
+STUDY_PLAN_ACTION_TYPES = frozenset(
+    {"study_plan_create", "study_plan_update", "study_plan_skip_item"}
+)
 PendingActionStatus = Literal["pending", "confirmed", "cancelled", "expired"]
 
 # 进程内正在执行的确认任务，用于同 idempotency_key 并发请求等待并复用同一结果，避免二次执行。
@@ -61,6 +71,7 @@ class PendingActionView(BaseModel):
     options: list[PendingActionOption] = Field(default_factory=list)
     defaults: dict[str, Any] = Field(default_factory=dict)
     editable_fields: list[str] = Field(default_factory=list)
+    meta: dict[str, Any] = Field(default_factory=dict)
     result: dict[str, Any] | None = None
     created_at: str
     resolved_at: str | None = None
@@ -169,6 +180,64 @@ def _validate_overrides(
         if any(not isinstance(item, str) or item not in valid_outputs for item in outputs):
             raise PendingActionError(422, "INVALID_OUTPUTS", "产物类型仅支持 notes、quiz、graph。")
         merged["outputs"] = list(dict.fromkeys(outputs))
+
+    elif action_type in ("study_plan_create", "study_plan_update"):
+        import re
+        from datetime import date
+
+        from app.study_plans.models import MAX_DAILY_MINUTES
+
+        target_date = merged.get("target_date")
+        if target_date is not None:
+            raw_date = str(target_date).strip()
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", raw_date):
+                raise PendingActionError(422, "INVALID_TARGET_DATE", "目标日期格式须为 YYYY-MM-DD。")
+            try:
+                date.fromisoformat(raw_date)
+            except ValueError as exc:
+                raise PendingActionError(422, "INVALID_TARGET_DATE", "目标日期无效。") from exc
+            merged["target_date"] = raw_date
+
+        daily_minutes = merged.get("daily_minutes")
+        if daily_minutes is not None:
+            if type(daily_minutes) is not int or not 1 <= daily_minutes <= MAX_DAILY_MINUTES:
+                raise PendingActionError(
+                    422, "INVALID_DAILY_MINUTES",
+                    f"每日学习时间请输入 1 到 {MAX_DAILY_MINUTES} 之间的整数分钟。",
+                )
+
+        if "exam_type" in merged and merged["exam_type"] is not None:
+            if merged["exam_type"] not in ("midterm", "final", "other"):
+                raise PendingActionError(422, "INVALID_EXAM_TYPE", "考试类型仅支持 midterm、final 或 other。")
+
+        if "selected_item_keys" in merged and merged["selected_item_keys"] is not None:
+            keys = merged["selected_item_keys"]
+            if not isinstance(keys, list) or not keys:
+                raise PendingActionError(422, "INVALID_PLAN_ITEMS", "至少保留一个复习单元。")
+            candidate_keys = {
+                str(item.get("item_key"))
+                for item in (payload.get("candidate_items") or [])
+                if isinstance(item, dict) and item.get("item_key")
+            }
+            cleaned_keys: list[str] = []
+            for key in keys:
+                k = str(key or "").strip()
+                if not k or (candidate_keys and k not in candidate_keys):
+                    raise PendingActionError(422, "INVALID_PLAN_ITEMS", "包含不在提案候选范围内的单元。")
+                if k not in cleaned_keys:
+                    cleaned_keys.append(k)
+            merged["selected_item_keys"] = cleaned_keys
+
+        if "must_cover" in merged and merged["must_cover"] is not None:
+            mc = merged["must_cover"]
+            if not isinstance(mc, list) or any(not isinstance(x, str) or len(x.strip()) > 120 for x in mc):
+                raise PendingActionError(422, "INVALID_MUST_COVER", "必复习重点须为文本列表。")
+            merged["must_cover"] = [x.strip() for x in mc if x.strip()]
+
+    elif action_type == "study_plan_skip_item":
+        reason = merged.get("reason")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 120):
+            raise PendingActionError(422, "INVALID_SKIP_REASON", "跳过说明不能超过 120 字。")
 
     return merged
 
@@ -282,7 +351,9 @@ class PendingActionService:
         idempotency_key: str,
         overrides: dict[str, Any],
         version_checker: Callable[[PendingActionView, dict[str, Any]], bool] | None = None,
-        executor: Callable[[PendingActionView, dict[str, Any]], Awaitable[dict[str, Any]]],
+        executor: Callable[[PendingActionView, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        transactional_executor: Callable[[sqlite3.Connection, PendingActionView, dict[str, Any]], dict[str, Any]] | None = None,
+        recovery_checker: Callable[[sqlite3.Connection, PendingActionView], dict[str, Any] | None] | None = None,
     ) -> PendingActionActionResponse:
         with self._open() as conn:
             row = conn.execute(
@@ -320,6 +391,133 @@ class PendingActionService:
         merged_params = _validate_overrides(
             view.action_type, payload, editable_fields, overrides
         )
+
+        # R009 A：冲刺计划类动作走单 SQLite BEGIN IMMEDIATE 事务，不依赖进程内 task 判断权属，
+        # 天然序列化多连接并发，并完整覆盖“已抢占未写计划”与“已写计划未存回执”两处退出窗口。
+        if view.action_type in STUDY_PLAN_ACTION_TYPES and transactional_executor is not None:
+            with self._open() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                fresh = conn.execute(
+                    """
+                    SELECT * FROM pending_actions
+                    WHERE id = ? AND owner_id = ? AND conversation_id = ?
+                    """,
+                    (action_id, owner_id, conversation_id),
+                ).fetchone()
+                if fresh is None:
+                    conn.rollback()
+                    raise PendingActionError(404, "PENDING_ACTION_NOT_FOUND", "待确认动作不存在。")
+                fresh_view = self._row_to_view(fresh)
+                if fresh_view.status == "confirmed":
+                    conn.rollback()
+                    return PendingActionActionResponse(
+                        action=fresh_view,
+                        replayed=True,
+                        message="该操作已确认并执行完成，返回已保存结果。",
+                    )
+                if fresh_view.status == "cancelled":
+                    conn.rollback()
+                    raise PendingActionError(
+                        409,
+                        "PENDING_ACTION_CANCELLED",
+                        "该待确认动作已取消，旧确认卡不能再执行。",
+                    )
+                if fresh_view.status == "expired":
+                    conn.rollback()
+                    raise PendingActionError(
+                        409,
+                        "PENDING_ACTION_EXPIRED",
+                        "目标状态已变化，当前确认卡已失效，请重新选择。",
+                    )
+
+                # 窗口 ② 恢复：若计划已落盘但上次在写回执前退出，直接补齐回执并返回同一结果。
+                if recovery_checker is not None:
+                    recovered = recovery_checker(conn, fresh_view)
+                    if recovered is not None:
+                        now = _now_iso()
+                        conn.execute(
+                            """
+                            UPDATE pending_actions
+                            SET status = 'confirmed',
+                                idempotency_key = COALESCE(idempotency_key, ?),
+                                result_json = ?,
+                                resolved_at = ?
+                            WHERE id = ? AND status = 'pending'
+                            """,
+                            (
+                                idempotency_key,
+                                json.dumps(recovered, ensure_ascii=False),
+                                now,
+                                action_id,
+                            ),
+                        )
+                        conn.commit()
+                        updated = conn.execute(
+                            "SELECT * FROM pending_actions WHERE id = ?", (action_id,)
+                        ).fetchone()
+                        assert updated is not None
+                        return PendingActionActionResponse(
+                            action=self._row_to_view(updated),
+                            replayed=True,
+                            message=str(recovered.get("message") or "已恢复并确认操作结果。"),
+                        )
+
+                # 版本校验（含窗口 ① 接管后的重新校验）
+                if version_checker is not None and not version_checker(fresh_view, merged_params):
+                    conn.execute(
+                        """
+                        UPDATE pending_actions
+                        SET status = 'expired',
+                            idempotency_key = COALESCE(idempotency_key, ?),
+                            resolved_at = ?
+                        WHERE id = ? AND status = 'pending'
+                        """,
+                        (idempotency_key, _now_iso(), action_id),
+                    )
+                    conn.commit()
+                    raise PendingActionError(
+                        409,
+                        "TARGET_VERSION_CHANGED",
+                        "计划版本或状态已变化，请刷新提案后重新确认。",
+                    )
+
+                try:
+                    exec_result = transactional_executor(conn, fresh_view, merged_params)
+                    now = _now_iso()
+                    conn.execute(
+                        """
+                        UPDATE pending_actions
+                        SET status = 'confirmed',
+                            idempotency_key = COALESCE(idempotency_key, ?),
+                            result_json = ?,
+                            resolved_at = ?
+                        WHERE id = ? AND status = 'pending'
+                        """,
+                        (
+                            idempotency_key,
+                            json.dumps(exec_result, ensure_ascii=False),
+                            now,
+                            action_id,
+                        ),
+                    )
+                    conn.commit()
+                    updated = conn.execute(
+                        "SELECT * FROM pending_actions WHERE id = ?", (action_id,)
+                    ).fetchone()
+                except PendingActionError:
+                    conn.rollback()
+                    raise
+                except Exception:
+                    conn.rollback()
+                    raise
+            assert updated is not None
+            return PendingActionActionResponse(
+                action=self._row_to_view(updated),
+                replayed=False,
+                message=str(exec_result.get("message") or "已确认并执行完成。"),
+            )
+
+        assert executor is not None
 
         # 严格原子抢占：仅当 status='pending' 且 idempotency_key IS NULL 时才允许进入执行器。
         # 将 executor + 写库落盘包装为受保护的 Task，避免请求被 CancelledError 中断后
@@ -531,6 +729,7 @@ class PendingActionService:
             options=options,
             defaults=payload.get("defaults") if isinstance(payload.get("defaults"), dict) else {},
             editable_fields=[str(f) for f in editable],
+            meta=payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
             result=result if isinstance(result, dict) else None,
             created_at=row["created_at"],
             resolved_at=row["resolved_at"],

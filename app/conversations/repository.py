@@ -2606,6 +2606,143 @@ class ConversationRepository:
             )
         return request_id
 
+    def append_completed_plan_question_turn(
+        self,
+        conversation_id: str,
+        *,
+        request_id: str,
+        query: str,
+        assistant_message: str,
+        card: QuestionCard,
+        course: str,
+        plan_id: str,
+        item_id: str,
+        knowledge_point: str,
+    ) -> str:
+        """在会话内追加一条冲刺计划打开真题的已完成轮次，确保真题卡可提交作答、评价与走答案门禁。"""
+
+        now = _now()
+        canonical = query_input(query)
+        bound_card = card.model_copy(
+            update={"source_request_id": request_id, "selected": True}
+        )
+        output_payload: dict[str, Any] = {
+            "assistant_message": assistant_message,
+            "question_results": [bound_card.model_dump(mode="json")],
+            "question_result_status": "ok",
+            "question": bound_card.model_dump(mode="json"),
+            "composite_results": [
+                ActionResultItem(
+                    action="search_questions",
+                    status="success",
+                    message=assistant_message,
+                    details={
+                        "course": course,
+                        "question_id": bound_card.question_id,
+                        "question_ids": [bound_card.question_id],
+                        "selected": bound_card.question_id,
+                        "number_label": bound_card.number_label,
+                        "question_type": bound_card.question_type,
+                        "knowledge_point": knowledge_point,
+                        "plan_id": plan_id,
+                        "plan_item_id": item_id,
+                        "result_cards_rendered": True,
+                    },
+                ).model_dump(mode="json")
+            ],
+        }
+        output_json = json.dumps(output_payload, ensure_ascii=False)
+
+        with self._write() as connection:
+            owner_sql, owner_params = self._owner_filter("conversations", column="id")
+            conversation = connection.execute(
+                "SELECT title FROM conversations WHERE id = ?" + owner_sql,
+                (conversation_id, *owner_params),
+            ).fetchone()
+            if conversation is None:
+                raise ConversationNotFoundError("会话不存在。")
+
+            next_seq = connection.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_turns WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()[0]
+
+            title = conversation["title"]
+            if title == DEFAULT_TITLE:
+                title = _title_from_text(f"{course} 冲刺：{knowledge_point}")
+
+            connection.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (title, now, conversation_id),
+            )
+            connection.execute(
+                """
+                INSERT INTO conversation_turns (
+                    conversation_id, request_id, seq, query, status,
+                    kind, input_json, output_json, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, 'completed', 'dynamic', ?, ?, ?, ?)
+                """,
+                (
+                    conversation_id,
+                    request_id,
+                    next_seq,
+                    query,
+                    canonical,
+                    output_json,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO conversation_contexts (
+                    conversation_id, confirmed_course, active_problem_id,
+                    active_exercise_id, last_suggestions_json, last_action_summary, updated_at
+                ) VALUES (?, ?, NULL, NULL, NULL, ?, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    confirmed_course = excluded.confirmed_course,
+                    last_action_summary = excluded.last_action_summary,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    conversation_id,
+                    course,
+                    f"从冲刺计划打开单元「{knowledge_point}」第 {bound_card.number_label} 题",
+                    now,
+                ),
+            )
+        return request_id
+
+    def find_reusable_question_selection(
+        self,
+        conversation_id: str,
+        *,
+        question_id: str,
+        build_id: str,
+        content_sha256: str,
+    ) -> QuestionSelection | None:
+        with self._read() as connection:
+            owner_sql, owner_params = self._owner_filter("conversations", column="id")
+            if (
+                connection.execute(
+                    "SELECT 1 FROM conversations WHERE id = ?" + owner_sql,
+                    (conversation_id, *owner_params),
+                ).fetchone()
+                is None
+            ):
+                raise ConversationNotFoundError("会话不存在。")
+            row = connection.execute(
+                """
+                SELECT * FROM question_selections
+                WHERE conversation_id = ? AND question_id = ?
+                  AND build_id = ? AND content_sha256 = ?
+                ORDER BY active DESC, created_at DESC
+                LIMIT 1
+                """,
+                (conversation_id, question_id, build_id, content_sha256),
+            ).fetchone()
+            return self._row_to_question_selection(row) if row is not None else None
+
     def _find_record_by_root(
         self,
         connection: sqlite3.Connection,

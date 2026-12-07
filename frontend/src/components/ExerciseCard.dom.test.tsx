@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import ExerciseCard from "./ExerciseCard";
 import type {
@@ -66,6 +66,24 @@ function exercise(overrides: Partial<ExerciseView> = {}): ExerciseView {
 }
 
 describe("练习卡片：尝试历史与订正/补充", () => {
+  test("默认单答案框保留图片入口和提交旁的参考解答", () => {
+    const onSubmit = vi.fn();
+    const onAddImages = vi.fn();
+    render(<ExerciseCard exercise={exercise({ status: "pending_answer", attempts: [], evaluation: null,
+      student_answer_text: null, student_solution_text: null, reference_solution_text: null, revealed_solution_at: null })}
+      onSubmitAnswer={onSubmit} onRevealSolution={vi.fn()} onAddImages={onAddImages} />);
+    const answer = screen.getByRole("textbox", { name: "最终答案" });
+    const form = within(answer.closest("form")!);
+    expect(form.getAllByRole("textbox")).toHaveLength(1);
+    expect(form.getByRole("button", { name: /上传过程图/ })).toBeTruthy();
+    const photo = new File(["photo"], "steps.png", { type: "image/png" });
+    fireEvent.change(form.getByLabelText("选择过程图"), { target: { files: [photo] } });
+    expect(onAddImages).toHaveBeenCalledWith(id, [photo]);
+    expect(form.getByRole("button", { name: "不会做？查看参考解答" })).toBeTruthy();
+    fireEvent.change(answer, { target: { value: "1" } });
+    fireEvent.click(form.getByRole("button", { name: "提交作答并评价" }));
+    expect(onSubmit).toHaveBeenCalledWith(id, "1", "", undefined);
+  });
   test("查看解答后的作答标注对照，不出现“已掌握”", () => {
     const afterReveal = evaluation({
       independence_assessment: "after_reveal",

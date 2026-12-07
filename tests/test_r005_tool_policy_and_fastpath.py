@@ -28,7 +28,7 @@ from app.conversations.tools import TOOL_SPECS, openai_tools
 def test_tool_policy_covers_all_26_tools_and_keeps_stable_order() -> None:
     spec_names = [spec.name for spec in TOOL_SPECS]
     cap_names = [cap.name for cap in TOOL_CAPABILITIES]
-    assert len(spec_names) == 26
+    assert len(spec_names) == 29
     assert cap_names == spec_names
     assert set(CAPABILITIES_BY_NAME) == set(spec_names)
     assert CAPABILITIES_BY_NAME["search_material_pages"].group == "material_flow"

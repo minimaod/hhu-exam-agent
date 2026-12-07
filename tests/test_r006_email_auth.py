@@ -329,7 +329,7 @@ def test_v14_upgrade_and_restore_keep_invite_accounts_and_conversations(tmp_path
     result = migrate_database(path, backup_dir=tmp_path / "backups")
     assert result.version == schema.SCHEMA_VERSION and result.conversations == 1
     with closing(schema._open(path)) as conn:
-        assert schema._is_compatible_v16(conn)
+        assert schema._is_compatible_v18(conn)
         assert tuple(conn.execute("SELECT email,email_verified_at,account_tier FROM users").fetchone()) == (None, None, "invited")
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
     assert migrate_database(path, backup_dir=tmp_path / "backups").already_migrated

@@ -53,6 +53,14 @@ class AnswerEvaluation(BaseModel):
     # 本次作答是否在参考解答展示之后完成；答案正确也不等于独立掌握。
     independence_assessment: Literal["independent", "after_reveal", "unclear"] | None = None
     independence_note: str | None = Field(default=None, max_length=800)
+    diagnosis_category: Literal[
+        "concept_confusion",
+        "calculation_error",
+        "insufficient_steps",
+        "independent_pass",
+    ] | None = None
+    concept_conflict: str | None = Field(default=None, max_length=600)
+    first_error_step: str | None = Field(default=None, max_length=600)
 
     @field_validator("step_by_step_analysis", mode="before")
     @classmethod
@@ -110,7 +118,10 @@ ANSWER_EVALUATION_PROMPT = """\
   "guidance": "针对性建议或核心思路点拨",
   "needs_supplement": true 或 false,
   "independence_assessment": "independent 或 after_reveal 或 unclear",
-  "independence_note": "关于是否独立完成的简短说明，不得夸大掌握程度"
+  "independence_note": "关于是否独立完成的简短说明，不得夸大掌握程度",
+  "diagnosis_category": "concept_confusion 或 calculation_error 或 insufficient_steps 或 independent_pass",
+  "concept_conflict": "存在概念混淆时简述具体冲突，否则为 null",
+  "first_error_step": "存在计算失误时定位首个出错步骤，否则为 null"
 }
 """
 
@@ -137,6 +148,8 @@ class DeepSeekExerciseAgent:
         topic: str | None = None,
         recent_statements: list[str] | None = None,
         avoid_statements: list[str] | None = None,
+        source_excerpt: str | None = None,
+        source_label: str | None = None,
     ) -> GeneratedExercise:
         model = self._model or build_chat_model(
             self._settings,  # type: ignore[arg-type]
@@ -160,6 +173,15 @@ class DeepSeekExerciseAgent:
                 "【上一次生成与近期题目重复，本次必须实质变化】：\n"
                 f"{lines}\n\n"
             )
+        source_block = ""
+        if source_excerpt and source_excerpt.strip():
+            label_note = f"（来源：{source_label}）" if source_label else ""
+            source_block = (
+                f"【已授权关联讲义相关段落{label_note}】：\n"
+                f"{source_excerpt.strip()[:1200]}\n"
+                "要求：严格围绕上述讲义段落的概念、适用条件或例题方法生成一道独立自测变式题，"
+                "题面必须完整清晰，严禁在题干中直接复制或泄露参考解答。\n\n"
+            )
         if original_statement and original_statement.strip():
             system_prompt = EXERCISE_GENERATION_PROMPT
             human_content = (
@@ -167,6 +189,7 @@ class DeepSeekExerciseAgent:
                 f"【原题内容】：\n{original_statement}\n\n"
                 f"【核心知识点】：\n{knowledge_points}\n\n"
                 f"【原题解题步骤简述】：\n{steps_summary or '无'}\n\n"
+                f"{source_block}"
                 f"{recent_block}"
                 f"{avoid_block}"
                 "请生成一道类似练习题并提供参考解答，输出 JSON。"
@@ -177,6 +200,7 @@ class DeepSeekExerciseAgent:
             human_content = (
                 f"{course_hint}"
                 f"【目标考点或题型要求】：\n{target_topic}\n\n"
+                f"{source_block}"
                 f"{recent_block}"
                 f"{avoid_block}"
                 "请按要求自主生成一道适合该课程复习的练习题（非真题）并提供参考解答，输出 JSON。"

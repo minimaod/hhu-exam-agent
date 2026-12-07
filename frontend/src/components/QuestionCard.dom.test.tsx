@@ -1,6 +1,6 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
-import QuestionCardView, { QuestionResultList } from "./QuestionCard";
+import QuestionCardView, { questionCardKey, QuestionResultList } from "./QuestionCard";
 import type { QuestionCard } from "../lib/conversationsApi";
 
 function card(overrides: Partial<QuestionCard> = {}): QuestionCard {
@@ -40,6 +40,74 @@ function card(overrides: Partial<QuestionCard> = {}): QuestionCard {
 }
 
 describe("QuestionCardView", () => {
+  test("冲刺选择题从已提交选项恢复，只呈现核对操作", () => {
+    const question = card();
+    const onAction = vi.fn();
+    render(<QuestionCardView card={question} onAction={onAction}
+      planPosition={{ unit: 1, total: 2, topic: "运算" }}
+      continuation={{ requestId: "saved", answer: "B", solution: "旧过程" }} />);
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "B. 2" }).checked).toBe(true);
+    expect(screen.queryByLabelText("关键步骤")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "核对答案" }));
+    expect(onAction).toHaveBeenCalledWith("answer", question, "B");
+  });
+
+  test("真题步骤区支持相机与选图，照片可单独提交且不会串到新题", () => {
+    const question = card({ question_type: "solve", options: [] });
+    const onAction = vi.fn();
+    const controls = { add: vi.fn(), remove: vi.fn(), retry: vi.fn() };
+    const { rerender } = render(<QuestionCardView card={question} onAction={onAction}
+      processImages={controls}
+      planPosition={{ unit: 1, total: 2, topic: "极限计算" }} />);
+    expect(screen.getByText("第 1/2 单元 · 极限计算")).toBeTruthy();
+    expect(screen.getAllByRole("textbox")).toHaveLength(1);
+    expect(screen.queryByRole("textbox", { name: "关键步骤" })).toBeNull();
+    const reference = screen.getByRole("button", { name: "查看参考答案" });
+    const form = within(reference.closest("form")!);
+    expect(form.getByRole("button", { name: "提交作答并评价" })).toBeTruthy();
+    expect(form.queryByRole("button", { name: /上传过程图/ })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "查看参考答案" })).toHaveLength(1);
+    fireEvent.change(screen.getByRole("textbox", { name: "最终答案" }), { target: { value: "1" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交作答并评价" }));
+    expect(onAction).toHaveBeenCalledWith("answer", question, "1");
+    fireEvent.click(screen.getByRole("button", { name: "上传步骤图片" }));
+    const camera = screen.getByLabelText<HTMLInputElement>("拍摄过程图");
+    expect(camera.getAttribute("capture")).toBe("environment");
+    expect(screen.getByLabelText("选择过程图").hasAttribute("capture")).toBe(false);
+    const file = new File(["photo"], "step.jpg", { type: "image/jpeg" });
+    fireEvent.change(camera, { target: { files: [file] } });
+    const key = `question:${questionCardKey(question)}`;
+    expect(controls.add).toHaveBeenCalledWith(key, [file], 2);
+    const photos = { ...controls, images: { [key]: [{ localId: "local", uploadedId: "uploaded", file,
+      previewUrl: "blob:photo", status: "ready" as const }] } };
+    rerender(<QuestionCardView card={question} onAction={onAction} processImages={photos} />);
+    fireEvent.click(screen.getByRole("button", { name: "收起步骤" }));
+    expect(screen.queryByRole("button", { name: "预览待提交过程图 1" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "上传步骤图片" }));
+    expect(screen.getByRole("button", { name: "预览待提交过程图 1" })).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "最终答案" }), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交作答并评价" }));
+    expect(onAction).toHaveBeenLastCalledWith("answer", question, "", undefined, [{ id: "uploaded", role: "solution" }]);
+    rerender(<QuestionCardView card={{ ...question, content_sha256: "b".repeat(64) }} onAction={onAction} processImages={photos} />);
+    expect(screen.queryByText(/第 1\/2 单元/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "上传步骤图片" }));
+    expect(screen.queryByRole("button", { name: "预览待提交过程图 1" })).toBeNull();
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "最终答案" }).value).toBe("");
+  });
+
+  test("已查看参考答案后仍可在当前冲刺解答题练习", () => {
+    render(<QuestionCardView card={card({ question_type: "solve", options: [], answer_revealed: true,
+      answer_detail: { state: "original", text: "参考过程" } })} onAction={vi.fn()}
+      planPosition={{ unit: 1, total: 2, topic: "极限计算", canPracticeAfterReveal: true }} />);
+    expect(screen.getByLabelText("最终答案")).toBeTruthy();
+    const form = within(screen.getByRole("textbox", { name: "最终答案" }).closest("form")!);
+    const expand = form.getByRole("button", { name: "展开参考答案" });
+    expect(expand.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("button", { name: "查看参考答案" })).toBeNull();
+    fireEvent.click(expand);
+    expect((screen.getByText("参考过程").closest("details") as HTMLDetailsElement).open).toBe(true);
+  });
+
   test("编程题参考代码保留正文和页码，隐藏 main 与内部列号", () => {
     render(<QuestionCardView card={card({ question_type: "code", answer_revealed: true,
       answer_detail: { state: "original", text: "原卷代码" },
@@ -66,6 +134,7 @@ describe("QuestionCardView", () => {
     expect((screen.getByRole("button", { name: "提交并讲解" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("radio", { name: "B. 2" }));
     expect((screen.getByRole("radio", { name: "B. 2" }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByText("已选 B")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "提交并讲解" }));
     expect(onAction).toHaveBeenCalledWith("answer", question, "B");
     rerender(<QuestionCardView card={question} busy onAction={onAction} />);
@@ -81,17 +150,24 @@ describe("QuestionCardView", () => {
     expect((screen.getByRole("button", { name: "提交并讲解" }) as HTMLButtonElement).disabled).toBe(true);
   });
   test("展示题面、选项与来源，未开放答案时不出现答案正文", () => {
-    render(<QuestionCardView card={card()} />);
+    const { container } = render(<QuestionCardView card={card({ source_url: "/source?build=v1" })} />);
     expect(screen.getByText("下列 Python 表达式的值是？")).toBeTruthy();
     expect(screen.getByText("A.")).toBeTruthy();
     expect(screen.getByText("1")).toBeTruthy();
-    expect(screen.getByText(/2024-2025 学年第一学期 Python 期末试卷/)).toBeTruthy();
-    expect(screen.queryByText("参考答案")).toBeNull();
+    const source = screen.getByText("题目出处").closest("details")!;
+    expect(source.open).toBe(false);
+    expect(container.textContent?.match(/2024-2025/g)).toHaveLength(1);
+    expect(source.querySelector("a")?.getAttribute("href")).toBe("/source?build=v1&kind=statement&page=1");
+    expect(source.querySelector("a[href*='kind=answer']")).toBeNull();
+    expect(screen.queryByText("参考答案（已查看，点击展开）")).toBeNull();
   });
 
   test("查看答案、讲解、变式与保存按钮会带出对应动作", () => {
     const onAction = vi.fn();
     render(<QuestionCardView card={card()} busy={false} onAction={onAction} />);
+    expect(screen.getByText("更多操作").closest("details")?.open).toBe(false);
+    expect(screen.getAllByText("讲解这道题")).toHaveLength(1);
+    expect(screen.getAllByText("查看参考答案")).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "讲解这道题" }));
     fireEvent.click(screen.getByRole("button", { name: "查看参考答案" }));
     fireEvent.click(screen.getByRole("button", { name: "生成一道变式" }));
@@ -104,7 +180,7 @@ describe("QuestionCardView", () => {
     ]);
   });
 
-  test("已开放答案时显示正文，缺失答案时明确说明", () => {
+  test("仅展示已开放的参考答案，缺失时隐藏答案入口", () => {
     const { rerender } = render(
       <QuestionCardView
         card={card({
@@ -121,7 +197,7 @@ describe("QuestionCardView", () => {
         card={card({ answer: { state: "missing", available: false } })}
       />,
     );
-    expect(screen.getByText("原卷未提供答案")).toBeTruthy();
+    expect(screen.queryByText("原卷未提供答案")).toBeNull();
     expect(screen.queryByText(/这份原卷没有提供参考答案/)).toBeNull();
   });
 

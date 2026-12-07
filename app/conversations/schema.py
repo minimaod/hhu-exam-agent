@@ -37,7 +37,7 @@ from app.conversations.inputs import query_input
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 18
 
 _STORAGE_MESSAGE = "本地学习数据暂时不可用，请稍后再试。"
 _UPGRADE_MESSAGE = "本地学习数据的结构版本不兼容，请保留原文件并联系维护者。"
@@ -2695,6 +2695,361 @@ _V16_REQUIRED_CHECKS = {
     ),
 }
 
+# ---------------------------------------------------------------------------
+# v17 结构（R009 A：冲刺计划、计划单元与待确认动作类型扩展）
+# ---------------------------------------------------------------------------
+
+_PENDING_ACTIONS_V17 = """
+CREATE TABLE IF NOT EXISTS pending_actions (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    turn_request_id TEXT NOT NULL,
+    action_type TEXT NOT NULL
+        CHECK (action_type IN (
+            'memory_mutate',
+            'material_generate',
+            'select_question',
+            'study_plan_create',
+            'study_plan_update',
+            'study_plan_skip_item'
+        )),
+    status TEXT NOT NULL
+        CHECK (status IN ('pending', 'confirmed', 'cancelled', 'expired')),
+    target_ref TEXT,
+    target_version TEXT,
+    payload_json TEXT NOT NULL,
+    editable_fields_json TEXT NOT NULL,
+    result_json TEXT,
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+)
+"""
+
+_STUDY_PLANS = """
+CREATE TABLE IF NOT EXISTS study_plans (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users(id),
+    course TEXT NOT NULL,
+    exam_type TEXT
+        CHECK (exam_type IS NULL OR exam_type IN ('midterm', 'final', 'other')),
+    target_date TEXT NOT NULL,
+    daily_minutes INTEGER NOT NULL CHECK (daily_minutes >= 1),
+    status TEXT NOT NULL
+        CHECK (status IN ('active', 'paused', 'completed', 'archived')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    source_action_id TEXT,
+    profile_snapshot_json TEXT NOT NULL,
+    deferred_items_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+"""
+
+_STUDY_PLANS_ONE_ACTIVE = """
+CREATE UNIQUE INDEX IF NOT EXISTS study_plans_one_active
+    ON study_plans(owner_id, course)
+    WHERE status = 'active'
+"""
+
+_STUDY_PLANS_OWNER_STATUS = """
+CREATE INDEX IF NOT EXISTS study_plans_owner_status
+    ON study_plans(owner_id, status, updated_at DESC)
+"""
+
+_STUDY_PLANS_SOURCE_ACTION = """
+CREATE INDEX IF NOT EXISTS study_plans_source_action
+    ON study_plans(source_action_id)
+"""
+
+_STUDY_PLAN_ITEMS = """
+CREATE TABLE IF NOT EXISTS study_plan_items (
+    id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES study_plans(id) ON DELETE CASCADE,
+    sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+    knowledge_point TEXT NOT NULL,
+    kp_slug TEXT,
+    estimated_minutes INTEGER NOT NULL CHECK (estimated_minutes >= 1),
+    status TEXT NOT NULL
+        CHECK (status IN ('pending', 'in_progress', 'needs_review', 'passed', 'skipped')),
+    priority_reason TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    active_question_id TEXT,
+    active_build_id TEXT,
+    active_content_sha256 TEXT,
+    active_selection_id TEXT,
+    active_conversation_id TEXT,
+    active_attempt_id TEXT,
+    skip_action_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+"""
+
+_STUDY_PLAN_ITEMS_PLAN_ORDER = """
+CREATE INDEX IF NOT EXISTS study_plan_items_plan_order
+    ON study_plan_items(plan_id, sort_order ASC)
+"""
+
+_STUDY_PLAN_ITEMS_SKIP_ACTION = """
+CREATE INDEX IF NOT EXISTS study_plan_items_skip_action
+    ON study_plan_items(skip_action_id)
+"""
+
+_V17_NEW_STATEMENTS = (
+    _STUDY_PLANS,
+    _STUDY_PLANS_ONE_ACTIVE,
+    _STUDY_PLANS_OWNER_STATUS,
+    _STUDY_PLANS_SOURCE_ACTION,
+    _STUDY_PLAN_ITEMS,
+    _STUDY_PLAN_ITEMS_PLAN_ORDER,
+    _STUDY_PLAN_ITEMS_SKIP_ACTION,
+)
+
+_V17_COLUMNS = {
+    **_V16_COLUMNS,
+    "study_plans": (
+        "id",
+        "owner_id",
+        "course",
+        "exam_type",
+        "target_date",
+        "daily_minutes",
+        "status",
+        "version",
+        "source_action_id",
+        "profile_snapshot_json",
+        "deferred_items_json",
+        "created_at",
+        "updated_at",
+    ),
+    "study_plan_items": (
+        "id",
+        "plan_id",
+        "sort_order",
+        "knowledge_point",
+        "kp_slug",
+        "estimated_minutes",
+        "status",
+        "priority_reason",
+        "evidence_json",
+        "active_question_id",
+        "active_build_id",
+        "active_content_sha256",
+        "active_selection_id",
+        "active_conversation_id",
+        "active_attempt_id",
+        "skip_action_id",
+        "created_at",
+        "updated_at",
+    ),
+}
+_V17_INDEXES = _V16_INDEXES | {
+    "study_plans_one_active",
+    "study_plans_owner_status",
+    "study_plans_source_action",
+    "study_plan_items_plan_order",
+    "study_plan_items_skip_action",
+}
+_V17_PRIMARY_KEYS = {
+    **_V16_PRIMARY_KEYS,
+    "study_plans": ("id",),
+    "study_plan_items": ("id",),
+}
+_V17_FOREIGN_KEYS = _V16_FOREIGN_KEYS | {
+    ("owner_id", "users", "id"),
+    ("plan_id", "study_plans", "id"),
+}
+_V17_REQUIRED_CHECKS = {
+    **_V16_REQUIRED_CHECKS,
+    "pending_actions": (
+        "action_typein('memory_mutate','material_generate','select_question','study_plan_create','study_plan_update','study_plan_skip_item')",
+        "statusin('pending','confirmed','cancelled','expired')",
+    ),
+    "study_plans": (
+        "exam_typeisnullorexam_typein('midterm','final','other')",
+        "daily_minutes>=1",
+        "statusin('active','paused','completed','archived')",
+        "version>=1",
+    ),
+    "study_plan_items": (
+        "sort_order>=0",
+        "estimated_minutes>=1",
+        "statusin('pending','in_progress','needs_review','passed','skipped')",
+    ),
+}
+
+# ---------------------------------------------------------------------------
+# v18 DDL（R009 B：冲刺诊断证据、提示等级与验证题来源）
+# ---------------------------------------------------------------------------
+
+_V18_ALTER_STUDY_PLAN_ITEMS = (
+    "ALTER TABLE study_plan_items ADD COLUMN active_source_kind TEXT NOT NULL DEFAULT 'real_question'",
+    "ALTER TABLE study_plan_items ADD COLUMN active_exercise_id TEXT",
+    "ALTER TABLE study_plan_items ADD COLUMN verification_required INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE study_plan_items ADD COLUMN passed_evidence_id TEXT",
+)
+
+_STUDY_PLAN_EVIDENCE = """
+CREATE TABLE IF NOT EXISTS study_plan_evidence (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users(id),
+    plan_id TEXT NOT NULL REFERENCES study_plans(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL REFERENCES study_plan_items(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    turn_request_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL
+        CHECK (source_kind IN ('real_question', 'material_question', 'generated_variant')),
+    question_key TEXT NOT NULL,
+    build_id TEXT,
+    content_sha256 TEXT,
+    problem_id TEXT,
+    exercise_id TEXT,
+    attempt_id TEXT,
+    attempt_role TEXT NOT NULL
+        CHECK (attempt_role IN ('initial_question', 'same_question_retry', 'verification_question')),
+    answered_after_revealed INTEGER NOT NULL DEFAULT 0
+        CHECK (answered_after_revealed IN (0, 1)),
+    prior_hint_level TEXT NOT NULL DEFAULT 'none'
+        CHECK (prior_hint_level IN ('none', 'light', 'substantive')),
+    had_prior_issue INTEGER NOT NULL DEFAULT 0
+        CHECK (had_prior_issue IN (0, 1)),
+    source_verified INTEGER NOT NULL DEFAULT 0
+        CHECK (source_verified IN (0, 1)),
+    diagnosis TEXT NOT NULL
+        CHECK (diagnosis IN (
+            'concept_confusion',
+            'calculation_error',
+            'insufficient_steps',
+            'independent_pass',
+            'evaluation_failed'
+        )),
+    is_correct INTEGER CHECK (is_correct IS NULL OR is_correct IN (0, 1)),
+    needs_supplement INTEGER NOT NULL DEFAULT 0
+        CHECK (needs_supplement IN (0, 1)),
+    independence_verified INTEGER NOT NULL DEFAULT 0
+        CHECK (independence_verified IN (0, 1)),
+    detail_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (owner_id, item_id, turn_request_id, source_kind)
+)
+"""
+
+_STUDY_PLAN_EVIDENCE_ITEM_TIME = """
+CREATE INDEX IF NOT EXISTS study_plan_evidence_item_time
+    ON study_plan_evidence(item_id, created_at DESC)
+"""
+
+_STUDY_PLAN_EVIDENCE_PLAN_DIAG = """
+CREATE INDEX IF NOT EXISTS study_plan_evidence_plan_diag
+    ON study_plan_evidence(plan_id, diagnosis)
+"""
+
+_STUDY_PLAN_ITEM_HINTS = """
+CREATE TABLE IF NOT EXISTS study_plan_item_hints (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users(id),
+    plan_id TEXT NOT NULL REFERENCES study_plans(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL REFERENCES study_plan_items(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    turn_request_id TEXT NOT NULL,
+    question_key TEXT NOT NULL,
+    hint_level TEXT NOT NULL
+        CHECK (hint_level IN ('light', 'substantive')),
+    source_action TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (owner_id, item_id, turn_request_id, source_action)
+)
+"""
+
+_STUDY_PLAN_ITEM_HINTS_ITEM = """
+CREATE INDEX IF NOT EXISTS study_plan_item_hints_item
+    ON study_plan_item_hints(item_id, question_key, created_at DESC)
+"""
+
+_V18_NEW_STATEMENTS = (
+    _STUDY_PLAN_EVIDENCE,
+    _STUDY_PLAN_EVIDENCE_ITEM_TIME,
+    _STUDY_PLAN_EVIDENCE_PLAN_DIAG,
+    _STUDY_PLAN_ITEM_HINTS,
+    _STUDY_PLAN_ITEM_HINTS_ITEM,
+)
+
+_V18_COLUMNS = {
+    **_V17_COLUMNS,
+    "study_plan_items": _V17_COLUMNS["study_plan_items"] + (
+        "active_source_kind",
+        "active_exercise_id",
+        "verification_required",
+        "passed_evidence_id",
+    ),
+    "study_plan_evidence": (
+        "id",
+        "owner_id",
+        "plan_id",
+        "item_id",
+        "conversation_id",
+        "turn_request_id",
+        "source_kind",
+        "question_key",
+        "build_id",
+        "content_sha256",
+        "problem_id",
+        "exercise_id",
+        "attempt_id",
+        "attempt_role",
+        "answered_after_revealed",
+        "prior_hint_level",
+        "had_prior_issue",
+        "source_verified",
+        "diagnosis",
+        "is_correct",
+        "needs_supplement",
+        "independence_verified",
+        "detail_json",
+        "created_at",
+    ),
+    "study_plan_item_hints": (
+        "id",
+        "owner_id",
+        "plan_id",
+        "item_id",
+        "conversation_id",
+        "turn_request_id",
+        "question_key",
+        "hint_level",
+        "source_action",
+        "created_at",
+    ),
+}
+_V18_INDEXES = _V17_INDEXES | {
+    "study_plan_evidence_item_time",
+    "study_plan_evidence_plan_diag",
+    "study_plan_item_hints_item",
+}
+_V18_PRIMARY_KEYS = {
+    **_V17_PRIMARY_KEYS,
+    "study_plan_evidence": ("id",),
+    "study_plan_item_hints": ("id",),
+}
+_V18_FOREIGN_KEYS = _V17_FOREIGN_KEYS | {
+    ("item_id", "study_plan_items", "id"),
+}
+_V18_REQUIRED_CHECKS = {
+    **_V17_REQUIRED_CHECKS,
+    "study_plan_evidence": (
+        "source_kindin('real_question','material_question','generated_variant')",
+        "attempt_rolein('initial_question','same_question_retry','verification_question')",
+        "prior_hint_levelin('none','light','substantive')",
+        "diagnosisin('concept_confusion','calculation_error','insufficient_steps','independent_pass','evaluation_failed')",
+    ),
+    "study_plan_item_hints": (
+        "hint_levelin('light','substantive')",
+    ),
+}
+
 
 def _v10_migration_statements() -> tuple[str, ...]:
     return _V10_MIGRATION_STATEMENTS
@@ -2740,8 +3095,14 @@ def initialize_database(
             if not objects:
                 _create_v14(connection)
                 _enable_wal(connection)
-            elif _is_compatible_v16(connection):
+            elif _is_compatible_v18(connection):
                 _adopt_version(connection, SCHEMA_VERSION)
+                _enable_wal(connection)
+            elif _is_compatible_v17(connection):
+                _adopt_version(connection, 17)
+                _enable_wal(connection)
+            elif _is_compatible_v16(connection):
+                _adopt_version(connection, 16)
                 _enable_wal(connection)
             elif _is_compatible_v15(connection):
                 _adopt_version(connection, 15)
@@ -3017,8 +3378,16 @@ def initialize_database(
             if not _is_compatible_v15(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _enable_wal(connection)
-        elif version == SCHEMA_VERSION:
+        elif version == 16:
             if not _is_compatible_v16(connection):
+                raise ConversationStorageError(_UPGRADE_MESSAGE)
+            _enable_wal(connection)
+        elif version == 17:
+            if not _is_compatible_v17(connection):
+                raise ConversationStorageError(_UPGRADE_MESSAGE)
+            _enable_wal(connection)
+        elif version == SCHEMA_VERSION:
+            if not _is_compatible_v18(connection):
                 raise ConversationStorageError(_UPGRADE_MESSAGE)
             _enable_wal(connection)
         else:
@@ -3028,6 +3397,10 @@ def initialize_database(
             _migrate_v14_to_v15(connection)
         if connection.execute("PRAGMA user_version").fetchone()[0] == 15:
             _migrate_v15_to_v16(connection)
+        if connection.execute("PRAGMA user_version").fetchone()[0] == 16:
+            _migrate_v16_to_v17(connection)
+        if connection.execute("PRAGMA user_version").fetchone()[0] == 17:
+            _migrate_v17_to_v18(connection)
         _recover_running(connection)
     finally:
         connection.close()
@@ -3448,14 +3821,53 @@ def _is_compatible_v15(connection: sqlite3.Connection) -> bool:
 
 
 def _is_compatible_v16(connection: sqlite3.Connection) -> bool:
-    return _is_compatible_v14_family(connection, email_auth=True, context_summary=True)
+    return _is_compatible_v14_family(
+        connection, email_auth=True, context_summary=True, study_plans=False
+    )
+
+
+def _is_compatible_v17(connection: sqlite3.Connection) -> bool:
+    return _is_compatible_v14_family(
+        connection,
+        email_auth=True,
+        context_summary=True,
+        study_plans=True,
+        study_plan_evidence=False,
+    )
+
+
+def _is_compatible_v18(connection: sqlite3.Connection) -> bool:
+    return _is_compatible_v14_family(
+        connection,
+        email_auth=True,
+        context_summary=True,
+        study_plans=True,
+        study_plan_evidence=True,
+    )
 
 
 def _is_compatible_v14_family(
-    connection: sqlite3.Connection, *, email_auth: bool, context_summary: bool = False
+    connection: sqlite3.Connection,
+    *,
+    email_auth: bool,
+    context_summary: bool = False,
+    study_plans: bool = False,
+    study_plan_evidence: bool = False,
 ) -> bool:
     objects = _user_objects(connection)
-    if context_summary:
+    if study_plan_evidence:
+        columns = _V18_COLUMNS
+        indexes = _V18_INDEXES
+        primary_keys = _V18_PRIMARY_KEYS
+        foreign_keys = _V18_FOREIGN_KEYS
+        required_checks = _V18_REQUIRED_CHECKS
+    elif study_plans:
+        columns = _V17_COLUMNS
+        indexes = _V17_INDEXES
+        primary_keys = _V17_PRIMARY_KEYS
+        foreign_keys = _V17_FOREIGN_KEYS
+        required_checks = _V17_REQUIRED_CHECKS
+    elif context_summary:
         columns = _V16_COLUMNS
         indexes = _V16_INDEXES
         primary_keys = _V16_PRIMARY_KEYS
@@ -3488,6 +3900,13 @@ def _is_compatible_v14_family(
         )
         and (not email_auth or _has_partial_unique_index(
             connection, table="users", name="users_email", column="email", where="whereemailisnotnull",
+        ))
+        and (not study_plans or _has_partial_unique_index(
+            connection,
+            table="study_plans",
+            name="study_plans_one_active",
+            column=("owner_id", "course"),
+            where="wherestatus='active'",
         ))
         and _has_partial_unique_index(
             connection,
@@ -3855,11 +4274,12 @@ def _has_partial_unique_index(
     *,
     table: str,
     name: str,
-    column: str,
+    column: str | tuple[str, ...],
     where: str,
 ) -> bool:
     """确认同名索引唯一、只索引指定列、带指定 WHERE 条件。"""
 
+    expected_cols = (column,) if isinstance(column, str) else tuple(column)
     try:
         indexes = connection.execute(f"PRAGMA index_list({table})").fetchall()
         target = next((index for index in indexes if index["name"] == name), None)
@@ -3872,7 +4292,7 @@ def _has_partial_unique_index(
             row["name"]
             for row in connection.execute(f"PRAGMA index_info({name})").fetchall()
         )
-        if columns != (column,):
+        if columns != expected_cols:
             return False
 
         row = connection.execute(
@@ -4043,6 +4463,74 @@ def _migrate_v15_to_v16(connection: sqlite3.Connection) -> None:
         with suppress(sqlite3.Error):
             connection.rollback()
         logger.warning("本地学习数据库 v15→v16 迁移失败：%s", exc)
+        raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
+
+
+def _migrate_v16_to_v17(connection: sqlite3.Connection) -> None:
+    """同一事务内新增冲刺计划表，并重建 pending_actions 以扩展 action_type 约束。"""
+
+    cols = ", ".join(_V17_COLUMNS["pending_actions"])
+    create_temp = _PENDING_ACTIONS_V17.replace(
+        "CREATE TABLE IF NOT EXISTS pending_actions",
+        "CREATE TABLE pending_actions_v17",
+    )
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version == 16 and _is_compatible_v16(connection):
+            for statement in _V17_NEW_STATEMENTS:
+                connection.execute(statement)
+            connection.execute(create_temp)
+            connection.execute(
+                f"INSERT INTO pending_actions_v17 ({cols}) "
+                f"SELECT {cols} FROM pending_actions"
+            )
+            connection.execute("DROP TABLE pending_actions")
+            connection.execute(
+                "ALTER TABLE pending_actions_v17 RENAME TO pending_actions"
+            )
+            connection.execute(_PENDING_ACTIONS_CONV_STATUS)
+            connection.execute(_PENDING_ACTIONS_OWNER_STATUS)
+            connection.execute("PRAGMA user_version = 17")
+        elif version != 17:
+            raise ConversationStorageError(_UPGRADE_MESSAGE)
+        if not _is_compatible_v17(connection):
+            raise ConversationStorageError(_UPGRADE_MESSAGE)
+        connection.commit()
+    except (sqlite3.Error, ConversationStorageError) as exc:
+        with suppress(sqlite3.Error):
+            connection.rollback()
+        logger.warning("本地学习数据库 v16→v17 迁移失败：%s", exc)
+        raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
+
+
+def _migrate_v17_to_v18(connection: sqlite3.Connection) -> None:
+    """同一事务内增量扩展冲刺计划单元列，并新增作答诊断证据与提示记录表。"""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version == 17 and _is_compatible_v17(connection):
+            existing_cols = {
+                str(r[1])
+                for r in connection.execute("PRAGMA table_info(study_plan_items)").fetchall()
+            }
+            for statement in _V18_ALTER_STUDY_PLAN_ITEMS:
+                col_name = statement.split("ADD COLUMN ")[1].split()[0]
+                if col_name not in existing_cols:
+                    connection.execute(statement)
+            for statement in _V18_NEW_STATEMENTS:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version = 18")
+        elif version != 18:
+            raise ConversationStorageError(_UPGRADE_MESSAGE)
+        if not _is_compatible_v18(connection):
+            raise ConversationStorageError(_UPGRADE_MESSAGE)
+        connection.commit()
+    except (sqlite3.Error, ConversationStorageError) as exc:
+        with suppress(sqlite3.Error):
+            connection.rollback()
+        logger.warning("本地学习数据库 v17→v18 迁移失败：%s", exc)
         raise ConversationStorageError(_MIGRATION_MESSAGE) from exc
 
 
@@ -4533,6 +5021,7 @@ def _recover_running(connection: sqlite3.Connection) -> None:
             """
         ).fetchone()[0]
         if not running and not generating_guides and not generating_artifacts:
+            _recover_study_plan_pending_actions(connection)
             connection.commit()
             return
 
@@ -4595,8 +5084,120 @@ def _recover_running(connection: sqlite3.Connection) -> None:
                 """,
                 (now,),
             )
+        _recover_study_plan_pending_actions(connection)
         connection.commit()
     except sqlite3.Error as exc:
         with suppress(sqlite3.Error):
             connection.rollback()
         raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+
+
+def _recover_study_plan_pending_actions(connection: sqlite3.Connection) -> None:
+    """R009 A 启动恢复：仅修复冲刺计划类待确认动作的两处进程退出窗口，不改动旧动作类型。"""
+
+    import json
+    from datetime import datetime, timezone
+
+    rows = connection.execute(
+        """
+        SELECT id, owner_id, action_type, target_ref
+        FROM pending_actions
+        WHERE status = 'pending'
+          AND idempotency_key IS NOT NULL
+          AND action_type IN ('study_plan_create', 'study_plan_update', 'study_plan_skip_item')
+        """
+    ).fetchall()
+    if not rows:
+        return
+
+    now = datetime.now(timezone.utc).isoformat()
+    for row in rows:
+        action_id = str(row["id"])
+        owner_id = str(row["owner_id"])
+        action_type = str(row["action_type"])
+        if action_type in ("study_plan_create", "study_plan_update"):
+            plan = connection.execute(
+                """
+                SELECT id, course, status, version, target_date, daily_minutes
+                FROM study_plans
+                WHERE source_action_id = ? AND owner_id = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (action_id, owner_id),
+            ).fetchone()
+            if plan is not None:
+                receipt = {
+                    "plan_id": str(plan["id"]),
+                    "course": str(plan["course"]),
+                    "status": str(plan["status"]),
+                    "version": int(plan["version"]),
+                    "target_date": str(plan["target_date"]),
+                    "daily_minutes": int(plan["daily_minutes"]),
+                    "recovered": True,
+                    "message": (
+                        f"已恢复并确认 {plan['course']} 冲刺计划（版本 v{plan['version']}）。"
+                    ),
+                }
+                connection.execute(
+                    """
+                    UPDATE pending_actions
+                    SET status = 'confirmed',
+                        result_json = ?,
+                        resolved_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (json.dumps(receipt, ensure_ascii=False), now, action_id),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE pending_actions
+                    SET idempotency_key = NULL
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (action_id,),
+                )
+        elif action_type == "study_plan_skip_item":
+            item = connection.execute(
+                """
+                SELECT i.id AS item_id, i.plan_id, i.knowledge_point, i.status AS item_status,
+                       p.course, p.status AS plan_status, p.version AS plan_version
+                FROM study_plan_items i
+                JOIN study_plans p ON p.id = i.plan_id
+                WHERE i.skip_action_id = ? AND p.owner_id = ?
+                LIMIT 1
+                """,
+                (action_id, owner_id),
+            ).fetchone()
+            if item is not None:
+                receipt = {
+                    "plan_id": str(item["plan_id"]),
+                    "item_id": str(item["item_id"]),
+                    "course": str(item["course"]),
+                    "knowledge_point": str(item["knowledge_point"]),
+                    "item_status": str(item["item_status"]),
+                    "plan_status": str(item["plan_status"]),
+                    "version": int(item["plan_version"]),
+                    "recovered": True,
+                    "message": f"已恢复并确认跳过单元「{item['knowledge_point']}」。",
+                }
+                connection.execute(
+                    """
+                    UPDATE pending_actions
+                    SET status = 'confirmed',
+                        result_json = ?,
+                        resolved_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (json.dumps(receipt, ensure_ascii=False), now, action_id),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE pending_actions
+                    SET idempotency_key = NULL
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (action_id,),
+                )

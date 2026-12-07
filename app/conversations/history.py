@@ -81,6 +81,9 @@ HISTORY_ARG_FIELDS: dict[str, set[str]] = {
     # R008 B：不保留 search_material_pages.query，防止入参抄录讲义正文漏入历史与压缩。
     "search_material_pages": {"material_id", "start_page", "end_page", "limit"},
     "read_material_pages": {"material_id", "page_numbers"},
+    "get_course_exam_profile": {"course", "exam_type"},
+    "propose_study_plan": {"course", "target_date", "days_until_exam", "daily_minutes", "exam_type", "mode", "reason"},
+    "start_verification_question": {"plan_id", "item_id", "reason"},
 }
 
 # 工具结果的白名单：四个只读工具由处理器深度投影后整体放行；
@@ -188,6 +191,38 @@ HISTORY_DETAIL_FIELDS: dict[str, set[str]] = {
         "read_pages",
         "missing_pages",
         "truncated",
+    },
+    "get_course_exam_profile": {
+        "course",
+        "exam_type",
+        "bank_status",
+        "build_id",
+        "paper_count",
+        "question_count",
+        "known_years",
+        "missing_year_paper_count",
+        "question_type_distribution",
+        "verified_kp_coverage_ratio",
+        "low_kp_coverage",
+        "knowledge_points",
+    },
+    "propose_study_plan": {
+        "course",
+        "exam_type",
+        "pending_action_id",
+        "target_date",
+        "days_remaining",
+        "daily_minutes",
+        "scheduled_minutes",
+        "total_budget_minutes",
+        "basis_summary",
+    },
+    "start_verification_question": {
+        "plan_id",
+        "item_id",
+        "source_kind",
+        "source_label",
+        "status",
     },
 }
 

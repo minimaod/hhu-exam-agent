@@ -108,6 +108,65 @@ function questionCard(overrides: Partial<QuestionCard> = {}): QuestionCard {
 }
 
 describe("会话轮次的展示修正", () => {
+  test("冲刺完成先显示总进度，再显示本题评价", () => {
+    const { container } = renderTurn({
+      turn: turn({ assistant_message: "答案正确，步骤完整。" }),
+      planCompletion: "冲刺完成 · 过关 2/2",
+    });
+    const completion = screen.getByText("冲刺完成 · 过关 2/2");
+    const feedback = container.querySelector(".assistant-prose");
+    expect(completion.getAttribute("role")).toBe("status");
+    expect(feedback && completion.compareDocumentPosition(feedback) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  test("冲刺提案由确认卡承载，即使历史轮次仍标记待补充", () => {
+    renderTurn({
+      turn: turn({
+        business_status: "needs_input",
+        retry_hint: "请补充信息后继续。",
+        assistant_message: "已为你整理提案，每日 120 分钟。",
+        composite_results: [{ action: "propose_study_plan", status: "clarification", message: "待补充" }],
+      }),
+      pendingActions: [{
+        id: "plan-action", conversation_id: "conversation", turn_request_id: "turn-1",
+        action_type: "study_plan_create", status: "confirmed", title: "确认高数冲刺计划",
+        consequence: "", options: [], defaults: {}, editable_fields: [], created_at: "2026-10-25",
+        result: { course: "高等数学", target_date: "2026-12-12", daily_minutes: 90 },
+      }],
+      onConfirmPendingAction: noop,
+      onCancelPendingAction: noop,
+    });
+    expect(screen.getByText("目标 2026-12-12 · 每日 90 分钟")).toBeTruthy();
+    expect(screen.queryByText("待补充")).toBeNull();
+    expect(screen.queryByText("请补充信息后继续。")).toBeNull();
+    expect(screen.queryByText(/120 分钟/)).toBeNull();
+  });
+
+  test("只收起服务端生成的开题回执，保留换会话带回的作答和真实输入", () => {
+    const question = questionCard({ selected: true, source_request_id: "opening" });
+    const opening = "已从《高数》冲刺计划继续单元「极限」，为你打开第 1 题（可在下方真题卡直接作答或请求讲解）。";
+    const history = "已同步你此前在本题提交的作答记录：「上次选 A」。";
+    const query = "继续冲刺单元：极限";
+    const opened = turn({
+      request_id: "opening", query, assistant_message: `${opening}\n\n${history}`, question,
+      question_results: [question],
+      composite_results: [{ action: "search_questions", status: "success", message: opening,
+        details: { plan_id: "plan", plan_item_id: "unit", question_id: question.question_id } }],
+    });
+    const synthetic = renderTurn({ turn: opened });
+    expect(screen.queryByText(query)).toBeNull();
+    expect(screen.queryByText(opening)).toBeNull();
+    expect(screen.getAllByText(question.statement)).toHaveLength(1);
+    expect(screen.getByText(history)).toBeTruthy();
+    synthetic.unmount();
+
+    const input = renderTurn({ turn: { ...opened, composite_results: [] } });
+    expect(screen.getByText(query)).toBeTruthy();
+    input.unmount();
+    renderTurn({ turn: { ...opened, status: "failed", error: { code: "FAILED", message: "题库暂时不可用" } } });
+    expect(screen.getByText("题库暂时不可用")).toBeTruthy();
+  });
+
   test("同轮成功锁定目标题后收起中间候选", () => {
     const selected = questionCard({ selected: true });
     const other = questionCard({ question_id: "q-choice-2", number_label: "2", statement: "中间候选不铺开" });

@@ -458,6 +458,162 @@ class QuestionRuntime:
             return False
         return question_id in self._service.approved_ids
 
+    def course_exam_profile(
+        self,
+        course: str,
+        *,
+        exam_type: str | None = None,
+    ) -> dict[str, object]:
+        """R009 A：读取标准化课程的真实考情画像。"""
+
+        if self._service is None:
+            return {
+                "course": course,
+                "exam_type": exam_type,
+                "bank_status": "unavailable",
+                "build_id": None,
+                "source_version": None,
+                "catalog_paper_count": 0,
+                "paper_count": 0,
+                "question_count": 0,
+                "known_years": [],
+                "missing_year_paper_count": 0,
+                "question_type_distribution": {},
+                "verified_kp_question_count": 0,
+                "verified_kp_coverage_ratio": 0.0,
+                "low_kp_coverage": False,
+                "knowledge_points": [],
+                "message": "题目库暂时不可用，请稍后重试；仍可查看或下载原卷。",
+            }
+        with self._lock:
+            try:
+                return self._service.course_exam_profile(course, exam_type=exam_type)
+            except QuestionBankRequestError as exc:
+                return {
+                    "course": course,
+                    "exam_type": exam_type,
+                    "bank_status": "unknown",
+                    "build_id": None,
+                    "source_version": None,
+                    "catalog_paper_count": 0,
+                    "paper_count": 0,
+                    "question_count": 0,
+                    "known_years": [],
+                    "missing_year_paper_count": 0,
+                    "question_type_distribution": {},
+                    "verified_kp_question_count": 0,
+                    "verified_kp_coverage_ratio": 0.0,
+                    "low_kp_coverage": False,
+                    "knowledge_points": [],
+                    "message": str(exc),
+                }
+            except Exception:
+                logger.warning("读取课程考情失败", exc_info=True)
+                return {
+                    "course": course,
+                    "exam_type": exam_type,
+                    "bank_status": "unavailable",
+                    "build_id": None,
+                    "source_version": None,
+                    "catalog_paper_count": 0,
+                    "paper_count": 0,
+                    "question_count": 0,
+                    "known_years": [],
+                    "missing_year_paper_count": 0,
+                    "question_type_distribution": {},
+                    "verified_kp_question_count": 0,
+                    "verified_kp_coverage_ratio": 0.0,
+                    "low_kp_coverage": False,
+                    "knowledge_points": [],
+                    "message": "题目库暂时不可用，请稍后重试；仍可查看或下载原卷。",
+                }
+
+    def pick_plan_question(
+        self,
+        course: str,
+        *,
+        kp_slug: str | None = None,
+        knowledge_point: str | None = None,
+        exam_type: str | None = None,
+        exclude_question_ids: tuple[str, ...] = (),
+        conversation_id: str,
+        request_id: str = "",
+    ) -> tuple[str, QuestionCard | None, str, bool]:
+        """R009 A：为冲刺计划单元选择一道可核验的同课同考点已审核真题卡。"""
+
+        if self._service is None:
+            return (
+                "bank_unavailable",
+                None,
+                "题目库暂时不可用，请稍后重试；仍可查看或下载原卷。",
+                False,
+            )
+        with self._lock:
+            try:
+                status, summary, message, reused_attempted = self._service.pick_plan_question_summary(
+                    course,
+                    kp_slug=kp_slug,
+                    knowledge_point=knowledge_point,
+                    exam_type=exam_type,
+                    exclude_question_ids=exclude_question_ids,
+                )
+            except Exception:
+                logger.warning("冲刺计划选题失败", exc_info=True)
+                return (
+                    "bank_unavailable",
+                    None,
+                    "题目库暂时不可用，请稍后重试。",
+                    False,
+                )
+            if status != "ok" or summary is None:
+                return status, None, message, False
+            build_id = self._service.build_id or ""
+            card = self.with_source_links(
+                card_from_summary(
+                    summary,
+                    conversation_id=conversation_id,
+                    build_id=build_id,
+                    source_request_id=request_id or None,
+                ),
+                conversation_id,
+                {},
+            )
+            return "ok", card, message, reused_attempted
+
+    def card_by_question_id(
+        self,
+        question_id: str,
+        *,
+        expected_build_id: str | None = None,
+        expected_content_sha256: str | None = None,
+        conversation_id: str,
+        request_id: str = "",
+    ) -> tuple[str, QuestionCard | None, str]:
+        """R009 A：跨会话恢复单元已绑定真题，严格核验 build、审核状态与内容哈希。"""
+
+        if self._service is None:
+            return "bank_unavailable", None, "题目库暂时不可用，请稍后重试。"
+        with self._lock:
+            current_build = self._service.build_id or ""
+            if expected_build_id and current_build and current_build != expected_build_id:
+                return "version_changed", None, "题目库版本已更新，原绑定题目需重新核验。"
+            summary = self._service.summary_by_question_id(question_id)
+            if summary is None:
+                return "unavailable", None, "原绑定题目当前不可用或已撤销审核。"
+            if expected_content_sha256 and summary.content_sha256 != expected_content_sha256:
+                return "version_changed", None, "原绑定题目内容已变更，请重新选题。"
+            card = self.with_source_links(
+                card_from_summary(
+                    summary,
+                    conversation_id=conversation_id,
+                    build_id=current_build,
+                    source_request_id=request_id or None,
+                ),
+                conversation_id,
+                {},
+            )
+            return "ok", card, ""
+
 
 def _paper_of(response: SearchResponse) -> tuple[str | None, str | None]:
     """从本次结果里取出试卷身份；空结果时返回 ``(None, None)``。"""
