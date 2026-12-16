@@ -25,7 +25,12 @@ from app.conversations.errors import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-ATTACHMENTS_ROOT = PROJECT_ROOT / "data" / "local" / "attachments"
+_env_attachments_root = os.environ.get("HHU_ATTACHMENTS_ROOT", "").strip()
+ATTACHMENTS_ROOT = (
+    Path(_env_attachments_root).expanduser()
+    if _env_attachments_root
+    else (PROJECT_ROOT / "data" / "local" / "attachments")
+)
 
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
 MAX_TOTAL_BYTES = 20 * 1024 * 1024

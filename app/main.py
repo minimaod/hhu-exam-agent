@@ -41,7 +41,12 @@ from app.config import (
     load_short_teaching_reply,
     load_single_card_hint,
     load_contribution_config_state,
+    load_database_config_state,
+    load_material_worker_config_state,
+    load_model_concurrency_config_state,
     load_personal_api_config_state,
+    load_qdrant_config_state,
+    load_redis_config_state,
     load_usage_config_state,
 )
 from app.model_settings.errors import PersonalApiError
@@ -64,14 +69,17 @@ from app.materials.errors import (
     MaterialStorageError,
     MaterialTooLargeError,
 )
+from app.quota.concurrency import ModelConcurrencyLimiter
 from app.quota.errors import (
     ImageQuotaExceeded,
+    ModelBusyError,
+    ModelLimiterUnavailableError,
     ModelQuotaExceeded,
     QuotaStorageError,
     TurnInProgressError,
 )
 from app.quota.gate import UsageGate, UsageLimits
-from app.quota.lease import LeaseRegistry
+from app.quota.lease import LeaseRegistry, resolve_node_id
 from app.quota.transport import QuotaTransport
 from app.conversations.errors import (
     ActiveProblemConflictError,
@@ -123,35 +131,59 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.auth_config = load_auth_config_state()
     email_auth_config = load_email_auth_config_state()
     app.state.usage_config = load_usage_config_state()
+    app.state.model_concurrency_config = load_model_concurrency_config_state()
+    app.state.redis_config = load_redis_config_state()
+    app.state.material_worker_config = load_material_worker_config_state()
+    app.state.qdrant_config = load_qdrant_config_state()
     app.state.personal_api_config = load_personal_api_config_state()
     app.state.material_config = MaterialConfigState()
     app.state.contribution_config = load_contribution_config_state()
+    app.state.database_config = load_database_config_state()
     app.state.conversation_store = build_store_state()
     app.state.question_runtime = build_question_runtime()
     app.state.usage_gate = None
+    app.state.model_concurrency_limiter = None
     app.state.model_http_client = None
     app.state.model_settings_service = None
-    app.state.lease_registry = LeaseRegistry()
+    app.state.node_id = resolve_node_id()
+    app.state.lease_registry = LeaseRegistry(node_id=app.state.node_id)
     store = app.state.conversation_store
+    store_handle = store.effective_store
     auth_config = app.state.auth_config
     usage_config = app.state.usage_config
     personal_api_config = app.state.personal_api_config
     app.state.auth_service = None
 
-    if store.db_path is not None and store.error is None:
+    if store_handle is not None and store.error is None:
+        if store_handle.is_postgres:
+            try:
+                from app.conversations.repository import ConversationRepository
+
+                ConversationRepository.for_maintenance(store_handle).recover_node_turns(
+                    app.state.node_id
+                )
+            except Exception:
+                pass
+        if store_handle.is_postgres or app.state.material_worker_config.use_queue:
+            try:
+                from app.materials.job_queue import MaterialJobQueue
+
+                MaterialJobQueue(store_handle).ensure_schema()
+            except Exception:
+                pass
         try:
             from app.materials.service import MaterialService
 
-            MaterialService.cleanup_pending_files_on_startup(store.db_path)
+            MaterialService.cleanup_pending_files_on_startup(store_handle)
         except Exception:
             pass
     if (
-        store.db_path is not None
+        store_handle is not None
         and store.error is None
         and usage_config.error is None
     ):
         app.state.usage_gate = UsageGate(
-            store.db_path,
+            store_handle,
             limits=UsageLimits(
                 model_requests=usage_config.model_requests,
                 site_requests=usage_config.site_requests,
@@ -162,15 +194,33 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ),
             unlimited_owner_id=usage_config.unlimited_owner_id,
         )
+        concurrency_cfg = app.state.model_concurrency_config
+        redis_cfg = app.state.redis_config
+        if redis_cfg.is_enabled:
+            from app.quota.redis_limiter import RedisModelLimiter
+
+            app.state.model_concurrency_limiter = RedisModelLimiter.from_configs(
+                redis_cfg, concurrency_cfg
+            )
+        else:
+            app.state.model_concurrency_limiter = ModelConcurrencyLimiter(
+                chat_limit=concurrency_cfg.chat_limit,
+                material_limit=concurrency_cfg.material_limit,
+                chat_wait_seconds=concurrency_cfg.chat_wait_seconds,
+                material_wait_seconds=concurrency_cfg.material_wait_seconds,
+            )
         app.state.model_http_client = httpx.AsyncClient(
-            transport=QuotaTransport(app.state.usage_gate),
+            transport=QuotaTransport(
+                app.state.usage_gate,
+                limiter=app.state.model_concurrency_limiter,
+            ),
             timeout=None,
         )
-    if store.db_path is not None and store.error is None:
+    if store_handle is not None and store.error is None:
         from app.materials.service import MaterialService
 
         app.state.model_settings_service = ModelSettingsService(
-            ModelSettingsRepository(store.db_path),
+            ModelSettingsRepository(store_handle),
             personal_config=personal_api_config,
             usage_gate=app.state.usage_gate,
             lease_registry=app.state.lease_registry,
@@ -180,12 +230,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ),
         )
     if (
-        store.db_path is not None
+        store_handle is not None
         and store.error is None
         and auth_config.error is None
     ):
         app.state.auth_service = AuthService(
-            store.db_path,
+            store_handle,
             AuthSettings(
                 cookie_name=auth_config.cookie_name,
                 cookie_secure=auth_config.cookie_secure,
@@ -202,12 +252,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        # 多进程退出时仅释放归属当前节点的残留占用，绝不误伤其他存活 API 进程。
+        conv_store = getattr(app.state, "conversation_store", None)
+        eff = getattr(conv_store, "effective_store", None) if conv_store is not None else None
+        node_id = getattr(app.state, "node_id", None)
+        if eff is not None and getattr(eff, "is_postgres", False) and node_id:
+            try:
+                from app.conversations.repository import ConversationRepository
+
+                ConversationRepository.for_maintenance(eff).recover_node_turns(node_id)
+            except Exception:
+                pass
         client = getattr(app.state, "model_http_client", None)
         if client is not None:
             await client.aclose()
+        limiter = getattr(app.state, "model_concurrency_limiter", None)
+        if limiter is not None and hasattr(limiter, "aclose"):
+            await limiter.aclose()
         runtime = getattr(app.state, "question_runtime", None)
         if runtime is not None:
             runtime.close()
+        if conv_store is not None and hasattr(conv_store, "close"):
+            conv_store.close()
 
 
 app = FastAPI(
@@ -505,6 +571,34 @@ async def handle_memory_correction_unsupported(
     """单次作答只能整体移除，或纠正内容为空：422。"""
 
     return _detail_response(422, str(exc))
+
+
+@app.exception_handler(ModelLimiterUnavailableError)
+async def handle_model_limiter_unavailable(
+    request: Request,
+    exc: ModelLimiterUnavailableError,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": exc.message,
+            "code": exc.code,
+        },
+    )
+
+
+@app.exception_handler(ModelBusyError)
+async def handle_model_busy(
+    request: Request,
+    exc: ModelBusyError,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={
+            "detail": exc.message,
+            "code": exc.code,
+        },
+    )
 
 
 @app.exception_handler(ModelQuotaExceeded)

@@ -34,6 +34,7 @@ ErrorCode = Literal[
     "PERSONAL_MODEL_QUOTA_EXCEEDED",
     "IMAGE_QUOTA_EXCEEDED",
     "QUOTA_STORAGE_UNAVAILABLE",
+    "MODEL_LIMITER_UNAVAILABLE",
 ]
 
 ProgressStage = Literal["understanding", "retrieving"]

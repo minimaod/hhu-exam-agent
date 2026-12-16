@@ -22,6 +22,7 @@ from app.config import QueryConfigState
 from app.papers.service import PaperService, get_paper_service
 from app.querying.llm import DeepSeekUnderstanding
 from app.querying.service import SSE_HEADERS, QueryService
+from app.quota.gate import ensure_available_async
 from app.quota.transport import bind_actor
 from app.streaming import ClosingStreamingResponse
 
@@ -122,11 +123,10 @@ async def query_papers(
             raise HTTPException(status_code=503, detail=usage_error)
         gate = getattr(request.app.state, "usage_gate", None)
         if gate is not None:
-            if billing_source == "personal":
-                gate.ensure_available(user.id, billing_source="personal")
-            else:
-                gate.ensure_available(user.id)
-    except Exception:
+            await ensure_available_async(
+                gate, user.id, billing_source=billing_source
+            )
+    except BaseException:
         _release_task()
         raise
 

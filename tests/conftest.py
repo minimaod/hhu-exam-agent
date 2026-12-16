@@ -69,6 +69,10 @@ def _isolate_study_db(
     """
 
     monkeypatch.delenv("HHU_STUDY_DB", raising=False)
+    monkeypatch.delenv("HHU_DATABASE_URL", raising=False)
+    monkeypatch.delenv("HHU_REDIS_URL", raising=False)
+    monkeypatch.delenv("HHU_MATERIAL_WORKER_MODE", raising=False)
+    monkeypatch.delenv("HHU_QDRANT_URL", raising=False)
     monkeypatch.setattr(
         conversation_repository,
         "DEFAULT_DB_PATH",

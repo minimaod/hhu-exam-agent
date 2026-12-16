@@ -86,8 +86,8 @@ from app.quota.errors import (
     QuotaStorageError,
     TurnInProgressError,
 )
-from app.quota.gate import UsageGate
-from app.quota.lease import LeaseRegistry
+from app.quota.gate import UsageGate, ensure_available_async
+from app.quota.lease import LeaseRegistry, make_node_lease_token, resolve_node_id
 from app.quota.transport import bind_actor
 from app.questions.errors import QuestionBankUnavailableError
 from app.questions.runtime import (
@@ -369,7 +369,7 @@ class ConversationService(
                 pending_actions = [
                     item.model_dump(mode="json")
                     for item in PendingActionService(
-                        self._repository.db_path
+                        self._repository.store
                     ).list_for_conversation(self._repository.owner_id, conversation_id)
                 ]
 
@@ -396,7 +396,7 @@ class ConversationService(
             from app.materials.repository import MaterialRepository
 
             mat_repo = MaterialRepository(
-                self._repository.db_path, owner_id=self._repository.owner_id
+                self._repository.store, owner_id=self._repository.owner_id
             )
         revalidated = []
         for cit in citations:
@@ -495,7 +495,7 @@ class ConversationService(
         from app.materials.service import MaterialService
 
         return MaterialService(
-            MaterialRepository(self._repository.db_path, owner_id=self._repository.owner_id),
+            MaterialRepository(self._repository.store, owner_id=self._repository.owner_id),
             config=MaterialConfigState(),
             usage_gate=self._quota,
             usage_error=self._usage_error,
@@ -508,7 +508,7 @@ class ConversationService(
             from app.materials.repository import MaterialRepository
 
             mat_repo = MaterialRepository(
-                self._repository.db_path, owner_id=self._repository.owner_id
+                self._repository.store, owner_id=self._repository.owner_id
             )
             return [
                 item.model_dump(mode="json")
@@ -566,6 +566,7 @@ class ConversationService(
         *,
         artifact: Any,
         outputs: list[str],
+        conn: Any | None = None,
     ) -> str:
         from app.conversations.models import ActionResultItem
         from app.materials.models import describe_artifact_input
@@ -644,6 +645,7 @@ class ConversationService(
                     },
                 )
             ],
+            conn=conn,
         )
 
     def _prepare_question_turn(
@@ -702,17 +704,17 @@ class ConversationService(
 
     def _study_plan_service(self, conversation_id: str | None = None) -> Any | None:
         owner_id = getattr(self._repository, "_owner_id", None)
-        db_path = getattr(self._repository, "db_path", None)
+        store = getattr(self._repository, "store", None) or getattr(self._repository, "db_path", None)
         if not owner_id and conversation_id:
             conv = self._repository.get_conversation(conversation_id)
             if conv is not None:
                 owner_id = getattr(conv, "owner_id", None)
-        if not owner_id or db_path is None:
+        if not owner_id or store is None:
             return None
         from app.study_plans.service import StudyPlanService
 
         return StudyPlanService(
-            db_path,
+            store,
             owner_id=str(owner_id),
             question_runtime=self.questions,
             papers=getattr(self, "_papers", None),
@@ -1119,7 +1121,11 @@ class ConversationService(
                     raise ConversationConflictError("回复模型尚未配置。")
                 if self._usage_error:
                     raise ConversationQueryUnavailableError(self._usage_error)
-        lease_token = str(uuid.uuid4())
+        lease_token = (
+            self._lease_registry.issue_token()
+            if self._lease_registry is not None
+            else make_node_lease_token(resolve_node_id())
+        )
         if owner is not None:
             self._repository.acquire_reply_lease(
                 conversation_id, request_id, lease_token
@@ -1134,12 +1140,9 @@ class ConversationService(
                 # 取得账号占用后再核对并冻结本次重生成的计费来源与凭据快照。
                 self._verify_recovery_billing(conversation_id, request_id)
                 if self._quota is not None and owner is not None:
-                    if self._billing_source == "personal":
-                        self._quota.ensure_available(
-                            owner, billing_source="personal"
-                        )
-                    else:
-                        self._quota.ensure_available(owner)
+                    await ensure_available_async(
+                        self._quota, owner, billing_source=self._billing_source
+                    )
             actor_context = (
                 bind_actor(
                     owner,
@@ -1199,7 +1202,11 @@ class ConversationService(
     def prepare_record_correction(self, record_id: str, request_id: str) -> str:
         """SSE 前获取账号占用；准备失败也保留可重试释放的登记。"""
         self._sweep_orphans()
-        token = str(uuid.uuid4())
+        token = (
+            self._lease_registry.issue_token()
+            if self._lease_registry is not None
+            else make_node_lease_token(resolve_node_id())
+        )
         owner = self._repository.owner_id
         if self._lease_registry is not None:
             self._lease_registry.prepare(token)
@@ -1325,7 +1332,11 @@ class ConversationService(
             raise ConversationNotFoundError("会话不存在。")
 
         self._sweep_orphans()
-        token = str(uuid.uuid4())
+        token = (
+            self._lease_registry.issue_token()
+            if self._lease_registry is not None
+            else make_node_lease_token(resolve_node_id())
+        )
         self._current_lease_token = token
         owner = self._repository.owner_id
         if self._lease_registry is not None:
@@ -1386,7 +1397,7 @@ class ConversationService(
             or data.material_guide_id or data.material_item_id or not data.text
         ):
             raise TurnInvalidError("复习工作台提问需要绑定当前会话内的复习成果和文字问题。")
-        repo = MaterialRepository(self._repository.db_path, owner_id=self._repository.owner_id)
+        repo = MaterialRepository(self._repository.store, owner_id=self._repository.owner_id)
         try:
             art = repo.get_artifact_detail(data.material_artifact_id)
         except GuideNotFoundError as exc:

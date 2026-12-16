@@ -14,11 +14,15 @@ import json
 import os
 import sqlite3
 import sys
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
+from typing import Iterator
 
-from app.config import load_usage_config_state
+from app.config import load_database_config_state, load_usage_config_state
 from app.conversations.repository import DEFAULT_DB_PATH
+from app.db.backend import DatabaseBackend, DatabaseError
+from app.db.runtime import StoreHandle
 from app.quota.errors import QuotaStorageError
 from app.quota.gate import UsageGate, UsageLimits, beijing_day
 
@@ -28,12 +32,34 @@ def _default_db() -> Path:
     return Path(raw).expanduser() if raw else DEFAULT_DB_PATH
 
 
-def _gate(database: Path) -> UsageGate:
+@contextmanager
+def _open_store(args: argparse.Namespace) -> Iterator[StoreHandle]:
+    if args.database is not None:
+        yield StoreHandle.for_sqlite(Path(args.database))
+        return
+    db_cfg = load_database_config_state()
+    if db_cfg.error:
+        raise SystemExit(db_cfg.error)
+    if db_cfg.is_postgres:
+        try:
+            backend = DatabaseBackend.from_config(db_cfg)
+            backend.open()
+        except DatabaseError as exc:
+            raise SystemExit(str(exc)) from exc
+        try:
+            yield StoreHandle.for_postgres(backend)
+        finally:
+            backend.close()
+        return
+    yield StoreHandle.for_sqlite(_default_db())
+
+
+def _gate(store: StoreHandle) -> UsageGate:
     config = load_usage_config_state()
     if config.error:
         raise SystemExit(config.error)
     return UsageGate(
-        database,
+        store,
         limits=UsageLimits(
             model_requests=config.model_requests,
             site_requests=config.site_requests,
@@ -43,28 +69,27 @@ def _gate(database: Path) -> UsageGate:
     )
 
 
-def _user_id(database: Path, username: str) -> str:
-    connection = sqlite3.connect(database)
-    try:
+def _user_id(store: StoreHandle, username: str) -> str:
+    p = store.placeholder
+    with store.read_conn() as connection:
         row = connection.execute(
-            "SELECT id FROM users WHERE username_normalized = ?",
+            f"SELECT id FROM users WHERE username_normalized = {p}",
             (username.strip().casefold(),),
         ).fetchone()
-    finally:
-        connection.close()
     if row is None:
         raise SystemExit(f"未找到用户：{username}")
-    return str(row[0])
+    return str(row["id"])
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
-    gate = _gate(Path(args.database))
-    report = gate.report(args.date)
-    if args.username:
-        owner_id = _user_id(Path(args.database), args.username)
-        report["users"] = [
-            item for item in report["users"] if item["owner_id"] == owner_id
-        ]
+    with _open_store(args) as store:
+        gate = _gate(store)
+        report = gate.report(args.date)
+        if args.username:
+            owner_id = _user_id(store, args.username)
+            report["users"] = [
+                item for item in report["users"] if item["owner_id"] == owner_id
+            ]
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
@@ -98,29 +123,31 @@ def _cmd_set_limit(args: argparse.Namespace) -> int:
         raise SystemExit("--until 必须是 YYYY-MM-DD。") from exc
     if until < beijing_day():
         raise SystemExit("--until 不能早于今天。")
-    gate = _gate(Path(args.database))
-    owner_id = _user_id(Path(args.database), args.username)
-    gate.set_override(
-        owner_id,
-        daily_requests=args.requests,
-        daily_images=args.images,
-        expires_on=until.isoformat(),
-    )
+    with _open_store(args) as store:
+        gate = _gate(store)
+        owner_id = _user_id(store, args.username)
+        gate.set_override(
+            owner_id,
+            daily_requests=args.requests,
+            daily_images=args.images,
+            expires_on=until.isoformat(),
+        )
     print(f"已设置 {args.username} 的临时额度，有效期至 {until}。")
     return 0
 
 
 def _cmd_clear_limit(args: argparse.Namespace) -> int:
-    gate = _gate(Path(args.database))
-    owner_id = _user_id(Path(args.database), args.username)
-    gate.clear_override(owner_id)
+    with _open_store(args) as store:
+        gate = _gate(store)
+        owner_id = _user_id(store, args.username)
+        gate.clear_override(owner_id)
     print(f"已取消 {args.username} 的临时额度。")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="F013 模型用量与费用限制")
-    parser.add_argument("--database", default=str(_default_db()))
+    parser.add_argument("--database", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
 
     report = sub.add_parser("report", help="查看某天用量")

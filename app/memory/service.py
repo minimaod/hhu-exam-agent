@@ -23,6 +23,7 @@ from app.conversations.errors import (
     MemoryCorrectionUnsupportedError,
     MemoryEntryNotFoundError,
 )
+from app.db.runtime import StoreHandle, coerce_store_handle
 from app.memory.evidence import (
     EntryEvidence,
     KnowledgeNormalizer,
@@ -59,7 +60,7 @@ DEFAULT_LIMIT = 20
 class LearningMemoryService:
     def __init__(
         self,
-        db_path: Path,
+        db_path: Path | StoreHandle,
         *,
         owner_id: str,
         papers: Any | None = None,
@@ -67,7 +68,8 @@ class LearningMemoryService:
         current_file: Path | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self._repository = MemoryRepository(Path(db_path), owner_id=owner_id)
+        self._store = coerce_store_handle(db_path)
+        self._repository = MemoryRepository(self._store, owner_id=owner_id)
         self._papers = papers
         self._taxonomy_path = taxonomy_path
         self._current_file = current_file
@@ -77,8 +79,12 @@ class LearningMemoryService:
         self._build_id: str | None | object = _UNSET_BUILD
 
     @property
-    def db_path(self) -> Path:
+    def db_path(self) -> Path | None:
         return self._repository.db_path
+
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
     # ------------------------------------------------------------------
     # 依赖与降级
@@ -143,8 +149,8 @@ class LearningMemoryService:
                 owner_id=self._repository.owner_id,
                 paper_lookup=self._lookup_paper,
                 normalizer=self._knowledge(),
-                corrections=self._repository.corrections(),
-                exclusions=self._repository.exclusions(),
+                corrections=self._repository.corrections(conn=connection),
+                exclusions=self._repository.exclusions(conn=connection),
                 current_build_id=self._current_build(),
             )
         return bundle.entries, bundle.excluded_entries
@@ -170,8 +176,8 @@ class LearningMemoryService:
                 course=course,
                 paper_lookup=self._lookup_paper,
                 normalizer=self._knowledge(),
-                corrections=self._repository.corrections(),
-                exclusions=self._repository.exclusions(),
+                corrections=self._repository.corrections(conn=connection),
+                exclusions=self._repository.exclusions(conn=connection),
                 current_build_id=self._current_build(),
                 now=now,
                 days=days,

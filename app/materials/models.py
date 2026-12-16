@@ -91,6 +91,8 @@ class GuideSummary(BaseModel):
     status: GuideStatus
     error_code: str | None = None
     error_message: str | None = None
+    job_id: str | None = None
+    job_status: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -109,6 +111,8 @@ class ReviewGuideView(BaseModel):
     items: list[GuideItemView] = Field(default_factory=list)
     error_code: str | None = None
     error_message: str | None = None
+    job_id: str | None = None
+    job_status: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -281,6 +285,8 @@ class ArtifactSummary(BaseModel):
     question_count: int = 0
     error_code: str | None = None
     error_message: str | None = None
+    job_id: str | None = None
+    job_status: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -349,6 +355,8 @@ class ArtifactDetailView(BaseModel):
     kc_notes: dict[str, str] = Field(default_factory=dict)
     error_code: str | None = None
     error_message: str | None = None
+    job_id: str | None = None
+    job_status: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -411,6 +419,8 @@ class MaterialOcrResponse(BaseModel):
     skipped_pages: list[int]
     failures: list[MaterialOcrFailure]
     readability: ReadabilityOverview | None
+    job_id: str | None = None
+    job_status: str | None = None
 
 
 class ConversationMaterialItem(BaseModel):
@@ -521,9 +531,35 @@ class MaterialProgressItem(BaseModel):
     ocr_done: int = 0
     ocr_total: int = 0
     ocr_failed_pages: list[int] = Field(default_factory=list)
+    job_id: str | None = None
+    cancel_requested: bool = False
     updated_at: datetime
 
 
 class ConversationMaterialProgressResponse(BaseModel):
     conversation_id: str
     items: list[MaterialProgressItem] = Field(default_factory=list)
+
+
+class MaterialJobView(BaseModel):
+    id: str
+    material_id: str
+    artifact_id: str | None = None
+    job_type: Literal["artifact_generate", "pdf_ocr"]
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
+    attempt_count: int = 0
+    max_attempts: int = 3
+    reused: bool = False
+    progress: dict[str, object] | None = None
+    result: dict[str, object] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    cancel_requested: bool = False
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    updated_at: str
+
+
+class MaterialJobListResponse(BaseModel):
+    items: list[MaterialJobView] = Field(default_factory=list)

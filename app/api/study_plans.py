@@ -39,8 +39,8 @@ router = APIRouter(tags=["study-plans"])
 
 def _plan_service(request: Request, user: User) -> StudyPlanService:
     store = getattr(request.app.state, "conversation_store", None)
-    db_path = getattr(store, "db_path", None)
-    if db_path is None or getattr(store, "error", None) is not None:
+    effective = getattr(store, "effective_store", None) or getattr(store, "db_path", None)
+    if effective is None or getattr(store, "error", None) is not None:
         raise HTTPException(status_code=503, detail="本地学习数据暂时不可用。")
     question_runtime = getattr(request.app.state, "question_runtime", None)
     if question_runtime is None:
@@ -51,7 +51,7 @@ def _plan_service(request: Request, user: User) -> StudyPlanService:
     except Exception:
         papers = None
     return StudyPlanService(
-        db_path,
+        effective,
         owner_id=user.id,
         question_runtime=question_runtime,
         papers=papers,
@@ -62,10 +62,10 @@ def _require_owned_conversation(
     request: Request, user: User, conversation_id: str
 ) -> None:
     store = getattr(request.app.state, "conversation_store", None)
-    db_path = getattr(store, "db_path", None)
-    if db_path is None or getattr(store, "error", None) is not None:
+    effective = getattr(store, "effective_store", None) or getattr(store, "db_path", None)
+    if effective is None or getattr(store, "error", None) is not None:
         raise HTTPException(status_code=503, detail="本地学习数据暂时不可用。")
-    if ConversationRepository(db_path, owner_id=user.id).get_conversation(conversation_id) is None:
+    if ConversationRepository(effective, owner_id=user.id).get_conversation(conversation_id) is None:
         raise HTTPException(status_code=404, detail="会话不存在。")
 
 

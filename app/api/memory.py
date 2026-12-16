@@ -54,14 +54,15 @@ def get_memory_service_state(
     """数据库不可用时先返回状态，参数校验通过后再决定是否 503。"""
 
     state = request.app.state.conversation_store
-    if state.db_path is None or state.error is not None:
+    effective = getattr(state, "effective_store", None) or getattr(state, "db_path", None)
+    if effective is None or state.error is not None:
         return MemoryServiceState(
             service=None,
             error=state.error or _STORAGE_MESSAGE,
         )
     return MemoryServiceState(
         service=LearningMemoryService(
-            state.db_path, papers=papers, owner_id=user.id
+            effective, papers=papers, owner_id=user.id
         ),
         error=None,
     )

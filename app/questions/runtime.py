@@ -104,6 +104,19 @@ class QuestionRuntime:
             return None
         return self._service.source_version
 
+    def vector_health(self) -> dict[str, object]:
+        if self._service is None:
+            return {
+                "mode": "disabled",
+                "build_id": None,
+                "vector_ready": False,
+                "bm25_ready": False,
+                "degraded_keyword_only": False,
+                "error": self._error or "题目库未初始化",
+            }
+        with self._lock:
+            return self._service.vector_health()
+
     def close(self) -> None:
         with self._lock:
             if self._service is not None:
@@ -626,11 +639,20 @@ def _paper_of(response: SearchResponse) -> tuple[str | None, str | None]:
 
 
 def build_question_runtime() -> QuestionRuntime:
-    """应用启动时构造一次；题库损坏不阻止应用启动。"""
+    """应用启动时构造一次；题库损坏或 Qdrant 暂不可用均不阻止应用启动。"""
+
+    from app.config import load_qdrant_config_state
 
     root = bank_root_from_env()
+    qdrant_cfg = load_qdrant_config_state()
     try:
-        service = QuestionBankService(root)
+        service = QuestionBankService(
+            root,
+            qdrant_url=qdrant_cfg.qdrant_url if qdrant_cfg.is_remote else None,
+            qdrant_api_key=qdrant_cfg.api_key if qdrant_cfg.is_remote else None,
+            qdrant_collection_prefix=qdrant_cfg.collection_prefix,
+            qdrant_timeout=qdrant_cfg.timeout_seconds,
+        )
     except Exception as exc:
         logger.warning("题目库初始化失败：%s", exc)
         return QuestionRuntime(None, error=str(exc), bank_root=root)

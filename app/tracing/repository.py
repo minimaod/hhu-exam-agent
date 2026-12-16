@@ -1,15 +1,15 @@
-"""R005：Trace 与事件时间线的 SQLite 持久化与统计聚合。"""
+"""R005：Trace 与事件时间线的双库（SQLite / PostgreSQL）持久化与统计聚合。"""
 
 from __future__ import annotations
 
 import json
-import sqlite3
 import uuid
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
+from app.db.backend import advisory_lock_key
+from app.db.runtime import StoreHandle, coerce_store_handle, first_col
 from app.tracing.context import TraceRecorder
 from app.tracing.models import (
     ScenarioMetricsItem,
@@ -35,19 +35,13 @@ def _percentile(values: list[int], pct: float) -> int | None:
 
 
 class TraceRepository:
-    def __init__(self, db_path: Path) -> None:
-        self._db_path = Path(db_path)
+    def __init__(self, db_path: Path | StoreHandle) -> None:
+        self._store = coerce_store_handle(db_path)
+        self._db_path = self._store.db_path
 
-    @contextmanager
-    def _open(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db_path, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            yield conn
-        finally:
-            conn.close()
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
     def create_recorder(
         self,
@@ -61,21 +55,25 @@ class TraceRepository:
     ) -> TraceRecorder:
         trace_id = str(uuid.uuid4())
         now = _now_iso()
-        with self._open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        p = self._store.placeholder
+
+        def _op(conn: Any) -> None:
+            if self._store.is_postgres:
+                lk = advisory_lock_key("trace:attempt", conversation_id, request_id)
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (lk,))
             row = conn.execute(
-                "SELECT COALESCE(MAX(attempt_no), 0) FROM turn_traces "
-                "WHERE conversation_id = ? AND request_id = ?",
+                f"SELECT COALESCE(MAX(attempt_no), 0) AS n FROM turn_traces "
+                f"WHERE conversation_id = {p} AND request_id = {p}",
                 (conversation_id, request_id),
             ).fetchone()
-            attempt_no = int(row[0]) + 1 if row else 1
+            attempt_no = int(first_col(row) or 0) + 1
             conn.execute(
-                """
+                f"""
                 INSERT INTO turn_traces (
                     id, owner_id, conversation_id, request_id,
                     retry_of_request_id, attempt_no, billing_source,
                     scenario_tag, status, model_calls, is_bad_case, started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', 0, 0, ?)
+                ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, 'running', 0, 0, {p})
                 """,
                 (
                     trace_id,
@@ -89,9 +87,10 @@ class TraceRepository:
                     now,
                 ),
             )
-            conn.commit()
+
+        self._store.run_write_tx(_op, read_committed=True)
         return TraceRecorder(
-            self._db_path,
+            self._store,
             trace_id=trace_id,
             owner_id=owner_id,
             conversation_id=conversation_id,
@@ -114,13 +113,14 @@ class TraceRepository:
         usage: TokenUsageRecord | None = None,
         public_meta: dict[str, Any] | None = None,
     ) -> None:
-        with self._open() as conn:
-            conn.execute(
-                """
+        p = self._store.placeholder
+        self._store.run_write_tx(
+            lambda conn: conn.execute(
+                f"""
                 INSERT INTO turn_trace_events (
                     trace_id, seq, event_type, name, status, reason_code,
                     latency_ms, usage_json, public_meta_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
                 """,
                 (
                     trace_id,
@@ -135,7 +135,7 @@ class TraceRepository:
                     _now_iso(),
                 ),
             )
-            conn.commit()
+        )
 
     def finish_trace(
         self,
@@ -154,24 +154,25 @@ class TraceRepository:
         first_delta_ms: int | None,
         total_ms: int,
     ) -> None:
-        with self._open() as conn:
-            conn.execute(
-                """
+        p = self._store.placeholder
+        self._store.run_write_tx(
+            lambda conn: conn.execute(
+                f"""
                 UPDATE turn_traces
-                SET status = ?,
-                    failed_stage = ?,
-                    error_code = ?,
-                    scenario_tag = COALESCE(?, scenario_tag),
-                    model_calls = ?,
-                    input_tokens = ?,
-                    output_tokens = ?,
-                    cache_hit_tokens = ?,
-                    cache_miss_tokens = ?,
-                    first_progress_ms = COALESCE(first_progress_ms, ?),
-                    first_delta_ms = COALESCE(first_delta_ms, ?),
-                    total_ms = ?,
-                    finished_at = ?
-                WHERE id = ?
+                SET status = {p},
+                    failed_stage = {p},
+                    error_code = {p},
+                    scenario_tag = COALESCE({p}, scenario_tag),
+                    model_calls = {p},
+                    input_tokens = {p},
+                    output_tokens = {p},
+                    cache_hit_tokens = {p},
+                    cache_miss_tokens = {p},
+                    first_progress_ms = COALESCE(first_progress_ms, {p}),
+                    first_delta_ms = COALESCE(first_delta_ms, {p}),
+                    total_ms = {p},
+                    finished_at = {p}
+                WHERE id = {p}
                 """,
                 (
                     status,
@@ -190,7 +191,7 @@ class TraceRepository:
                     trace_id,
                 ),
             )
-            conn.commit()
+        )
 
     def update_client_metrics(
         self,
@@ -201,28 +202,32 @@ class TraceRepository:
         first_progress_ms: int | None,
         first_delta_ms: int | None,
     ) -> bool:
-        with self._open() as conn:
+        p = self._store.placeholder
+        lock_suffix = " FOR UPDATE" if self._store.is_postgres else ""
+
+        def _op(conn: Any) -> bool:
             row = conn.execute(
-                """
+                f"""
                 SELECT id FROM turn_traces
-                WHERE owner_id = ? AND conversation_id = ? AND request_id = ?
-                ORDER BY attempt_no DESC LIMIT 1
+                WHERE owner_id = {p} AND conversation_id = {p} AND request_id = {p}
+                ORDER BY attempt_no DESC LIMIT 1{lock_suffix}
                 """,
                 (owner_id, conversation_id, request_id),
             ).fetchone()
             if row is None:
                 return False
             conn.execute(
-                """
+                f"""
                 UPDATE turn_traces
-                SET first_progress_ms = COALESCE(?, first_progress_ms),
-                    first_delta_ms = COALESCE(?, first_delta_ms)
-                WHERE id = ?
+                SET first_progress_ms = COALESCE({p}, first_progress_ms),
+                    first_delta_ms = COALESCE({p}, first_delta_ms)
+                WHERE id = {p} AND owner_id = {p}
                 """,
-                (first_progress_ms, first_delta_ms, row["id"]),
+                (first_progress_ms, first_delta_ms, row["id"], owner_id),
             )
-            conn.commit()
             return True
+
+        return self._store.run_write_tx(_op, read_committed=True)
 
     def list_traces(
         self,
@@ -234,26 +239,31 @@ class TraceRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> TurnTraceListResponse:
+        p = self._store.placeholder
         clauses: list[str] = []
         params: list[Any] = []
         if conversation_id:
-            clauses.append("conversation_id = ?")
+            clauses.append(f"conversation_id = {p}")
             params.append(conversation_id)
         if status:
-            clauses.append("status = ?")
+            clauses.append(f"status = {p}")
             params.append(status)
         if scenario_tag:
-            clauses.append("scenario_tag = ?")
+            clauses.append(f"scenario_tag = {p}")
             params.append(scenario_tag)
         if bad_case_only:
             clauses.append("is_bad_case = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._open() as conn:
+        with self._store.read_conn() as conn:
             total = int(
-                conn.execute(f"SELECT COUNT(*) FROM turn_traces {where}", params).fetchone()[0]
+                first_col(
+                    conn.execute(f"SELECT COUNT(*) AS n FROM turn_traces {where}", params).fetchone()
+                )
+                or 0
             )
             rows = conn.execute(
-                f"SELECT * FROM turn_traces {where} ORDER BY started_at DESC, attempt_no DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM turn_traces {where} ORDER BY started_at DESC, attempt_no DESC "
+                f"LIMIT {p} OFFSET {p}",
                 [*params, limit, offset],
             ).fetchall()
         return TurnTraceListResponse(
@@ -264,12 +274,13 @@ class TraceRepository:
     def get_trace_detail(
         self, conversation_id: str, request_id: str
     ) -> TurnTraceDetail | None:
-        with self._open() as conn:
+        p = self._store.placeholder
+        with self._store.read_conn() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM turn_traces
-                WHERE conversation_id = ?
-                  AND (request_id = ? OR retry_of_request_id = ?)
+                WHERE conversation_id = {p}
+                  AND (request_id = {p} OR retry_of_request_id = {p})
                 ORDER BY started_at ASC, attempt_no ASC
                 """,
                 (conversation_id, request_id, request_id),
@@ -279,7 +290,7 @@ class TraceRepository:
             primary_rows = [r for r in rows if r["request_id"] == request_id]
             target = primary_rows[-1] if primary_rows else rows[-1]
             event_rows = conn.execute(
-                "SELECT * FROM turn_trace_events WHERE trace_id = ? ORDER BY seq ASC",
+                f"SELECT * FROM turn_trace_events WHERE trace_id = {p} ORDER BY seq ASC",
                 (target["id"],),
             ).fetchall()
         return TurnTraceDetail(
@@ -297,39 +308,43 @@ class TraceRepository:
         note: str | None,
         expected_behavior: str | None,
     ) -> TurnTraceSummary | None:
-        with self._open() as conn:
+        p = self._store.placeholder
+        lock_suffix = " FOR UPDATE" if self._store.is_postgres else ""
+
+        def _op(conn: Any) -> TurnTraceSummary | None:
             row = conn.execute(
-                """
+                f"""
                 SELECT id FROM turn_traces
-                WHERE conversation_id = ? AND request_id = ?
-                ORDER BY attempt_no DESC LIMIT 1
+                WHERE conversation_id = {p} AND request_id = {p}
+                ORDER BY attempt_no DESC LIMIT 1{lock_suffix}
                 """,
                 (conversation_id, request_id),
             ).fetchone()
             if row is None:
                 return None
             conn.execute(
-                """
+                f"""
                 UPDATE turn_traces
-                SET is_bad_case = ?,
-                    bad_case_note = ?,
-                    expected_behavior = ?
-                WHERE id = ?
+                SET is_bad_case = {p},
+                    bad_case_note = {p},
+                    expected_behavior = {p}
+                WHERE id = {p}
                 """,
                 (1 if is_bad_case else 0, note, expected_behavior, row["id"]),
             )
-            conn.commit()
             updated = conn.execute(
-                "SELECT * FROM turn_traces WHERE id = ?", (row["id"],)
+                f"SELECT * FROM turn_traces WHERE id = {p}", (row["id"],)
             ).fetchone()
-        return self._row_to_summary(updated) if updated else None
+            return self._row_to_summary(updated) if updated else None
+
+        return self._store.run_write_tx(_op, read_committed=True)
 
     def aggregate_metrics(self) -> TraceMetricsResponse:
-        with self._open() as conn:
+        with self._store.read_conn() as conn:
             rows = conn.execute(
                 "SELECT * FROM turn_traces ORDER BY started_at DESC LIMIT 2000"
             ).fetchall()
-        grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        grouped: dict[tuple[str, str], list[Any]] = {}
         for row in rows:
             tag = str(row["scenario_tag"] or "general")
             source = str(row["billing_source"] or "platform")
@@ -381,7 +396,7 @@ class TraceRepository:
         return TraceMetricsResponse(items=items)
 
     @staticmethod
-    def _row_to_summary(row: sqlite3.Row) -> TurnTraceSummary:
+    def _row_to_summary(row: Any) -> TurnTraceSummary:
         return TurnTraceSummary(
             id=row["id"],
             owner_id=row["owner_id"],
@@ -410,7 +425,7 @@ class TraceRepository:
         )
 
     @staticmethod
-    def _row_to_event(row: sqlite3.Row) -> TraceEventView:
+    def _row_to_event(row: Any) -> TraceEventView:
         usage = None
         if row["usage_json"]:
             try:

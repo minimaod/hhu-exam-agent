@@ -898,3 +898,288 @@ test("资料进度请求限流后退避，生成完成后结束轮询", async ()
     vi.useRealTimers();
   }
 });
+
+
+test("自然语言 material_generate 确认卡入队后统一轮询进度，完成后成果自然出现", async () => {
+  const actionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const jobId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  let jobFinished = false;
+  let confirmCalls = 0;
+
+  const baseDetail = makeDetail([makeMaterialItem()]);
+  const detailWithAction: ConversationDetail = {
+    ...baseDetail,
+    pending_actions: [
+      {
+        id: actionId,
+        conversation_id: cid,
+        turn_request_id: "req-nl-1",
+        action_type: "material_generate",
+        status: "pending",
+        title: "确认生成静电场复习笔记",
+        consequence: "将为第 1–36 页生成章节笔记",
+        target_ref: mid,
+        target_version: null,
+        options: [],
+        defaults: { material_id: mid, start_page: 1, end_page: 36, outputs: ["notes"] },
+        editable_fields: ["start_page", "end_page", "outputs"],
+        meta: {},
+        result: null,
+        created_at: date,
+        resolved_at: null,
+      },
+    ],
+  };
+
+  const detailCompleted: ConversationDetail = {
+    ...makeDetail([
+      makeMaterialItem({
+        artifactSummary: {
+          id: aid,
+          material_id: mid,
+          file_sha256: "a".repeat(64),
+          start_page: 1,
+          end_page: 36,
+          rule_version: "exampass-v1",
+          course_hint: "大学物理",
+          title: "静电场与高斯定理",
+          is_sample: false,
+          status: "ready",
+          current_step: "completed",
+          requested_outputs: ["notes"],
+          notes_status: "ready",
+          quiz_status: "none",
+          graph_status: "none",
+          conversation_id: cid,
+          question_count: 0,
+          error_code: null,
+          error_message: null,
+          created_at: date,
+          updated_at: date,
+        },
+      }),
+    ]),
+    pending_actions: [
+      {
+        ...detailWithAction.pending_actions![0],
+        status: "confirmed",
+        result: {
+          queued: true,
+          job_id: jobId,
+          job_status: "queued",
+          artifact_id: null,
+          material_id: mid,
+          title: "静电场讲义.pdf",
+          start_page: 1,
+          end_page: 36,
+          outputs: ["notes"],
+          message: "任务已加入后台队列",
+        },
+        resolved_at: date,
+      },
+    ],
+  };
+
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/api/conversations")) {
+      return Response.json({ items: [baseDetail.conversation], total: 1 });
+    }
+    if (url.endsWith(`/api/conversations/${cid}`)) {
+      return Response.json(jobFinished ? detailCompleted : detailWithAction);
+    }
+    if (url.endsWith(`/api/conversations/${cid}/pending-actions/${actionId}/confirm`)) {
+      confirmCalls += 1;
+      return Response.json({
+        action: detailCompleted.pending_actions![0],
+        replayed: false,
+        message: "任务已加入后台队列",
+      });
+    }
+    if (url.endsWith(`/api/conversations/${cid}/materials/progress`)) {
+      if (confirmCalls === 0 || jobFinished) {
+        return Response.json({ conversation_id: cid, items: [], chat_turn_request_id: null });
+      }
+      return Response.json({
+        conversation_id: cid,
+        items: [
+          {
+            task_id: jobId,
+            job_id: jobId,
+            cancel_requested: false,
+            conversation_id: cid,
+            material_id: mid,
+            material_name: "静电场讲义.pdf",
+            kind: "generate",
+            start_page: 1,
+            end_page: 36,
+            outputs: ["notes"],
+            stage: "generating",
+            stage_label: "后台 worker 正在生成讲义复习成果…",
+            ocr_done: 0,
+            ocr_total: 0,
+            ocr_failed_pages: [],
+            updated_at: date,
+          },
+        ],
+        chat_turn_request_id: null,
+      });
+    }
+    if (url.endsWith(`/api/materials/jobs/${jobId}`)) {
+      return Response.json({
+        id: jobId,
+        material_id: mid,
+        artifact_id: aid,
+        job_type: "artifact_generate",
+        status: "completed",
+        attempt_count: 1,
+        max_attempts: 3,
+        reused: false,
+        progress: { stage: "completed" },
+        result: null,
+        error_code: null,
+        error_message: null,
+        cancel_requested: false,
+        created_at: date,
+        started_at: date,
+        finished_at: date,
+        updated_at: date,
+      });
+    }
+    if (url.includes("/api/usage")) return Response.json(makeUsage());
+    return Response.json({ items: [] });
+  }));
+
+  render(<ConversationWorkspace downloads={{}} onDownload={vi.fn()} onOpenRecord={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: /高数与物理复习/ }));
+
+  const confirmBtn = await screen.findByRole("button", { name: /确认/ });
+  fireEvent.click(confirmBtn);
+
+  // 确认后展示单张进度条与「取消任务」按钮
+  const banner = await screen.findByTestId("material-progress-banner");
+  expect(within(banner).getByRole("button", { name: "取消任务" })).toBeTruthy();
+
+  // 后台 worker 完成后，进度条消失且成果自然出现在会话
+  jobFinished = true;
+  await waitFor(() => {
+    expect(screen.queryByTestId("material-progress-banner")).toBeNull();
+  }, { timeout: 3000 });
+  expect(await screen.findByRole("button", { name: /打开章节笔记/ })).toBeTruthy();
+});
+
+test("刷新会话自动恢复活跃队列任务，可点击取消任务且失败终态有明确提示", async () => {
+  const jobCancelId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const jobFailId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  let cancelCalled = false;
+  let mode: "running_cancel" | "running_fail" | "failed" = "running_cancel";
+  const detail = makeDetail([makeMaterialItem()]);
+
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/api/conversations")) {
+      return Response.json({ items: [detail.conversation], total: 1 });
+    }
+    if (url.endsWith(`/api/conversations/${cid}`)) return Response.json(detail);
+    if (url.endsWith(`/api/conversations/${cid}/materials/progress`)) {
+      if (mode === "running_cancel" && !cancelCalled) {
+        return Response.json({
+          conversation_id: cid,
+          items: [
+            {
+              task_id: jobCancelId,
+              job_id: jobCancelId,
+              cancel_requested: false,
+              conversation_id: cid,
+              material_id: mid,
+              material_name: "静电场讲义.pdf",
+              kind: "generate",
+              start_page: 1,
+              end_page: 36,
+              outputs: ["notes"],
+              stage: "queued",
+              stage_label: "任务排队中…",
+              ocr_done: 0,
+              ocr_total: 0,
+              ocr_failed_pages: [],
+              updated_at: date,
+            },
+          ],
+          chat_turn_request_id: null,
+        });
+      }
+      if (mode === "running_fail") {
+        mode = "failed";
+        return Response.json({
+          conversation_id: cid,
+          items: [
+            {
+              task_id: jobFailId,
+              job_id: jobFailId,
+              cancel_requested: false,
+              conversation_id: cid,
+              material_id: mid,
+              material_name: "静电场讲义.pdf",
+              kind: "generate",
+              start_page: 1,
+              end_page: 36,
+              outputs: ["notes"],
+              stage: "generating",
+              stage_label: "后台处理中…",
+              ocr_done: 0,
+              ocr_total: 0,
+              ocr_failed_pages: [],
+              updated_at: date,
+            },
+          ],
+          chat_turn_request_id: null,
+        });
+      }
+      return Response.json({ conversation_id: cid, items: [], chat_turn_request_id: null });
+    }
+    if (url.endsWith(`/api/materials/jobs/${jobCancelId}/cancel`)) {
+      cancelCalled = true;
+      return Response.json({ id: jobCancelId, status: "cancelled", cancel_requested: true });
+    }
+    if (url.endsWith(`/api/materials/jobs/${jobFailId}`)) {
+      return Response.json({
+        id: jobFailId,
+        material_id: mid,
+        artifact_id: null,
+        job_type: "artifact_generate",
+        status: "failed",
+        attempt_count: 1,
+        max_attempts: 3,
+        reused: false,
+        progress: null,
+        result: null,
+        error_code: "MODEL_BUSY",
+        error_message: "后台资料生成遇到模型限流，请稍后重试。",
+        cancel_requested: false,
+        created_at: date,
+        started_at: date,
+        finished_at: date,
+        updated_at: date,
+      });
+    }
+    if (url.includes("/api/usage")) return Response.json(makeUsage());
+    return Response.json({ items: [] });
+  }));
+
+  // 1. 首次进入（模拟刷新）自动恢复队列进度条，点击「取消任务」生效
+  const first = render(<ConversationWorkspace downloads={{}} onDownload={vi.fn()} onOpenRecord={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: /高数与物理复习/ }));
+  const banner = await screen.findByTestId("material-progress-banner");
+  fireEvent.click(within(banner).getByRole("button", { name: "取消任务" }));
+  await waitFor(() => expect(cancelCalled).toBe(true));
+  expect(await screen.findByText(/资料生成任务已取消/)).toBeTruthy();
+  first.unmount();
+
+  // 2. 失败终态：后台任务失败后页面明确展示错误提示
+  mode = "running_fail";
+  render(<ConversationWorkspace downloads={{}} onDownload={vi.fn()} onOpenRecord={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: /高数与物理复习/ }));
+  expect(
+    await screen.findByText("后台资料生成遇到模型限流，请稍后重试。", {}, { timeout: 3500 }),
+  ).toBeTruthy();
+});

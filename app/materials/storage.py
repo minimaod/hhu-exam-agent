@@ -15,7 +15,12 @@ from pathlib import Path
 from app.materials.errors import MaterialNotFoundError, MaterialStorageError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-MATERIALS_ROOT = PROJECT_ROOT / "data" / "local" / "materials"
+_env_materials_root = os.environ.get("HHU_MATERIALS_ROOT", "").strip()
+MATERIALS_ROOT = (
+    Path(_env_materials_root).expanduser()
+    if _env_materials_root
+    else (PROJECT_ROOT / "data" / "local" / "materials")
+)
 
 
 def sanitize_display_name(raw: str | None) -> str:

@@ -1,12 +1,15 @@
-"""个人模型配置的 SQLite 仓库。"""
+"""个人模型配置的双库（SQLite / PostgreSQL）仓库。"""
 
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from app.conversations.errors import ConversationStorageError
+from app.db.backend import DatabaseError, advisory_lock_key
+from app.db.runtime import StoreHandle, coerce_store_handle
 from app.model_settings.models import BillingMode, UserModelSettingsRecord
 from app.quota.errors import TurnInProgressError
 
@@ -14,36 +17,38 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 _BUSY_MESSAGE = "当前有正在执行的模型任务，请等待完成后再修改模型服务配置。"
 
 
+def lock_account_settings_tx(conn: Any, owner_id: str) -> None:
+    """PG 事务内按账号加事务级咨询锁，兼顾首行尚不存在时的并发写与按 owner 隔离。"""
+
+    lk = advisory_lock_key("account:settings", owner_id)
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", (lk,))
+
+
 class ModelSettingsRepository:
-    def __init__(self, db_path: Path) -> None:
-        self._db_path = Path(db_path)
+    def __init__(self, db_path: Path | StoreHandle) -> None:
+        self._store = coerce_store_handle(db_path)
+        self._db_path = self._store.db_path
 
-    def _open(self) -> sqlite3.Connection:
-        try:
-            conn = sqlite3.connect(self._db_path, timeout=CONNECT_TIMEOUT_SECONDS)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            return conn
-        except (sqlite3.Error, OSError) as exc:
-            raise ConversationStorageError("本地学习数据暂时不可用，请稍后再试。") from exc
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
-    @staticmethod
-    def _has_db_active_task(conn: sqlite3.Connection, owner_id: str) -> bool:
+    def _has_db_active_task(self, conn: Any, owner_id: str) -> bool:
+        p = self._store.placeholder
         if conn.execute(
-            "SELECT 1 FROM user_active_turns WHERE owner_id = ? LIMIT 1",
+            f"SELECT 1 FROM user_active_turns WHERE owner_id = {p} LIMIT 1",
             (owner_id,),
         ).fetchone():
             return True
         if conn.execute(
-            "SELECT 1 FROM material_review_guides WHERE owner_id = ? AND status = 'generating' LIMIT 1",
+            f"SELECT 1 FROM material_review_guides WHERE owner_id = {p} AND status = 'generating' LIMIT 1",
             (owner_id,),
         ).fetchone():
             return True
         if conn.execute(
-            """
+            f"""
             SELECT 1 FROM material_artifacts
-            WHERE owner_id = ?
+            WHERE owner_id = {p}
               AND (
                 status = 'generating'
                 OR notes_status = 'generating'
@@ -58,55 +63,48 @@ class ModelSettingsRepository:
         return False
 
     def has_active_task(self, owner_id: str) -> bool:
-        conn = self._open()
         try:
-            return self._has_db_active_task(conn, owner_id)
-        except sqlite3.Error as exc:
+            with self._store.read_conn(timeout=CONNECT_TIMEOUT_SECONDS) as conn:
+                return self._has_db_active_task(conn, owner_id)
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise ConversationStorageError("本地学习数据暂时不可用，请稍后再试。") from exc
-        finally:
-            conn.close()
 
     def release_orphan_turn_slots(self, tokens: list[str]) -> list[str]:
         if not tokens:
             return []
-        conn = self._open()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        p = self._store.placeholder
+
+        def _op(conn: Any) -> list[str]:
             released: list[str] = []
             for token in tokens:
                 cur = conn.execute(
-                    "DELETE FROM user_active_turns WHERE lease_token = ?",
+                    f"DELETE FROM user_active_turns WHERE lease_token = {p}",
                     (token,),
                 )
                 if cur.rowcount:
                     released.append(token)
-            conn.commit()
             return released
-        except sqlite3.Error as exc:
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+
+        try:
+            return self._store.run_write_tx(_op, timeout=CONNECT_TIMEOUT_SECONDS)
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise ConversationStorageError("本地学习数据暂时不可用，请稍后再试。") from exc
-        finally:
-            conn.close()
 
     def get(self, owner_id: str) -> UserModelSettingsRecord:
-        conn = self._open()
+        p = self._store.placeholder
         try:
-            row = conn.execute(
-                """
-                SELECT owner_id, billing_mode, encrypted_api_key, key_id,
-                       key_hint, credential_version, key_updated_at, updated_at
-                FROM user_model_settings
-                WHERE owner_id = ?
-                """,
-                (owner_id,),
-            ).fetchone()
-        except sqlite3.Error as exc:
+            with self._store.read_conn(timeout=CONNECT_TIMEOUT_SECONDS) as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT owner_id, billing_mode, encrypted_api_key, key_id,
+                           key_hint, credential_version, key_updated_at, updated_at
+                    FROM user_model_settings
+                    WHERE owner_id = {p}
+                    """,
+                    (owner_id,),
+                ).fetchone()
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise ConversationStorageError("本地学习数据暂时不可用，请稍后再试。") from exc
-        finally:
-            conn.close()
         if row is None:
             return UserModelSettingsRecord(
                 owner_id=owner_id,
@@ -149,13 +147,17 @@ class ModelSettingsRepository:
         from app.model_settings.errors import ModelSettingsConflictError
 
         now = datetime.now(timezone.utc).isoformat()
-        conn = self._open()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        p = self._store.placeholder
+        lock_suffix = " FOR UPDATE" if self._store.is_postgres else ""
+
+        def _op(conn: Any) -> UserModelSettingsRecord:
+            if self._store.is_postgres:
+                lock_account_settings_tx(conn, owner_id)
             if self._has_db_active_task(conn, owner_id):
                 raise TurnInProgressError(_BUSY_MESSAGE)
             existing = conn.execute(
-                "SELECT billing_mode, credential_version, updated_at FROM user_model_settings WHERE owner_id = ?",
+                f"SELECT billing_mode, credential_version, updated_at "
+                f"FROM user_model_settings WHERE owner_id = {p}{lock_suffix}",
                 (owner_id,),
             ).fetchone()
             current_version = 0 if existing is None else int(existing["credential_version"])
@@ -176,11 +178,11 @@ class ModelSettingsRepository:
                 mode: BillingMode = "platform"
                 next_version = 1
                 conn.execute(
-                    """
+                    f"""
                     INSERT INTO user_model_settings (
                         owner_id, billing_mode, encrypted_api_key, key_id,
                         key_hint, credential_version, key_updated_at, updated_at
-                    ) VALUES (?, 'platform', ?, ?, ?, 1, ?, ?)
+                    ) VALUES ({p}, 'platform', {p}, {p}, {p}, 1, {p}, {p})
                     """,
                     (owner_id, encrypted_api_key, key_id, key_hint, now, now),
                 )
@@ -188,19 +190,18 @@ class ModelSettingsRepository:
                 mode = current_mode
                 next_version = current_version + 1
                 conn.execute(
-                    """
+                    f"""
                     UPDATE user_model_settings
-                    SET encrypted_api_key = ?,
-                        key_id = ?,
-                        key_hint = ?,
-                        credential_version = ?,
-                        key_updated_at = ?,
-                        updated_at = ?
-                    WHERE owner_id = ?
+                    SET encrypted_api_key = {p},
+                        key_id = {p},
+                        key_hint = {p},
+                        credential_version = {p},
+                        key_updated_at = {p},
+                        updated_at = {p}
+                    WHERE owner_id = {p}
                     """,
                     (encrypted_api_key, key_id, key_hint, next_version, now, now, owner_id),
                 )
-            conn.commit()
             return UserModelSettingsRecord(
                 owner_id=owner_id,
                 billing_mode=mode,
@@ -211,17 +212,15 @@ class ModelSettingsRepository:
                 key_updated_at=now,
                 updated_at=now,
             )
+
+        try:
+            return self._store.run_write_tx(
+                _op, timeout=CONNECT_TIMEOUT_SECONDS, read_committed=True
+            )
         except (TurnInProgressError, ModelSettingsConflictError):
-            conn.rollback()
             raise
-        except sqlite3.Error as exc:
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise ConversationStorageError("保存个人密钥失败，请稍后重试。") from exc
-        finally:
-            conn.close()
 
     def set_billing_mode(
         self,
@@ -231,17 +230,20 @@ class ModelSettingsRepository:
         require_key_for_personal: bool = True,
     ) -> UserModelSettingsRecord:
         now = datetime.now(timezone.utc).isoformat()
-        conn = self._open()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        p = self._store.placeholder
+        lock_suffix = " FOR UPDATE" if self._store.is_postgres else ""
+
+        def _op(conn: Any) -> UserModelSettingsRecord:
+            if self._store.is_postgres:
+                lock_account_settings_tx(conn, owner_id)
             if self._has_db_active_task(conn, owner_id):
                 raise TurnInProgressError(_BUSY_MESSAGE)
             existing = conn.execute(
-                """
+                f"""
                 SELECT billing_mode, encrypted_api_key, key_id, key_hint,
                        credential_version, key_updated_at
                 FROM user_model_settings
-                WHERE owner_id = ?
+                WHERE owner_id = {p}{lock_suffix}
                 """,
                 (owner_id,),
             ).fetchone()
@@ -254,15 +256,15 @@ class ModelSettingsRepository:
                     )
             if existing is None:
                 conn.execute(
-                    """
+                    f"""
                     INSERT INTO user_model_settings (
                         owner_id, billing_mode, encrypted_api_key, key_id,
                         key_hint, credential_version, key_updated_at, updated_at
-                    ) VALUES (?, ?, NULL, NULL, NULL, 0, NULL, ?)
+                    ) VALUES ({p}, {p}, NULL, NULL, NULL, 0, NULL, {p})
                     """,
                     (owner_id, mode, now),
                 )
-                record = UserModelSettingsRecord(
+                return UserModelSettingsRecord(
                     owner_id=owner_id,
                     billing_mode=mode,
                     encrypted_api_key=None,
@@ -272,47 +274,46 @@ class ModelSettingsRepository:
                     key_updated_at=None,
                     updated_at=now,
                 )
-            else:
-                conn.execute(
-                    "UPDATE user_model_settings SET billing_mode = ?, updated_at = ? WHERE owner_id = ?",
-                    (mode, now, owner_id),
-                )
-                record = UserModelSettingsRecord(
-                    owner_id=owner_id,
-                    billing_mode=mode,
-                    encrypted_api_key=existing["encrypted_api_key"],
-                    key_id=existing["key_id"],
-                    key_hint=existing["key_hint"],
-                    credential_version=int(existing["credential_version"]),
-                    key_updated_at=existing["key_updated_at"],
-                    updated_at=now,
-                )
-            conn.commit()
-            return record
-        except (TurnInProgressError, ConversationStorageError):
-            conn.rollback()
-            raise
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+            conn.execute(
+                f"UPDATE user_model_settings SET billing_mode = {p}, updated_at = {p} WHERE owner_id = {p}",
+                (mode, now, owner_id),
+            )
+            return UserModelSettingsRecord(
+                owner_id=owner_id,
+                billing_mode=mode,
+                encrypted_api_key=existing["encrypted_api_key"],
+                key_id=existing["key_id"],
+                key_hint=existing["key_hint"],
+                credential_version=int(existing["credential_version"]),
+                key_updated_at=existing["key_updated_at"],
+                updated_at=now,
+            )
+
+        try:
+            return self._store.run_write_tx(
+                _op, timeout=CONNECT_TIMEOUT_SECONDS, read_committed=True
+            )
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
+            raise ConversationStorageError("切换模型计费模式失败，请稍后重试。") from exc
 
     def delete_personal_key(self, owner_id: str) -> UserModelSettingsRecord:
         """清除已保存密钥；若当前为 personal 模式，不自动回退 platform。"""
 
         now = datetime.now(timezone.utc).isoformat()
-        conn = self._open()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        p = self._store.placeholder
+        lock_suffix = " FOR UPDATE" if self._store.is_postgres else ""
+
+        def _op(conn: Any) -> UserModelSettingsRecord:
+            if self._store.is_postgres:
+                lock_account_settings_tx(conn, owner_id)
             if self._has_db_active_task(conn, owner_id):
                 raise TurnInProgressError(_BUSY_MESSAGE)
             existing = conn.execute(
-                "SELECT billing_mode, encrypted_api_key, credential_version FROM user_model_settings WHERE owner_id = ?",
+                f"SELECT billing_mode, encrypted_api_key, credential_version "
+                f"FROM user_model_settings WHERE owner_id = {p}{lock_suffix}",
                 (owner_id,),
             ).fetchone()
             if existing is None:
-                conn.commit()
                 return UserModelSettingsRecord(
                     owner_id=owner_id,
                     billing_mode="platform",
@@ -326,19 +327,18 @@ class ModelSettingsRepository:
             mode: BillingMode = "personal" if existing["billing_mode"] == "personal" else "platform"
             next_version = int(existing["credential_version"]) + (1 if existing["encrypted_api_key"] else 0)
             conn.execute(
-                """
+                f"""
                 UPDATE user_model_settings
                 SET encrypted_api_key = NULL,
                     key_id = NULL,
                     key_hint = NULL,
-                    credential_version = ?,
+                    credential_version = {p},
                     key_updated_at = NULL,
-                    updated_at = ?
-                WHERE owner_id = ?
+                    updated_at = {p}
+                WHERE owner_id = {p}
                 """,
                 (next_version, now, owner_id),
             )
-            conn.commit()
             return UserModelSettingsRecord(
                 owner_id=owner_id,
                 billing_mode=mode,
@@ -349,14 +349,12 @@ class ModelSettingsRepository:
                 key_updated_at=None,
                 updated_at=now,
             )
+
+        try:
+            return self._store.run_write_tx(
+                _op, timeout=CONNECT_TIMEOUT_SECONDS, read_committed=True
+            )
         except TurnInProgressError:
-            conn.rollback()
             raise
-        except sqlite3.Error as exc:
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise ConversationStorageError("删除个人密钥失败，请稍后重试。") from exc
-        finally:
-            conn.close()

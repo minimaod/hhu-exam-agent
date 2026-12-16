@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.db.runtime import StoreHandle
 from app.tracing.models import TokenUsageRecord
 
 logger = logging.getLogger(__name__)
@@ -162,7 +163,7 @@ class TraceRecorder:
 
     def __init__(
         self,
-        db_path: Path,
+        db_path: Path | StoreHandle,
         *,
         trace_id: str,
         owner_id: str,

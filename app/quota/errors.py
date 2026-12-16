@@ -90,6 +90,32 @@ class QuotaStorageError(QuotaError):
         super().__init__("QUOTA_STORAGE_UNAVAILABLE", QUOTA_STORAGE_MESSAGE)
 
 
+class ModelBusyError(QuotaError):
+    """模型并发通道已满且等待超时；沿用可重试错误码并给出可操作提示。"""
+
+    def __init__(self, lane: str = "chat", *, reason: str = "concurrency") -> None:
+        self.lane = "material" if lane == "material" else "chat"
+        self.reason = reason
+        if self.lane == "material":
+            message = "当前资料生成任务较多，请稍后重试；查卷、下载和历史回看仍可正常使用。"
+        elif reason == "rate_limit":
+            message = "当前提问请求过于频繁，请稍后重试。"
+        else:
+            message = "当前提问人数较多，模型服务正忙，请稍后重试。"
+        super().__init__("MODEL_RATE_LIMITED", message)
+
+
+class ModelLimiterUnavailableError(QuotaError):
+    """Redis 跨进程限流服务不可用；模型入口显式拒绝，轻量功能仍可用。"""
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(
+            "MODEL_LIMITER_UNAVAILABLE",
+            message
+            or "模型限流服务暂时不可用，请稍后重试；查卷、下载和历史回看仍可正常使用。",
+        )
+
+
 class TurnInProgressError(Exception):
     """同一账号已有一个正在执行的轮次或回复重生成。"""
 

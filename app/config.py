@@ -483,3 +483,373 @@ def load_contribution_config_state() -> ContributionConfigState:
 
     storage_dir = os.environ.get("CONTRIBUTION_STORAGE_DIR", "").strip() or None
     return ContributionConfigState(storage_dir=storage_dir)
+
+
+# ---------------------------------------------------------------------------
+# R010 A1：模型并发上限与排队等待配置（普通聊天 / 资料生成独立通道）
+# ---------------------------------------------------------------------------
+
+DEFAULT_CHAT_MODEL_CONCURRENCY = 8
+DEFAULT_MATERIAL_MODEL_CONCURRENCY = 2
+DEFAULT_CHAT_MODEL_WAIT_SECONDS = 10.0
+DEFAULT_MATERIAL_MODEL_WAIT_SECONDS = 15.0
+
+
+@dataclass(frozen=True)
+class ModelConcurrencyConfigState:
+    chat_limit: int = DEFAULT_CHAT_MODEL_CONCURRENCY
+    material_limit: int = DEFAULT_MATERIAL_MODEL_CONCURRENCY
+    chat_wait_seconds: float = DEFAULT_CHAT_MODEL_WAIT_SECONDS
+    material_wait_seconds: float = DEFAULT_MATERIAL_MODEL_WAIT_SECONDS
+    error: str | None = None
+
+
+def _parse_positive_int(raw: str | None, name: str, default: int) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} 必须是正整数。") from exc
+    if value < 1:
+        raise ValueError(f"{name} 必须是正整数。")
+    return value
+
+
+def _parse_non_negative_float(raw: str | None, name: str, default: float) -> float:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} 必须是非负数字。") from exc
+    if value < 0 or value != value or value == float("inf"):
+        raise ValueError(f"{name} 必须是非负有限数字。")
+    return value
+
+
+def load_model_concurrency_config_state() -> ModelConcurrencyConfigState:
+    """读取聊天与资料生成的独立并发上限与等待时长（启动快照）。"""
+
+    source = _SettingsSource(ENV_FILE)
+    try:
+        return ModelConcurrencyConfigState(
+            chat_limit=_parse_positive_int(
+                source.get("HHU_CHAT_MODEL_CONCURRENCY"),
+                "HHU_CHAT_MODEL_CONCURRENCY",
+                DEFAULT_CHAT_MODEL_CONCURRENCY,
+            ),
+            material_limit=_parse_positive_int(
+                source.get("HHU_MATERIAL_MODEL_CONCURRENCY"),
+                "HHU_MATERIAL_MODEL_CONCURRENCY",
+                DEFAULT_MATERIAL_MODEL_CONCURRENCY,
+            ),
+            chat_wait_seconds=_parse_non_negative_float(
+                source.get("HHU_CHAT_MODEL_WAIT_SECONDS"),
+                "HHU_CHAT_MODEL_WAIT_SECONDS",
+                DEFAULT_CHAT_MODEL_WAIT_SECONDS,
+            ),
+            material_wait_seconds=_parse_non_negative_float(
+                source.get("HHU_MATERIAL_MODEL_WAIT_SECONDS"),
+                "HHU_MATERIAL_MODEL_WAIT_SECONDS",
+                DEFAULT_MATERIAL_MODEL_WAIT_SECONDS,
+            ),
+        )
+    except (ValueError, QueryConfigError) as exc:
+        return ModelConcurrencyConfigState(error=f"模型并发配置无效：{exc}")
+
+
+# ---------------------------------------------------------------------------
+# R010 A2：PostgreSQL 学习库连接与有界连接池配置（启动快照）
+# ---------------------------------------------------------------------------
+
+DEFAULT_DB_POOL_MIN_SIZE = 2
+DEFAULT_DB_POOL_MAX_SIZE = 20
+DEFAULT_DB_POOL_TIMEOUT_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class DatabaseConfigState:
+    """学习库存储后端配置；database_url 为空时沿用 SQLite。
+
+    database_url 标记 repr=False 防止日志或异常回显凭据。
+    """
+
+    database_url: str | None = field(default=None, repr=False)
+    pool_min_size: int = DEFAULT_DB_POOL_MIN_SIZE
+    pool_max_size: int = DEFAULT_DB_POOL_MAX_SIZE
+    pool_timeout_seconds: float = DEFAULT_DB_POOL_TIMEOUT_SECONDS
+    error: str | None = None
+
+    @property
+    def backend(self) -> str:
+        return "postgres" if self.database_url else "sqlite"
+
+    @property
+    def is_postgres(self) -> bool:
+        return bool(self.database_url and self.error is None)
+
+
+def sanitize_database_url(raw: str | None) -> str:
+    """脱敏 PostgreSQL DSN，用于诊断与日志，绝不输出密码或查询参数中的凭据。"""
+
+    if not raw:
+        return "<unset>"
+    try:
+        parsed = urlparse(raw)
+        scheme = parsed.scheme or "postgresql"
+        host = parsed.hostname or "unknown"
+        port = f":{parsed.port}" if parsed.port else ""
+        dbname = parsed.path or ""
+        user = f"{parsed.username}:***@" if parsed.username else ""
+        return f"{scheme}://{user}{host}{port}{dbname}"
+    except ValueError:
+        return "<invalid-dsn>"
+
+
+def _validate_postgres_dsn(raw: str) -> str:
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ValueError("HHU_DATABASE_URL 不能包含空白或控制字符。")
+    try:
+        parsed = urlparse(raw)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("HHU_DATABASE_URL 格式无效。") from exc
+    if parsed.scheme not in {"postgresql", "postgres"} or not hostname:
+        raise ValueError("HHU_DATABASE_URL 必须是合法的 postgresql:// 连接地址。")
+    if not (parsed.path or "").strip("/"):
+        raise ValueError("HHU_DATABASE_URL 必须指定目标数据库名。")
+    return raw
+
+
+def load_database_config_state() -> DatabaseConfigState:
+    """读取学习库 PostgreSQL 连接池配置；非法值写入 error，不阻止应用启动。"""
+
+    source = _SettingsSource(ENV_FILE)
+    try:
+        raw_url = source.get("HHU_DATABASE_URL")
+        database_url = _validate_postgres_dsn(raw_url) if raw_url else None
+        pool_min = _parse_positive_int(
+            source.get("HHU_DB_POOL_MIN_SIZE"),
+            "HHU_DB_POOL_MIN_SIZE",
+            DEFAULT_DB_POOL_MIN_SIZE,
+        )
+        pool_max = _parse_positive_int(
+            source.get("HHU_DB_POOL_MAX_SIZE"),
+            "HHU_DB_POOL_MAX_SIZE",
+            DEFAULT_DB_POOL_MAX_SIZE,
+        )
+        if pool_min > pool_max:
+            raise ValueError("HHU_DB_POOL_MIN_SIZE 不能大于 HHU_DB_POOL_MAX_SIZE。")
+        pool_timeout = _parse_non_negative_float(
+            source.get("HHU_DB_POOL_TIMEOUT_SECONDS"),
+            "HHU_DB_POOL_TIMEOUT_SECONDS",
+            DEFAULT_DB_POOL_TIMEOUT_SECONDS,
+        )
+        if pool_timeout <= 0:
+            raise ValueError("HHU_DB_POOL_TIMEOUT_SECONDS 必须大于 0。")
+        return DatabaseConfigState(
+            database_url=database_url,
+            pool_min_size=pool_min,
+            pool_max_size=pool_max,
+            pool_timeout_seconds=pool_timeout,
+        )
+    except (ValueError, QueryConfigError) as exc:
+        return DatabaseConfigState(error=f"数据库配置无效：{exc}")
+
+
+# ---------------------------------------------------------------------------
+# R010 B：独立资料 Worker 与 Redis 跨进程模型限流配置（启动快照）
+# ---------------------------------------------------------------------------
+
+DEFAULT_MATERIAL_WORKER_MODE = "inline"
+DEFAULT_MATERIAL_JOB_LEASE_SECONDS = 60.0
+DEFAULT_MATERIAL_JOB_HEARTBEAT_SECONDS = 15.0
+DEFAULT_MATERIAL_JOB_POLL_SECONDS = 0.5
+DEFAULT_MATERIAL_JOB_MAX_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class MaterialWorkerConfigState:
+    mode: str = DEFAULT_MATERIAL_WORKER_MODE  # inline | queue
+    lease_seconds: float = DEFAULT_MATERIAL_JOB_LEASE_SECONDS
+    heartbeat_seconds: float = DEFAULT_MATERIAL_JOB_HEARTBEAT_SECONDS
+    poll_seconds: float = DEFAULT_MATERIAL_JOB_POLL_SECONDS
+    max_attempts: int = DEFAULT_MATERIAL_JOB_MAX_ATTEMPTS
+    error: str | None = None
+
+    @property
+    def use_queue(self) -> bool:
+        return self.mode == "queue" and self.error is None
+
+
+def load_material_worker_config_state() -> MaterialWorkerConfigState:
+    source = _SettingsSource(ENV_FILE)
+    try:
+        raw_mode = (source.get("HHU_MATERIAL_WORKER_MODE") or DEFAULT_MATERIAL_WORKER_MODE).strip().lower()
+        if raw_mode not in {"inline", "queue"}:
+            raise ValueError("HHU_MATERIAL_WORKER_MODE 仅支持 inline 或 queue。")
+        lease_seconds = _parse_non_negative_float(
+            source.get("HHU_MATERIAL_JOB_LEASE_SECONDS"),
+            "HHU_MATERIAL_JOB_LEASE_SECONDS",
+            DEFAULT_MATERIAL_JOB_LEASE_SECONDS,
+        )
+        heartbeat_seconds = _parse_non_negative_float(
+            source.get("HHU_MATERIAL_JOB_HEARTBEAT_SECONDS"),
+            "HHU_MATERIAL_JOB_HEARTBEAT_SECONDS",
+            DEFAULT_MATERIAL_JOB_HEARTBEAT_SECONDS,
+        )
+        poll_seconds = _parse_non_negative_float(
+            source.get("HHU_MATERIAL_JOB_POLL_SECONDS"),
+            "HHU_MATERIAL_JOB_POLL_SECONDS",
+            DEFAULT_MATERIAL_JOB_POLL_SECONDS,
+        )
+        max_attempts = _parse_positive_int(
+            source.get("HHU_MATERIAL_JOB_MAX_ATTEMPTS"),
+            "HHU_MATERIAL_JOB_MAX_ATTEMPTS",
+            DEFAULT_MATERIAL_JOB_MAX_ATTEMPTS,
+        )
+        if lease_seconds <= 0 or heartbeat_seconds <= 0 or poll_seconds <= 0:
+            raise ValueError("资料 worker 租约/心跳/轮询时长必须大于 0。")
+        return MaterialWorkerConfigState(
+            mode=raw_mode,
+            lease_seconds=lease_seconds,
+            heartbeat_seconds=heartbeat_seconds,
+            poll_seconds=poll_seconds,
+            max_attempts=max_attempts,
+        )
+    except (ValueError, QueryConfigError) as exc:
+        return MaterialWorkerConfigState(error=f"资料 worker 配置无效：{exc}")
+
+
+DEFAULT_REDIS_CHAT_RPM = 120
+DEFAULT_REDIS_MATERIAL_RPM = 30
+DEFAULT_REDIS_RPM_WINDOW_SECONDS = 60.0
+DEFAULT_REDIS_LEASE_TTL_SECONDS = 60.0
+DEFAULT_REDIS_KEY_PREFIX = "hhu:r010"
+DEFAULT_REDIS_SOCKET_TIMEOUT_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class RedisConfigState:
+    redis_url: str | None = field(default=None, repr=False)
+    chat_rpm: int = DEFAULT_REDIS_CHAT_RPM
+    material_rpm: int = DEFAULT_REDIS_MATERIAL_RPM
+    rpm_window_seconds: float = DEFAULT_REDIS_RPM_WINDOW_SECONDS
+    lease_ttl_seconds: float = DEFAULT_REDIS_LEASE_TTL_SECONDS
+    key_prefix: str = DEFAULT_REDIS_KEY_PREFIX
+    socket_timeout_seconds: float = DEFAULT_REDIS_SOCKET_TIMEOUT_SECONDS
+    error: str | None = None
+
+    @property
+    def is_enabled(self) -> bool:
+        return bool(self.redis_url or self.error)
+
+
+def _validate_redis_url(raw: str) -> str:
+    try:
+        parsed = urlparse(raw)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("HHU_REDIS_URL 格式无效。") from exc
+    if parsed.scheme not in {"redis", "rediss"} or not hostname:
+        raise ValueError("HHU_REDIS_URL 必须是合法的 redis:// 或 rediss:// 地址。")
+    return raw
+
+
+def load_redis_config_state() -> RedisConfigState:
+    source = _SettingsSource(ENV_FILE)
+    try:
+        raw_url = source.get("HHU_REDIS_URL")
+        redis_url = _validate_redis_url(raw_url) if raw_url else None
+        chat_rpm = _parse_positive_int(
+            source.get("HHU_MODEL_RPM_CHAT"),
+            "HHU_MODEL_RPM_CHAT",
+            DEFAULT_REDIS_CHAT_RPM,
+        )
+        material_rpm = _parse_positive_int(
+            source.get("HHU_MODEL_RPM_MATERIAL"),
+            "HHU_MODEL_RPM_MATERIAL",
+            DEFAULT_REDIS_MATERIAL_RPM,
+        )
+        rpm_window = _parse_non_negative_float(
+            source.get("HHU_MODEL_RPM_WINDOW_SECONDS"),
+            "HHU_MODEL_RPM_WINDOW_SECONDS",
+            DEFAULT_REDIS_RPM_WINDOW_SECONDS,
+        )
+        lease_ttl = _parse_non_negative_float(
+            source.get("HHU_REDIS_LEASE_TTL_SECONDS"),
+            "HHU_REDIS_LEASE_TTL_SECONDS",
+            DEFAULT_REDIS_LEASE_TTL_SECONDS,
+        )
+        socket_timeout = _parse_non_negative_float(
+            source.get("HHU_REDIS_SOCKET_TIMEOUT_SECONDS"),
+            "HHU_REDIS_SOCKET_TIMEOUT_SECONDS",
+            DEFAULT_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
+        prefix = (source.get("HHU_REDIS_KEY_PREFIX") or DEFAULT_REDIS_KEY_PREFIX).strip()
+        if rpm_window <= 0 or lease_ttl <= 0 or socket_timeout <= 0:
+            raise ValueError("Redis 时间窗、租约和超时必须大于 0。")
+        return RedisConfigState(
+            redis_url=redis_url,
+            chat_rpm=chat_rpm,
+            material_rpm=material_rpm,
+            rpm_window_seconds=rpm_window,
+            lease_ttl_seconds=lease_ttl,
+            key_prefix=prefix or DEFAULT_REDIS_KEY_PREFIX,
+            socket_timeout_seconds=socket_timeout,
+        )
+    except (ValueError, QueryConfigError) as exc:
+        return RedisConfigState(error=f"Redis 限流配置无效：{exc}")
+
+
+# ---------------------------------------------------------------------------
+# R010 C：Qdrant 向量服务化与多进程节点标识配置（启动快照）
+# ---------------------------------------------------------------------------
+
+DEFAULT_QDRANT_TIMEOUT_SECONDS = 3.0
+DEFAULT_QDRANT_COLLECTION_PREFIX = "hhu_qbank"
+
+
+@dataclass(frozen=True)
+class QdrantConfigState:
+    qdrant_url: str | None = field(default=None, repr=False)
+    api_key: str | None = field(default=None, repr=False)
+    collection_prefix: str = DEFAULT_QDRANT_COLLECTION_PREFIX
+    timeout_seconds: float = DEFAULT_QDRANT_TIMEOUT_SECONDS
+    error: str | None = None
+
+    @property
+    def is_remote(self) -> bool:
+        return bool(self.qdrant_url and self.error is None)
+
+
+def load_qdrant_config_state() -> QdrantConfigState:
+    source = _SettingsSource(ENV_FILE)
+    try:
+        raw_url = source.get("HHU_QDRANT_URL")
+        qdrant_url: str | None = None
+        if raw_url:
+            parsed = urlparse(raw_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise ValueError("HHU_QDRANT_URL 必须是合法的 http:// 或 https:// 地址。")
+            qdrant_url = raw_url.rstrip("/")
+        api_key = source.get("HHU_QDRANT_API_KEY") or None
+        prefix = (source.get("HHU_QDRANT_COLLECTION_PREFIX") or DEFAULT_QDRANT_COLLECTION_PREFIX).strip()
+        timeout = _parse_non_negative_float(
+            source.get("HHU_QDRANT_TIMEOUT_SECONDS"),
+            "HHU_QDRANT_TIMEOUT_SECONDS",
+            DEFAULT_QDRANT_TIMEOUT_SECONDS,
+        )
+        if timeout <= 0:
+            raise ValueError("HHU_QDRANT_TIMEOUT_SECONDS 必须大于 0。")
+        return QdrantConfigState(
+            qdrant_url=qdrant_url,
+            api_key=api_key,
+            collection_prefix=prefix or DEFAULT_QDRANT_COLLECTION_PREFIX,
+            timeout_seconds=timeout,
+        )
+    except (ValueError, QueryConfigError) as exc:
+        return QdrantConfigState(error=f"Qdrant 配置无效：{exc}")

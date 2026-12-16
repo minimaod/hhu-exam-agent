@@ -93,6 +93,7 @@ from app.materials.pdf_parser import (
 from app.materials.ocr import (
     ExcludedOcrPage, FailedOcrPage, MaterialOcr, OcrPage, describe_page, rule_version_for_pages,
 )
+from app.db.runtime import StoreHandle, coerce_store_handle
 from app.materials.repository import MaterialRepository, _normalize_outputs
 from app.materials.storage import (
     MATERIALS_ROOT,
@@ -105,7 +106,7 @@ from app.materials.storage import (
 from app.model_settings.errors import PersonalApiError
 from app.querying.errors import QueryError
 from app.quota.errors import QuotaError
-from app.quota.gate import UsageGate
+from app.quota.gate import UsageGate, ensure_available_async
 from app.quota.transport import bind_actor
 
 
@@ -239,6 +240,13 @@ class MaterialService:
         self._ocr_factory = ocr_factory
         self._exam_solver_factory = exam_solver_factory
         self._resolve_model_context = resolve_model_context
+
+    async def _ensure_quota_available(self, billing_source: str) -> None:
+        if self._usage_gate is None:
+            return
+        await ensure_available_async(
+            self._usage_gate, self._repo.owner_id, billing_source=billing_source
+        )
 
     @contextmanager
     def _account_task_scope(self, prefix: str) -> Iterator[None]:
@@ -511,15 +519,11 @@ class MaterialService:
                         self._repo.owner_id,
                         request_id=f"ocr:{uuid.uuid4()}",
                         billing_source=billing_source,
+                        lane="material",
                     ):
                         for idx, page_no in enumerate(missing, start=1):
                             try:
-                                if billing_source == "personal":
-                                    self._usage_gate.ensure_available(
-                                        self._repo.owner_id, billing_source="personal"
-                                    )
-                                else:
-                                    self._usage_gate.ensure_available(self._repo.owner_id)
+                                await self._ensure_quota_available(billing_source)
                                 image = await anyio.to_thread.run_sync(
                                     lambda: render_ocr_page_image(
                                         pdf_path, page_no, timeout_seconds=self._config.parse_timeout_seconds
@@ -615,12 +619,7 @@ class MaterialService:
                 for offset in range(0, len(page_numbers), batch_size):
                     batch_pages = page_numbers[offset:offset + batch_size]
                     try:
-                        if billing_source == "personal":
-                            self._usage_gate.ensure_available(
-                                self._repo.owner_id, billing_source="personal"
-                            )
-                        else:
-                            self._usage_gate.ensure_available(self._repo.owner_id)
+                        await self._ensure_quota_available(billing_source)
                         inputs: list[tuple[int, str, bytes | None]] = []
                         for page_no in batch_pages:
                             # 已缓存的文字仅作辅助，解题不等待新的文字提取。
@@ -637,6 +636,7 @@ class MaterialService:
                             conversation_id=conversation_id,
                             request_id=f"exam:{uuid.uuid4()}",
                             billing_source=billing_source,
+                            lane="material",
                         ):
                             batch = await solver.solve(
                                 query=query, focus=focus, answer_only=answer_only, question_refs=question_refs, pages=inputs,
@@ -1097,13 +1097,7 @@ class MaterialService:
                     current_source=billing_source,
                     current_version=credential_version,
                 )
-                if self._usage_gate is not None:
-                    if billing_source == "personal":
-                        self._usage_gate.ensure_available(
-                            self._repo.owner_id, billing_source="personal"
-                        )
-                    else:
-                        self._usage_gate.ensure_available(self._repo.owner_id)
+                await self._ensure_quota_available(billing_source)
                 if self._guide_generator_factory is None:
                     raise MaterialStorageError("模型服务尚未配置，暂时无法生成复习清单。")
 
@@ -1118,6 +1112,7 @@ class MaterialService:
                     self._repo.owner_id,
                     request_id=f"guide:{acquire.guide_id}",
                     billing_source=billing_source,
+                    lane="material",
                 ):
                     payload = await generator.generate(
                         display_name=mat.display_name,
@@ -1442,18 +1437,13 @@ class MaterialService:
         )
         with self._account_task_scope("quiz-eval"):
             billing_source, _cred_ver, model_settings = self._resolve_billing()
-            if self._usage_gate is not None:
-                if billing_source == "personal":
-                    self._usage_gate.ensure_available(
-                        self._repo.owner_id, billing_source="personal"
-                    )
-                else:
-                    self._usage_gate.ensure_available(self._repo.owner_id)
+            await self._ensure_quota_available(billing_source)
             evaluator = self._build_with_settings(self._evaluator_factory, model_settings)
             with bind_actor(
                 self._repo.owner_id,
                 request_id=f"quiz-eval:{question_id}",
                 billing_source=billing_source,
+                lane="chat",
             ):
                 try:
                     evaluation = await evaluator.evaluate_answer(
@@ -1495,6 +1485,33 @@ class MaterialService:
         )
         return self._repo.get_artifact_detail(artifact_id)
 
+    async def preflight_artifact_coverage(
+        self,
+        material_id: str,
+        *,
+        start_page: int,
+        end_page: int,
+        coverage_mode: ArtifactInputMode = "full",
+    ) -> None:
+        """队列入队前快速校验资料归属、页码与缺页覆盖策略（不触发模型调用）。"""
+
+        mat = self._repo.get_material(material_id)
+        if mat is None:
+            raise MaterialNotFoundError("个人资料不存在。")
+        if start_page < 1 or end_page < start_page or end_page > mat.page_count:
+            raise MaterialInvalidError("所选页码范围超出该资料总页数。")
+        if coverage_mode != "full":
+            return
+        pages = await self._ensure_pages_parsed(
+            mat.id, mat.stored_name, start_page, end_page
+        )
+        _rule_version, coverage, pages = bind_inputs(EXAMPASS_RULE_VERSION, pages)
+        readability = build_readability_report(mat.id, start_page, end_page, pages)
+        if coverage.missing_pages:
+            raise MaterialCoverageRequiredError(
+                coverage.missing_pages, can_generate_partial=readability.sufficient
+            )
+
     async def generate_or_get_artifact(
         self,
         material_id: str,
@@ -1506,6 +1523,7 @@ class MaterialService:
         conversation_id: str | None = None,
         progress_callback: Callable[[str, str], None] | None = None,
         coverage_mode: ArtifactInputMode = "full",
+        takeover_generating: bool = False,
     ) -> ArtifactDetailView:
         target_outputs = _normalize_outputs(outputs)
         mat = self._repo.get_material(material_id)
@@ -1594,6 +1612,7 @@ class MaterialService:
                 default_title=mat.display_name.rsplit(".", 1)[0],
                 outputs=target_outputs,
                 conversation_id=conversation_id,
+                takeover_generating=takeover_generating,
             )
             requested_outputs = target_outputs
 
@@ -1663,10 +1682,7 @@ class MaterialService:
                             current_version=credential_version,
                         )
                         output_billing[output] = (billing_source, credential_version)
-                    if self._usage_gate is not None:
-                        self._usage_gate.ensure_available(
-                            self._repo.owner_id, billing_source=billing_source
-                        )
+                    await self._ensure_quota_available(billing_source)
                     generator = self._build_with_settings(
                         self._exampass_generator_factory, model_settings
                     )
@@ -1682,15 +1698,13 @@ class MaterialService:
                     self._repo.owner_id,
                     request_id=f"artifact:{acquire.artifact_id}",
                     billing_source=billing_source,
+                    lane="material",
                 ):
                     if skeleton is None:
                         assert generator is not None
                         current_step = "skeleton"
                         _report("skeleton", "生成知识骨架")
-                        if self._usage_gate is not None:
-                            self._usage_gate.ensure_available(
-                                self._repo.owner_id, billing_source=billing_source
-                            )
+                        await self._ensure_quota_available(billing_source)
                         skeleton = await generator.generate_skeleton(
                             display_name=mat.display_name,
                             start_page=start_page,
@@ -1731,10 +1745,7 @@ class MaterialService:
                         assert generator is not None
                         current_step = "notes"
                         _report("notes", "生成章节笔记")
-                        if self._usage_gate is not None:
-                            self._usage_gate.ensure_available(
-                                self._repo.owner_id, billing_source=billing_source
-                            )
+                        await self._ensure_quota_available(billing_source)
                         notes_batches = build_notes_batches(skeleton)
                         notes_total_batches = len(notes_batches)
                         skeleton_hash = notes_batches_fingerprint(notes_batches)
@@ -1853,10 +1864,7 @@ class MaterialService:
                         if not questions:
                             current_step = "quiz"
                             _report("quiz", "生成章节测试")
-                            if self._usage_gate is not None:
-                                self._usage_gate.ensure_available(
-                                    self._repo.owner_id, billing_source=billing_source
-                                )
+                            await self._ensure_quota_available(billing_source)
                             questions = await generator.generate_questions(
                                 display_name=mat.display_name,
                                 start_page=start_page,
@@ -1874,10 +1882,7 @@ class MaterialService:
 
                         current_step = "review"
                         _report("review", "审校")
-                        if self._usage_gate is not None:
-                            self._usage_gate.ensure_available(
-                                self._repo.owner_id, billing_source=billing_source
-                            )
+                        await self._ensure_quota_available(billing_source)
                         review_warnings, patched_questions = await generator.review_and_refine(
                             display_name=mat.display_name,
                             start_page=start_page,
@@ -2083,14 +2088,14 @@ class MaterialService:
     @classmethod
     def cleanup_pending_files_on_startup(
         cls,
-        db_path: Path,
+        db_path: Path | StoreHandle,
         *,
         materials_root: Path | None = None,
         attachments_root: Path | None = None,
     ) -> int:
         """服务启动时独立重试清理待回收磁盘文件。"""
 
-        repo = MaterialRepository(db_path, owner_id="__startup__")
+        repo = MaterialRepository(coerce_store_handle(db_path), owner_id="__startup__")
         svc = cls(
             repo,
             config=MaterialConfigState(),

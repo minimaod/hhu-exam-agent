@@ -20,7 +20,7 @@ RECOVERABLE_CODES = {
     "MODEL_TIMEOUT", "MODEL_RATE_LIMITED", "MODEL_UNAVAILABLE",
     "MODEL_RESPONSE_INVALID", "CATALOG_UNAVAILABLE", "QUERY_FAILED", "TUTORING_FAILED",
     "QUESTION_SEARCH_FAILED", "QUESTION_BANK_UNAVAILABLE",
-    "MODEL_QUOTA_EXCEEDED", "QUOTA_STORAGE_UNAVAILABLE",
+    "MODEL_QUOTA_EXCEEDED", "QUOTA_STORAGE_UNAVAILABLE", "MODEL_LIMITER_UNAVAILABLE",
 }
 
 QuestionResultStatus = Literal[
@@ -336,6 +336,7 @@ class Turn(BaseModel):
                         "MODEL_QUOTA_EXCEEDED",
                         "PERSONAL_MODEL_QUOTA_EXCEEDED",
                         "QUOTA_STORAGE_UNAVAILABLE",
+                        "MODEL_LIMITER_UNAVAILABLE",
                     }
                 )
                 # 已保存业务结果但配额中断：允许从恢复记录继续补齐后续回复。

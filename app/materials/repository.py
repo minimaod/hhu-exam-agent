@@ -11,9 +11,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from app.db.backend import DatabaseError
+from app.db.runtime import StoreHandle, coerce_store_handle, first_col, wrap_conn
 from app.materials.errors import (
     GuideNotFoundError,
     MaterialConflictError,
+    MaterialError,
     MaterialNotFoundError,
     MaterialStorageError,
 )
@@ -200,55 +203,42 @@ def _write_artifact_coverage(
 
 
 class MaterialRepository:
-    def __init__(self, db_path: Path, *, owner_id: str) -> None:
-        self._db_path = Path(db_path)
+    def __init__(self, db_path: Path | StoreHandle, *, owner_id: str) -> None:
+        self._store = coerce_store_handle(db_path)
+        self._db_path = self._store.db_path
         self._owner_id = owner_id
+
+    @property
+    def db_path(self) -> Path | None:
+        return self._db_path
+
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
     @property
     def owner_id(self) -> str:
         return self._owner_id
 
-    def _connect(self) -> sqlite3.Connection:
-        try:
-            conn = sqlite3.connect(self._db_path, timeout=CONNECT_TIMEOUT_SECONDS)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            return conn
-        except sqlite3.Error as exc:
-            raise MaterialStorageError("个人资料数据库暂时不可用，请稍后再试。") from exc
-
     @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
+    def _read(self) -> Iterator[Any]:
         try:
-            yield conn
-        except sqlite3.Error as exc:
-            raise MaterialStorageError("个人资料读取失败，请稍后再试。") from exc
-        finally:
-            conn.close()
-
-    @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            conn.commit()
-        except sqlite3.Error as exc:
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
-            raise MaterialStorageError("个人资料保存失败，请稍后再试。") from exc
-        except BaseException:
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+            with self._store.read_conn(timeout=CONNECT_TIMEOUT_SECONDS) as conn:
+                yield wrap_conn(conn)
+        except MaterialError:
             raise
-        finally:
-            conn.close()
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
+            raise MaterialStorageError("个人资料读取失败，请稍后再试。") from exc
+
+    @contextmanager
+    def _write(self) -> Iterator[Any]:
+        try:
+            with self._store.write_tx(timeout=CONNECT_TIMEOUT_SECONDS) as conn:
+                yield wrap_conn(conn)
+        except MaterialError:
+            raise
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
+            raise MaterialStorageError("个人资料保存失败，请稍后再试。") from exc
 
     @staticmethod
     def _row_to_material(row: sqlite3.Row) -> MaterialRecord:
@@ -269,10 +259,10 @@ class MaterialRepository:
     def count_active_materials(self) -> int:
         with self._read() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM personal_materials WHERE owner_id = ? AND status = 'active'",
+                "SELECT COUNT(*) AS n FROM personal_materials WHERE owner_id = ? AND status = 'active'",
                 (self._owner_id,),
             ).fetchone()
-            return int(row[0]) if row is not None else 0
+            return int(first_col(row) or 0)
 
     def find_active_material_by_sha256(self, file_sha256: str) -> MaterialRecord | None:
         with self._read() as conn:
@@ -314,10 +304,10 @@ class MaterialRepository:
                 return self._row_to_material(existing), False
 
             count_row = conn.execute(
-                "SELECT COUNT(*) FROM personal_materials WHERE owner_id = ? AND status = 'active'",
+                "SELECT COUNT(*) AS n FROM personal_materials WHERE owner_id = ? AND status = 'active'",
                 (self._owner_id,),
             ).fetchone()
-            if count_row is not None and int(count_row[0]) >= max_per_user:
+            if count_row is not None and int(first_col(count_row) or 0) >= max_per_user:
                 raise MaterialConflictError(
                     f"每位账号最多保存 {max_per_user} 份个人资料，请先删除不再使用的资料。"
                 )
@@ -443,7 +433,7 @@ class MaterialRepository:
     def reuse_visual_pages(self, material_id: str, start_page: int, end_page: int) -> int:
         """Copy completed visual checks from identical files owned by the same account."""
         with self._write() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 WITH matching_pages AS (
                     SELECT p.*, ROW_NUMBER() OVER (
@@ -474,7 +464,7 @@ class MaterialRepository:
                   AND current.page_no = previous.page_no AND previous.preference = 1
                   AND (current.parser_version = ? OR (
                       current.parser_version IN (?, ?)
-                      AND (current.scanned_suspect OR current.garbled_ratio > 0.15)
+                      AND (current.scanned_suspect != 0 OR current.garbled_ratio > 0.15)
                   ))
                 """,
                 (
@@ -483,7 +473,9 @@ class MaterialRepository:
                     OCR_FAILED_VERSION, PARSER_VERSION, PDF_TEXT_CACHE_VERSION,
                 ),
             )
-            return int(conn.execute("SELECT changes()").fetchone()[0])
+            if self._store.is_postgres:
+                return int(cur.rowcount or 0)
+            return int(first_col(conn.execute("SELECT changes()").fetchone()) or 0)
 
     def get_cached_pages(
         self, material_id: str, start_page: int, end_page: int, *, fresh_pdf_text: bool = False
@@ -1131,32 +1123,44 @@ class MaterialRepository:
                 raise MaterialNotFoundError("个人资料不存在。")
 
             guide_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM material_review_guides WHERE material_id = ? AND owner_id = ?",
-                    (material_id, self._owner_id),
-                ).fetchone()[0]
+                first_col(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM material_review_guides WHERE material_id = ? AND owner_id = ?",
+                        (material_id, self._owner_id),
+                    ).fetchone()
+                )
+                or 0
             )
             artifact_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM material_artifacts WHERE material_id = ? AND owner_id = ?",
-                    (material_id, self._owner_id),
-                ).fetchone()[0]
+                first_col(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM material_artifacts WHERE material_id = ? AND owner_id = ?",
+                        (material_id, self._owner_id),
+                    ).fetchone()
+                )
+                or 0
             )
             quiz_attempt_count = int(
-                conn.execute(
-                    """
-                    SELECT COUNT(*) FROM material_quiz_attempts a
-                    JOIN material_artifacts art ON art.id = a.artifact_id
-                    WHERE art.material_id = ? AND a.owner_id = ?
-                    """,
-                    (material_id, self._owner_id),
-                ).fetchone()[0]
+                first_col(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) AS n FROM material_quiz_attempts a
+                        JOIN material_artifacts art ON art.id = a.artifact_id
+                        WHERE art.material_id = ? AND a.owner_id = ?
+                        """,
+                        (material_id, self._owner_id),
+                    ).fetchone()
+                )
+                or 0
             )
             graph_note_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM material_graph_notes WHERE material_id = ? AND owner_id = ?",
-                    (material_id, self._owner_id),
-                ).fetchone()[0]
+                first_col(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM material_graph_notes WHERE material_id = ? AND owner_id = ?",
+                        (material_id, self._owner_id),
+                    ).fetchone()
+                )
+                or 0
             )
             conv_id = mat["dedicated_conversation_id"]
             linked_rows = conn.execute(
@@ -1176,22 +1180,31 @@ class MaterialRepository:
             attachment_count = 0
             if conv_id:
                 exercise_count = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM exercises WHERE conversation_id = ?",
-                        (conv_id,),
-                    ).fetchone()[0]
+                    first_col(
+                        conn.execute(
+                            "SELECT COUNT(*) AS n FROM exercises WHERE conversation_id = ?",
+                            (conv_id,),
+                        ).fetchone()
+                    )
+                    or 0
                 )
                 mistake_count = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM mistake_records WHERE conversation_id = ?",
-                        (conv_id,),
-                    ).fetchone()[0]
+                    first_col(
+                        conn.execute(
+                            "SELECT COUNT(*) AS n FROM mistake_records WHERE conversation_id = ?",
+                            (conv_id,),
+                        ).fetchone()
+                    )
+                    or 0
                 )
                 attachment_count = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM attachments WHERE conversation_id = ?",
-                        (conv_id,),
-                    ).fetchone()[0]
+                    first_col(
+                        conn.execute(
+                            "SELECT COUNT(*) AS n FROM attachments WHERE conversation_id = ?",
+                            (conv_id,),
+                        ).fetchone()
+                    )
+                    or 0
                 )
             return DeleteImpactView(
                 material_id=material_id,
@@ -1495,9 +1508,10 @@ class MaterialRepository:
     ) -> bool:
         cur = conn.execute(
             """
-            INSERT OR IGNORE INTO conversation_materials (
+            INSERT INTO conversation_materials (
                 id, owner_id, conversation_id, material_id, created_at
             ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT DO NOTHING
             """,
             (str(uuid.uuid4()), self._owner_id, conversation_id, material_id, now),
         )
@@ -2113,6 +2127,7 @@ class MaterialRepository:
         coverage: ArtifactCoverage | None = None,
         outputs: list[OutputKind] | tuple[OutputKind, ...] | None = None,
         conversation_id: str | None = None,
+        takeover_generating: bool = False,
     ) -> ArtifactAcquireResult:
         now = _now()
         normalized_hint = (course_hint or "").strip()
@@ -2199,10 +2214,15 @@ class MaterialRepository:
                         self._link_conversation_material(
                             conn, conversation_id=conversation_id, material_id=source_material, now=now,
                         )
-                    count = conn.execute(
-                        "SELECT COUNT(*) FROM material_quiz_questions WHERE owner_id = ? AND artifact_id = ?",
-                        (self._owner_id, artifact_id),
-                    ).fetchone()[0] if output == "quiz" and status == "ready" else 0
+                    count = int(
+                        first_col(
+                            conn.execute(
+                                "SELECT COUNT(*) AS n FROM material_quiz_questions WHERE owner_id = ? AND artifact_id = ?",
+                                (self._owner_id, artifact_id),
+                            ).fetchone()
+                        )
+                        or 0
+                    ) if output == "quiz" and status == "ready" else 0
                     sources[output] = ArtifactOutputSource(
                         artifact_id=artifact_id, material_id=source_material, status=status, question_count=count,
                     )
@@ -2282,6 +2302,7 @@ class MaterialRepository:
                 """,
                 (self._owner_id, material_id, file_sha256),
             ).fetchall()
+            takeover_row: sqlite3.Row | None = None
             if active_rows:
                 def _covers_requested(ar: sqlite3.Row) -> bool:
                     st_map = {
@@ -2312,44 +2333,71 @@ class MaterialRepository:
                     None,
                 )
                 if same_active is not None:
-                    if conversation_id is not None:
-                        self._link_conversation_material(
-                            conn,
-                            conversation_id=conversation_id,
-                            material_id=str(same_active["material_id"]),
-                            now=now,
+                    if takeover_generating:
+                        # R010 B 接管：新 worker 已抢占队列租约，强制接管该 generating 成果并轮换
+                        # generation_token，剥夺旧 worker 写入资格并沿用已保存断点继续生成。
+                        takeover_row = next(
+                            (c for c in candidate_rows if str(c["id"]) == str(same_active["id"])),
+                            None,
                         )
-                    return ArtifactAcquireResult(
-                        artifact_id=str(same_active["id"]),
-                        status="generating",
-                        reused=True,
-                        generation_token=None,
-                        conversation_id=conversation_id
-                        or (str(same_active["conversation_id"]) if same_active["conversation_id"] else None),
-                        current_step=str(same_active["current_step"] or "skeleton"),
-                        requested_outputs=tuple(
-                            _parse_requested_outputs(same_active["requested_outputs_json"])
-                        ),
-                        notes_status=str(same_active["notes_status"]),  # type: ignore[arg-type]
-                        quiz_status=str(same_active["quiz_status"]),  # type: ignore[arg-type]
-                        graph_status=str(same_active["graph_status"]),  # type: ignore[arg-type]
-                        existing_skeleton=None,
-                        existing_graph_tree=None,
-                        existing_notes_html=None,
-                        existing_questions=[],
-                        existing_coverage_warnings=[],
-                    )
-                matching_active = [
-                    row for row in active_rows
-                    if int(row["start_page"]) == start_page
-                    and int(row["end_page"]) == end_page
-                    and str(row["rule_version"]) == rule_version
-                    and _hint_compatible(row["course_hint"])
-                ]
-                available_sources = {**output_sources(matching_active, "generating"), **ready_sources}
-                if len(available_sources) == len(requested_outputs) and matching_active:
-                    return reuse_sources(available_sources, active_row=matching_active[0])
-                raise MaterialConflictError("该资料已有正在生成的复习任务，请稍候完成后再试。")
+                        if takeover_row is None:
+                            takeover_row = conn.execute(
+                                """
+                                SELECT a.id, a.material_id, a.status, a.current_step, a.conversation_id,
+                                       a.course_hint, a.skeleton_json, a.notes_html, a.graph_tree_json,
+                                       a.coverage_warnings_json, a.requested_outputs_json, a.billing_source, a.credential_version,
+                                       a.notes_status, a.quiz_status, a.graph_status, a.updated_at
+                                FROM material_artifacts a
+                                WHERE a.id = ? AND a.owner_id = ?
+                                """,
+                                (str(same_active["id"]), self._owner_id),
+                            ).fetchone()
+                    else:
+                        if conversation_id is not None:
+                            self._link_conversation_material(
+                                conn,
+                                conversation_id=conversation_id,
+                                material_id=str(same_active["material_id"]),
+                                now=now,
+                            )
+                        return ArtifactAcquireResult(
+                            artifact_id=str(same_active["id"]),
+                            status="generating",
+                            reused=True,
+                            generation_token=None,
+                            conversation_id=conversation_id
+                            or (str(same_active["conversation_id"]) if same_active["conversation_id"] else None),
+                            current_step=str(same_active["current_step"] or "skeleton"),
+                            requested_outputs=tuple(
+                                _parse_requested_outputs(same_active["requested_outputs_json"])
+                            ),
+                            notes_status=str(same_active["notes_status"]),  # type: ignore[arg-type]
+                            quiz_status=str(same_active["quiz_status"]),  # type: ignore[arg-type]
+                            graph_status=str(same_active["graph_status"]),  # type: ignore[arg-type]
+                            existing_skeleton=None,
+                            existing_graph_tree=None,
+                            existing_notes_html=None,
+                            existing_questions=[],
+                            existing_coverage_warnings=[],
+                        )
+                if takeover_row is None:
+                    matching_active = [
+                        row for row in active_rows
+                        if int(row["start_page"]) == start_page
+                        and int(row["end_page"]) == end_page
+                        and str(row["rule_version"]) == rule_version
+                        and _hint_compatible(row["course_hint"])
+                    ]
+                    if takeover_generating and matching_active:
+                        takeover_row = next(
+                            (c for c in candidate_rows if str(c["id"]) == str(matching_active[0]["id"])),
+                            None,
+                        )
+                    if takeover_row is None:
+                        available_sources = {**output_sources(matching_active, "generating"), **ready_sources}
+                        if len(available_sources) == len(requested_outputs) and matching_active:
+                            return reuse_sources(available_sources, active_row=matching_active[0])
+                        raise MaterialConflictError("该资料已有正在生成的复习任务，请稍候完成后再试。")
 
             target_outputs = tuple(output for output in requested_outputs if output not in ready_sources)
 
@@ -2374,7 +2422,11 @@ class MaterialRepository:
                 )
                 return (ready_target, ready_total, has_skeleton, exact_match, str(row["updated_at"] or ""))
 
-            existing = max(candidate_rows, key=_reuse_rank) if candidate_rows else None
+            existing = (
+                takeover_row
+                if takeover_row is not None
+                else (max(candidate_rows, key=_reuse_rank) if candidate_rows else None)
+            )
             if existing is not None:
                 existing_hint = str(existing["course_hint"] or "").strip()
                 target_hint = existing_hint
@@ -2405,7 +2457,7 @@ class MaterialRepository:
                     )
                 st = str(existing["status"])
                 art_id = str(existing["id"])
-                if st == "generating":
+                if st == "generating" and not takeover_generating:
                     raise MaterialConflictError("该资料正在生成复习资料，请稍候完成后查看。")
 
                 cur_status: dict[OutputKind, OutputStatus] = {
@@ -3515,10 +3567,13 @@ class MaterialRepository:
             if mat_ids:
                 placeholders = ",".join("?" for _ in mat_ids)
                 artifact_count = int(
-                    conn.execute(
-                        f"SELECT COUNT(*) FROM material_artifacts WHERE owner_id = ? AND material_id IN ({placeholders})",
-                        (self._owner_id, *mat_ids),
-                    ).fetchone()[0]
+                    first_col(
+                        conn.execute(
+                            f"SELECT COUNT(*) AS n FROM material_artifacts WHERE owner_id = ? AND material_id IN ({placeholders})",
+                            (self._owner_id, *mat_ids),
+                        ).fetchone()
+                    )
+                    or 0
                 )
             if mat_ids:
                 summary = (

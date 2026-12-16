@@ -61,7 +61,7 @@ from app.question_bank.paths import BankLayoutError, BankPaths, read_current, re
 from app.question_bank.repository import QuestionRepository
 from app.question_bank.textbuild import build_retrieval_text, make_fragments
 from app.question_bank.tokenization import load_stopwords, query_terms
-from app.question_bank.vector_store import VectorStore
+from app.question_bank.vector_store import VectorStore, collection_name_for_build
 
 
 class QuestionBankService:
@@ -72,10 +72,22 @@ class QuestionBankService:
         embedder: Embedder | None = None,
         retrieval: RetrievalConfig | None = None,
         catalog_path: Path | None = None,
+        qdrant_url: str | None = None,
+        qdrant_api_key: str | None = None,
+        qdrant_collection_prefix: str = "hhu_qbank",
+        qdrant_timeout: float = 3.0,
+        vector_recovery_interval_seconds: float = 2.0,
     ) -> None:
         self.paths = BankPaths(Path(bank_root) if bank_root is not None else DEFAULT_BANK_ROOT)
         self.config = retrieval or RetrievalConfig()
         self._catalog_path = catalog_path or (DEFAULT_PAPERS_ROOT / "catalog.json")
+        self._qdrant_url = qdrant_url.rstrip("/") if qdrant_url else None
+        self._qdrant_api_key = qdrant_api_key
+        self._qdrant_collection_prefix = qdrant_collection_prefix or "hhu_qbank"
+        self._qdrant_timeout = max(0.2, float(qdrant_timeout))
+        self._vector_recovery_interval_seconds = max(0.0, float(vector_recovery_interval_seconds))
+        self._vector_unhealthy_at: float | None = None
+        self._build_dir: Path | None = None
         self._injected_embedder = embedder
         self._embedder: Embedder | None = embedder
         self._embedder_error: str | None = None
@@ -163,6 +175,7 @@ class QuestionBankService:
             self._bm25 = Bm25Index.load(build_dir / "bm25" / "index.json")
         except Bm25IndexUnavailableError as exc:
             self._bm25_error = str(exc)
+        self._build_dir = build_dir
         self._open_vector(build_dir)
 
     def _close_partial(self) -> None:
@@ -171,19 +184,106 @@ class QuestionBankService:
             self._repository = None
 
     def _open_vector(self, build_dir: Path) -> None:
+        if self._embedder_error:
+            return
+        assert self._repository is not None
+        build = self._repository.build
+        dim = int(build["model"]["dim"])
+        build_id = str(build.get("build_id") or "")
+        index_version = str(build.get("index_version") or "") or None
+
+        if self._qdrant_url is not None:
+            collection = collection_name_for_build(
+                self._qdrant_collection_prefix, build_id
+            )
+            store = VectorStore(
+                None,
+                collection,
+                dim,
+                url=self._qdrant_url,
+                api_key=self._qdrant_api_key,
+                timeout=self._qdrant_timeout,
+            )
+            try:
+                store.open(require_collection=True)
+                ok, reason = store.verify_collection_version(
+                    expected_build_id=build_id,
+                    expected_dim=dim,
+                    expected_index_version=index_version,
+                )
+                if not ok:
+                    store.close()
+                    self._vector_error = reason
+                    self._vector_unhealthy_at = time.monotonic()
+                    return
+            except VectorIndexUnavailableError as exc:
+                self._vector_error = str(exc)
+                self._vector_unhealthy_at = time.monotonic()
+                return
+            self._vector = store
+            self._vector_error = None
+            self._vector_unhealthy_at = None
+            return
+
         if self._vector_error:
             return
         path = build_dir / "qdrant"
         if not path.is_dir():
             self._vector_error = "向量索引目录不存在"
             return
-        store = VectorStore(path, str(self._repository.build.get("collection") or "question_fragments"), int(self._repository.build["model"]["dim"]))
+        store = VectorStore(
+            path,
+            str(build.get("collection") or "question_fragments"),
+            dim,
+        )
         try:
             store.open()
         except VectorIndexUnavailableError as exc:
             self._vector_error = str(exc)
             return
         self._vector = store
+
+    def _maybe_recover_vector(self) -> None:
+        """远程 Qdrant 故障后按退避间隔自动尝试重连与版本校验，恢复后切回混合检索。"""
+
+        if (
+            self._qdrant_url is None
+            or self._vector is not None
+            or self._embedder_error is not None
+            or self._repository is None
+            or self._build_dir is None
+        ):
+            return
+        now = time.monotonic()
+        if (
+            self._vector_unhealthy_at is not None
+            and (now - self._vector_unhealthy_at) < self._vector_recovery_interval_seconds
+        ):
+            return
+        self._open_vector(self._build_dir)
+
+    def vector_health(self) -> dict[str, Any]:
+        """供就绪检查读取当前向量服务状态（远程模式下按冷却探测恢复）。"""
+
+        self._maybe_recover_vector()
+        mode = "remote_qdrant" if self._qdrant_url is not None else "local_qdrant"
+        healthy = self._vector is not None and (
+            self._vector.healthy() if self._qdrant_url is not None else True
+        )
+        if not healthy and self._qdrant_url is not None and self._vector is not None:
+            self._vector.close()
+            self._vector = None
+            self._vector_error = "Qdrant 向量服务暂时不可用"
+            self._vector_unhealthy_at = time.monotonic()
+        return {
+            "mode": mode,
+            "collection": self._vector.collection if self._vector is not None else None,
+            "build_id": self.build_id,
+            "vector_ready": healthy,
+            "bm25_ready": self._bm25 is not None,
+            "degraded_keyword_only": (not healthy) and (self._bm25 is not None),
+            "error": None if healthy else (self._vector_error or self._embedder_error),
+        }
 
     def _check_model_identity(self, build: dict[str, Any]) -> None:
         expected = build.get("model") or {}
@@ -368,6 +468,7 @@ class QuestionBankService:
         vector_hits: list[dict[str, Any]] = []
         vector_ms = 0.0
         if mode in ("auto", "hybrid", "vector_only"):
+            self._maybe_recover_vector()
             embedder = self._ensure_embedder()
             if embedder is None or self._vector is None:
                 if mode == "vector_only":
@@ -400,9 +501,12 @@ class QuestionBankService:
                         vector_hits.append(item)
                 except (EmbeddingUnavailableError, VectorIndexUnavailableError) as exc:
                     self._vector_error = str(exc)
+                    if self._vector is not None:
+                        self._vector.close()
+                    self._vector = None
+                    self._vector_unhealthy_at = time.monotonic()
                     if mode == "vector_only":
                         return self._unavailable(course_ref, str(exc), started, cold)
-                    self._vector = None
 
         effective_mode = mode
         if effective_mode == "auto":

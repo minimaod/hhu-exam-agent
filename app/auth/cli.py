@@ -15,8 +15,10 @@ import getpass
 import os
 import sqlite3
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator
 from uuid import uuid4
 
 from app.auth.migrate import (
@@ -33,9 +35,12 @@ from app.auth.passwords import (
     validate_username,
 )
 from app.auth.repository import AuthRepository
+from app.config import load_database_config_state
 from app.conversations import schema
 from app.conversations.errors import ConversationStorageError
 from app.conversations.repository import DEFAULT_DB_PATH
+from app.db.backend import DatabaseBackend, DatabaseError
+from app.db.runtime import StoreHandle
 
 
 def _default_db() -> Path:
@@ -64,7 +69,7 @@ def _db_version(db_path: Path) -> int:
 
 
 def _cmd_migrate(args: argparse.Namespace) -> int:
-    db_path = Path(args.database)
+    db_path = Path(args.database) if args.database is not None else _default_db()
     if not db_path.is_file():
         raise SystemExit(f"数据库不存在：{db_path}")
     try:
@@ -107,35 +112,56 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _repo(args: argparse.Namespace) -> AuthRepository:
-    db_path = Path(args.database)
+@contextmanager
+def _open_repo(args: argparse.Namespace) -> Iterator[AuthRepository]:
+    if args.database is not None:
+        db_path = Path(args.database)
+        if not db_path.is_file():
+            raise SystemExit(f"数据库不存在：{db_path}")
+        yield AuthRepository(db_path)
+        return
+    db_cfg = load_database_config_state()
+    if db_cfg.error:
+        raise SystemExit(db_cfg.error)
+    if db_cfg.is_postgres:
+        try:
+            backend = DatabaseBackend.from_config(db_cfg)
+            backend.open()
+        except DatabaseError as exc:
+            raise SystemExit(str(exc)) from exc
+        try:
+            yield AuthRepository(StoreHandle.for_postgres(backend))
+        finally:
+            backend.close()
+        return
+    db_path = _default_db()
     if not db_path.is_file():
         raise SystemExit(f"数据库不存在：{db_path}")
-    return AuthRepository(db_path)
+    yield AuthRepository(db_path)
 
 
 def _cmd_create_invite(args: argparse.Namespace) -> int:
-    repo = _repo(args)
-    invite_id, raw = repo.create_invite(
-        label=args.label,
-        expires_in_days=args.expires_in_days,
-    )
+    with _open_repo(args) as repo:
+        invite_id, raw = repo.create_invite(
+            label=args.label,
+            expires_in_days=args.expires_in_days,
+        )
     print(f"邀请码（只显示一次）：{raw}")
     print(f"邀请码 id：{invite_id}")
     return 0
 
 
 def _cmd_list_users(args: argparse.Namespace) -> int:
-    repo = _repo(args)
-    for user in repo.list_users():
-        status = "已禁用" if user.disabled else "正常"
-        print(f"{user.id}\t{user.username}\t{status}\t{user.created_at}")
+    with _open_repo(args) as repo:
+        for user in repo.list_users():
+            status = "已禁用" if user.disabled else "正常"
+            print(f"{user.id}\t{user.username}\t{status}\t{user.created_at}")
     return 0
 
 
 def _cmd_disable_user(args: argparse.Namespace) -> int:
-    repo = _repo(args)
-    user = repo.disable_user(args.username)
+    with _open_repo(args) as repo:
+        user = repo.disable_user(args.username)
     if user is None:
         print("未找到该用户。", file=sys.stderr)
         return 1
@@ -147,8 +173,9 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     if not args.yes:
         print("恢复会覆盖目标数据库；请加 --yes 明确确认。", file=sys.stderr)
         return 1
+    target = Path(args.database) if args.database is not None else _default_db()
     try:
-        restore_backup(Path(args.backup), Path(args.database))
+        restore_backup(Path(args.backup), target)
     except ConversationStorageError as exc:
         print(f"恢复失败：{exc}", file=sys.stderr)
         return 1
@@ -158,7 +185,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="F012 账号与迁移管理")
-    parser.add_argument("--database", default=str(_default_db()))
+    parser.add_argument("--database", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
 
     migrate = sub.add_parser("migrate", help="v6/v7/v8→v9 迁移（自动备份）")

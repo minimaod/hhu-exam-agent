@@ -745,12 +745,14 @@ def material_from_context(
         mat_unavailable = False
         q_unavailable = False
         owner_id = getattr(getattr(service, "_repository", None), "owner_id", None)
-        db_path = getattr(getattr(service, "_repository", None), "db_path", None)
+        store = getattr(getattr(service, "_repository", None), "store", None) or getattr(
+            getattr(service, "_repository", None), "db_path", None
+        )
         mat_repo = None
-        if owner_id and db_path is not None:
+        if owner_id and store is not None:
             from app.materials.repository import MaterialRepository
 
-            mat_repo = MaterialRepository(db_path, owner_id=owner_id)
+            mat_repo = MaterialRepository(store, owner_id=owner_id)
         for item in raw_rag_cits:
             try:
                 cit = RagCitation.model_validate(item)

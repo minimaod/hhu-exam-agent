@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
+from app.db.backend import DatabaseError
+from app.db.runtime import StoreHandle, coerce_store_handle, first_col, wrap_conn
 from app.study_plans.errors import (
     StudyPlanConflictError,
     StudyPlanInvalidError,
@@ -46,33 +48,52 @@ def _to_iso(value: Any) -> str:
 
 
 class StudyPlanRepository:
-    def __init__(self, db_path: Path, *, owner_id: str) -> None:
-        self._db_path = Path(db_path)
+    def __init__(self, db_path: Path | StoreHandle, *, owner_id: str) -> None:
+        self._store = coerce_store_handle(db_path)
+        self._db_path = self._store.db_path
         self._owner_id = owner_id
 
     @property
-    def db_path(self) -> Path:
+    def db_path(self) -> Path | None:
         return self._db_path
+
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
     @property
     def owner_id(self) -> str:
         return self._owner_id
 
     @contextmanager
-    def _open(self) -> Iterator[sqlite3.Connection]:
+    def _open(self, existing: Any | None = None) -> Iterator[Any]:
         try:
-            conn = sqlite3.connect(self._db_path, timeout=5.0)
-        except (sqlite3.Error, OSError) as exc:
+            with self._store.read_conn(existing=existing) as conn:
+                yield wrap_conn(conn)
+        except (
+            StudyPlanConflictError,
+            StudyPlanInvalidError,
+            StudyPlanNotFoundError,
+            StudyPlanStorageError,
+        ):
+            raise
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise StudyPlanStorageError("本地学习数据暂时不可用，请稍后再试。") from exc
-        conn.row_factory = sqlite3.Row
+
+    @contextmanager
+    def _open_write(self, existing: Any | None = None) -> Iterator[Any]:
         try:
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            yield conn
-        except sqlite3.Error as exc:
+            with self._store.write_tx(existing=existing) as conn:
+                yield wrap_conn(conn)
+        except (
+            StudyPlanConflictError,
+            StudyPlanInvalidError,
+            StudyPlanNotFoundError,
+            StudyPlanStorageError,
+        ):
+            raise
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise StudyPlanStorageError("本地学习数据读写失败，请稍后再试。") from exc
-        finally:
-            conn.close()
 
     # ------------------------------------------------------------------
     # 读取
@@ -111,8 +132,9 @@ class StudyPlanRepository:
             return self._hydrate_plan(conn, row)
 
     def get_plan_in_conn(
-        self, conn: sqlite3.Connection, plan_id: str
+        self, conn: Any, plan_id: str
     ) -> StudyPlanView | None:
+        conn = wrap_conn(conn)
         row = conn.execute(
             "SELECT * FROM study_plans WHERE id = ? AND owner_id = ?",
             (plan_id, self._owner_id),
@@ -126,8 +148,9 @@ class StudyPlanRepository:
             return self.get_active_plan_for_course_in_conn(conn, course)
 
     def get_active_plan_for_course_in_conn(
-        self, conn: sqlite3.Connection, course: str
+        self, conn: Any, course: str
     ) -> StudyPlanView | None:
+        conn = wrap_conn(conn)
         row = conn.execute(
             """
             SELECT * FROM study_plans
@@ -157,8 +180,9 @@ class StudyPlanRepository:
         )
 
     def find_plan_by_source_action(
-        self, conn: sqlite3.Connection, action_id: str
+        self, conn: Any, action_id: str
     ) -> StudyPlanView | None:
+        conn = wrap_conn(conn)
         row = conn.execute(
             """
             SELECT * FROM study_plans
@@ -173,8 +197,9 @@ class StudyPlanRepository:
         return self._hydrate_plan(conn, row)
 
     def find_skipped_item_by_action(
-        self, conn: sqlite3.Connection, action_id: str
+        self, conn: Any, action_id: str
     ) -> tuple[StudyPlanView, StudyPlanItemView] | None:
+        conn = wrap_conn(conn)
         row = conn.execute(
             """
             SELECT i.id AS item_id, i.plan_id
@@ -315,7 +340,7 @@ class StudyPlanRepository:
 
     def create_or_replace_in_tx(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         *,
         course: str,
         exam_type: str | None,
@@ -329,6 +354,7 @@ class StudyPlanRepository:
     ) -> tuple[StudyPlanView, str | None]:
         """在同一事务内归档旧活跃计划（如有）并创建新活跃计划，返回 (new_plan, archived_plan_id)。"""
 
+        conn = wrap_conn(conn)
         existing = self.get_active_plan_for_course_in_conn(conn, course)
         current_ver_token = (
             f"{existing.id}:{existing.version}" if existing is not None else "none"
@@ -406,7 +432,7 @@ class StudyPlanRepository:
 
     def update_plan_in_tx(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         *,
         plan_id: str,
         expected_version: int,
@@ -419,6 +445,7 @@ class StudyPlanRepository:
     ) -> StudyPlanView:
         """在事务内更新现有计划（保留已完成/已跳过/进行中单元进度，仅重建未开始剩余项）。"""
 
+        conn = wrap_conn(conn)
         existing = self.get_plan_in_conn(conn, plan_id)
         if existing is None:
             raise StudyPlanNotFoundError("冲刺计划不存在。")
@@ -552,7 +579,7 @@ class StudyPlanRepository:
 
     def skip_item_in_tx(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         *,
         plan_id: str,
         item_id: str,
@@ -562,6 +589,7 @@ class StudyPlanRepository:
     ) -> tuple[StudyPlanView, StudyPlanItemView]:
         """事务内跳过单元，并在全部单元均过关或跳过时自动结束计划。"""
 
+        conn = wrap_conn(conn)
         existing = self.get_plan_in_conn(conn, plan_id)
         if existing is None:
             raise StudyPlanNotFoundError("冲刺计划不存在。")
@@ -595,14 +623,16 @@ class StudyPlanRepository:
             ),
         )
         # 检查是否所有单元均已过关或跳过
-        remaining = conn.execute(
-            """
-            SELECT COUNT(*) FROM study_plan_items
-            WHERE plan_id = ? AND status NOT IN ('passed', 'skipped')
-            """,
-            (plan_id,),
-        ).fetchone()[0]
-        new_plan_status = "completed" if int(remaining) == 0 else existing.status
+        remaining = first_col(
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM study_plan_items
+                WHERE plan_id = ? AND status NOT IN ('passed', 'skipped')
+                """,
+                (plan_id,),
+            ).fetchone()
+        )
+        new_plan_status = "completed" if int(remaining or 0) == 0 else existing.status
         cur = conn.execute(
             """
             UPDATE study_plans
@@ -635,21 +665,16 @@ class StudyPlanRepository:
         attempt_id: str | None = None,
     ) -> tuple[StudyPlanView, StudyPlanItemView]:
         now = _now_iso()
-        with self._open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._open_write() as conn:
             plan = self.get_plan_in_conn(conn, plan_id)
             if plan is None:
-                conn.rollback()
                 raise StudyPlanNotFoundError("冲刺计划不存在。")
             if plan.status == "archived":
-                conn.rollback()
                 raise StudyPlanConflictError("该冲刺计划已归档，无法开始或继续单元。")
             item = next((it for it in plan.items if it.id == item_id), None)
             if item is None:
-                conn.rollback()
                 raise StudyPlanNotFoundError("计划单元不存在。")
             if item.status == "skipped":
-                conn.rollback()
                 raise StudyPlanConflictError("该单元已跳过，无法开始练习。")
             new_status = "in_progress" if item.status == "pending" else item.status
             progress_changed = (new_status != item.status) or (
@@ -693,7 +718,6 @@ class StudyPlanRepository:
                     "UPDATE study_plans SET updated_at = ? WHERE id = ? AND owner_id = ?",
                     (now, plan_id, self._owner_id),
                 )
-            conn.commit()
             updated = self.get_plan_in_conn(conn, plan_id)
             assert updated is not None
             updated_item = next(it for it in updated.items if it.id == item_id)
@@ -747,7 +771,7 @@ class StudyPlanRepository:
             return None
 
         if conn is not None:
-            return _query(conn)
+            return _query(wrap_conn(conn))
         with self._open() as opened:
             return _query(opened)
 
@@ -756,11 +780,11 @@ class StudyPlanRepository:
         exercise_id: str,
         *,
         conversation_id: str | None = None,
-        conn: sqlite3.Connection | None = None,
+        conn: Any | None = None,
     ) -> tuple[StudyPlanView, StudyPlanItemView] | None:
         """定位当前账号活跃计划中绑定到该练习/变式题的单元。"""
 
-        def _query(c: sqlite3.Connection) -> tuple[StudyPlanView, StudyPlanItemView] | None:
+        def _query(c: Any) -> tuple[StudyPlanView, StudyPlanItemView] | None:
             row = c.execute(
                 """
                 SELECT i.plan_id, i.id AS item_id
@@ -786,7 +810,7 @@ class StudyPlanRepository:
             return (plan, item) if item is not None else None
 
         if conn is not None:
-            return _query(conn)
+            return _query(wrap_conn(conn))
         with self._open() as opened:
             return _query(opened)
 
@@ -800,39 +824,37 @@ class StudyPlanRepository:
         content_sha256: str | None = None,
         exercise_id: str | None = None,
         before_iso: str | None = None,
-        conn: sqlite3.Connection | None = None,
+        conn: Any | None = None,
     ) -> tuple[bool, HintLevel]:
         """冻结检查同账号跨会话/跨重建/跨替换计划的答案揭示与提示等级（严格只认 <= before_iso，不反向污染已提交作答）。"""
 
         cutoff = _to_iso(before_iso)
 
-        def _query(c: sqlite3.Connection) -> tuple[bool, HintLevel]:
+        def _query(c: Any) -> tuple[bool, HintLevel]:
             revealed = False
             hint_level: HintLevel = "none"
             # 1. 真题跨会话答案揭示：同时按 question_id 或题面 content_sha256 匹配（防止重建索引换 build_id 洗白旧揭示）
             if question_id or content_sha256:
+                match_clauses: list[str] = []
+                match_params: list[Any] = [self._owner_id, cutoff]
+                if question_id:
+                    match_clauses.append("qs.question_id = ?")
+                    match_params.append(question_id)
+                if content_sha256:
+                    match_clauses.append("qs.content_sha256 = ?")
+                    match_params.append(content_sha256)
                 q_rows = c.execute(
-                    """
+                    f"""
                     SELECT qs.answer_revealed_at, qs.question_id, qs.content_sha256
                     FROM question_selections qs
                     JOIN conversations cv ON cv.id = qs.conversation_id
                     WHERE cv.owner_id = ?
                       AND qs.answer_revealed_at IS NOT NULL
                       AND qs.answer_revealed_at <= ?
-                      AND (
-                          (? IS NOT NULL AND qs.question_id = ?)
-                          OR (? IS NOT NULL AND qs.content_sha256 = ?)
-                      )
+                      AND ({' OR '.join(match_clauses)})
                     LIMIT 1
                     """,
-                    (
-                        self._owner_id,
-                        cutoff,
-                        question_id or None,
-                        question_id or None,
-                        content_sha256 or None,
-                        content_sha256 or None,
-                    ),
+                    tuple(match_params),
                 ).fetchall()
                 if q_rows:
                     revealed = True
@@ -873,7 +895,7 @@ class StudyPlanRepository:
             return revealed, hint_level
 
         if conn is not None:
-            return _query(conn)
+            return _query(wrap_conn(conn))
         with self._open() as opened:
             return _query(opened)
 
@@ -891,8 +913,7 @@ class StudyPlanRepository:
         """幂等记录提示等级；同轮同动作再次记录时只升不降（light -> substantive）。"""
 
         now = _now_iso()
-        with self._open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._open_write() as conn:
             existing = conn.execute(
                 """
                 SELECT id, hint_level FROM study_plan_item_hints
@@ -906,7 +927,6 @@ class StudyPlanRepository:
                         "UPDATE study_plan_item_hints SET hint_level = 'substantive' WHERE id = ?",
                         (str(existing["id"]),),
                     )
-                conn.commit()
                 return
             conn.execute(
                 """
@@ -928,7 +948,6 @@ class StudyPlanRepository:
                     now,
                 ),
             )
-            conn.commit()
 
     def list_item_evidence(
         self, item_id: str, *, limit: int = 20
@@ -1122,9 +1141,8 @@ class StudyPlanRepository:
                 detail=detail,
                 before_iso=before_iso,
             )
-        with self._open() as opened:
-            opened.execute("BEGIN IMMEDIATE")
-            result = self.record_evidence_and_apply_diagnosis_in_tx(
+        with self._open_write() as opened:
+            return self.record_evidence_and_apply_diagnosis_in_tx(
                 opened,
                 plan_id=plan_id,
                 item_id=item_id,
@@ -1147,12 +1165,10 @@ class StudyPlanRepository:
                 detail=detail,
                 before_iso=before_iso,
             )
-            opened.commit()
-            return result
 
     def record_evidence_and_apply_diagnosis_in_tx(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         *,
         plan_id: str,
         item_id: str,
@@ -1177,6 +1193,7 @@ class StudyPlanRepository:
     ) -> tuple[StudyPlanView, StudyPlanItemView, PlanEvidenceView, bool]:
         """事务内全量 DB 核验持久轮次、绑定、学生证据、揭示/提示时序后再落盘与推进。"""
 
+        conn = wrap_conn(conn)
         now = _now_iso()
         plan_row = conn.execute(
             "SELECT * FROM study_plans WHERE id = ? AND owner_id = ?",
@@ -1385,10 +1402,12 @@ class StudyPlanRepository:
                     else:
                         s_ans = str(att_row["student_answer_text"] or "").strip()
                         s_sol = str(att_row["student_solution_text"] or "").strip()
-                        att_imgs = conn.execute(
-                            "SELECT COUNT(*) FROM exercise_attempt_attachments WHERE attempt_id = ?",
-                            (attempt_id,),
-                        ).fetchone()[0]
+                        att_imgs = first_col(
+                            conn.execute(
+                                "SELECT COUNT(*) AS n FROM exercise_attempt_attachments WHERE attempt_id = ?",
+                                (attempt_id,),
+                            ).fetchone()
+                        )
                         if not s_ans and not s_sol and int(att_imgs or 0) == 0:
                             db_verified = False
                             verify_fail_reason = "missing_student_submission"
@@ -1445,9 +1464,7 @@ class StudyPlanRepository:
 
         prior_rows = conn.execute(
             """
-            SELECT question_key, diagnosis, attempt_role,
-                   CASE WHEN source_verified AND json_valid(detail_json)
-                     THEN json_extract(detail_json, '$.gate_reason') END AS gate_reason
+            SELECT question_key, diagnosis, attempt_role, source_verified, detail_json
             FROM study_plan_evidence
             WHERE owner_id = ? AND item_id = ?
             ORDER BY created_at ASC
@@ -1462,9 +1479,25 @@ class StudyPlanRepository:
         else:
             attempt_role = "initial_question"
 
+        def _row_gate_reason(r: Any) -> str | None:
+            if not int(r["source_verified"] or 0):
+                return None
+            raw_detail = r["detail_json"]
+            if not raw_detail:
+                return None
+            try:
+                parsed = json.loads(str(raw_detail))
+            except ValueError:
+                return None
+            if isinstance(parsed, dict):
+                val = parsed.get("gate_reason")
+                return str(val) if val is not None else None
+            return None
+
         prior_mistakes = {
             str(r["question_key"]) for r in prior_rows
-            if r["diagnosis"] in ("concept_confusion", "calculation_error") or r["gate_reason"] == "choice_incorrect"
+            if r["diagnosis"] in ("concept_confusion", "calculation_error")
+            or _row_gate_reason(r) == "choice_incorrect"
         }
         had_prior_issue = bool(int(item_row["verification_required"] or 0)) or bool(prior_mistakes)
         same_question_rows = [r for r in prior_rows if str(r["question_key"]) == question_key]
@@ -1620,14 +1653,16 @@ class StudyPlanRepository:
 
         new_plan_status = plan_status_before
         if plan_status_before == "active" and effective_source_verified:
-            remaining = conn.execute(
-                """
-                SELECT COUNT(*) FROM study_plan_items
-                WHERE plan_id = ? AND status NOT IN ('passed', 'skipped')
-                """,
-                (plan_id,),
-            ).fetchone()[0]
-            if int(remaining) == 0:
+            remaining = first_col(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS n FROM study_plan_items
+                    WHERE plan_id = ? AND status NOT IN ('passed', 'skipped')
+                    """,
+                    (plan_id,),
+                ).fetchone()
+            )
+            if int(remaining or 0) == 0:
                 new_plan_status = "completed"
                 bump_version = True
 
@@ -1671,8 +1706,7 @@ class StudyPlanRepository:
         """绑定换题后的不同真题、讲义题或生成变式到当前单元。"""
 
         now = _now_iso()
-        with self._open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._open_write() as conn:
             plan_row = conn.execute(
                 "SELECT status FROM study_plans WHERE id = ? AND owner_id = ?",
                 (plan_id, self._owner_id),
@@ -1754,7 +1788,6 @@ class StudyPlanRepository:
                     "UPDATE study_plans SET updated_at = ? WHERE id = ? AND owner_id = ?",
                     (now, plan_id, self._owner_id),
                 )
-            conn.commit()
             updated = self.get_plan_in_conn(conn, plan_id)
             assert updated is not None
             updated_item = next(it for it in updated.items if it.id == item_id)

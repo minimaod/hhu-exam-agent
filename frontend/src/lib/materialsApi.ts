@@ -72,7 +72,31 @@ export type GuideSummary = {
   status: GuideStatus;
   error_code: string | null;
   error_message: string | null;
+  job_id?: string | null;
+  job_status?: MaterialJobStatus | null;
   created_at: string;
+  updated_at: string;
+};
+
+export type MaterialJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+export type MaterialJobView = {
+  id: string;
+  material_id: string;
+  artifact_id: string | null;
+  job_type: "artifact_generate" | "pdf_ocr";
+  status: MaterialJobStatus;
+  attempt_count: number;
+  max_attempts: number;
+  reused: boolean;
+  progress: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+  error_code: string | null;
+  error_message: string | null;
+  cancel_requested: boolean;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
   updated_at: string;
 };
 
@@ -91,6 +115,8 @@ export type ReviewGuideView = {
   items: GuideItemView[];
   error_code: string | null;
   error_message: string | null;
+  job_id?: string | null;
+  job_status?: MaterialJobStatus | null;
   created_at: string;
   updated_at: string;
 };
@@ -245,6 +271,8 @@ export type ArtifactSummary = {
   question_count: number;
   error_code: string | null;
   error_message: string | null;
+  job_id?: string | null;
+  job_status?: MaterialJobStatus | null;
   created_at: string;
   updated_at: string;
 };
@@ -302,6 +330,8 @@ export type ArtifactDetailView = {
   kc_notes?: Record<string, string>;
   error_code: string | null;
   error_message: string | null;
+  job_id?: string | null;
+  job_status?: MaterialJobStatus | null;
   created_at: string;
   updated_at: string;
 };
@@ -430,7 +460,55 @@ export type MaterialOcrResult = {
   skipped_pages: number[];
   failures: Array<{ page_no: number; message: string }>;
   readability: ReadabilityOverview | null;
+  job_id?: string | null;
+  job_status?: MaterialJobStatus | null;
 };
+
+export async function getMaterialJob(jobId: string): Promise<MaterialJobView> {
+  const res = await apiFetch(`/api/materials/jobs/${encodeURIComponent(jobId)}`);
+  return expectJson<MaterialJobView>(res, "无法读取资料后台任务状态。");
+}
+
+export async function listMaterialJobs(materialId: string): Promise<MaterialJobView[]> {
+  const res = await apiFetch(`/api/materials/pdfs/${encodeURIComponent(materialId)}/jobs`);
+  const data = await expectJson<{ items?: MaterialJobView[] }>(res, "无法读取资料后台任务列表。");
+  return Array.isArray(data.items) ? data.items : [];
+}
+
+export async function cancelMaterialJob(jobId: string): Promise<MaterialJobView> {
+  const res = await apiFetch(`/api/materials/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+  });
+  return expectJson<MaterialJobView>(res, "取消资料任务失败。");
+}
+
+export async function waitForMaterialJob(
+  jobId: string,
+  options?: {
+    pollIntervalMs?: number;
+    maxWaitMs?: number;
+    onUpdate?: (job: MaterialJobView) => void;
+    shouldStop?: () => boolean;
+  },
+): Promise<MaterialJobView> {
+  const pollMs = Math.max(50, options?.pollIntervalMs ?? 1200);
+  const maxWaitMs = options?.maxWaitMs ?? 15 * 60 * 1000;
+  const deadline = Date.now() + maxWaitMs;
+  while (true) {
+    if (options?.shouldStop?.()) {
+      throw new MaterialsApiError("已离开当前资料视图，后台任务继续运行。", 0);
+    }
+    const job = await getMaterialJob(jobId);
+    options?.onUpdate?.(job);
+    if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
+      return job;
+    }
+    if (Date.now() >= deadline) {
+      throw new MaterialsApiError("后台处理时间较长，请稍后刷新查看最新进度。", 504);
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
 
 export async function recognizeMaterialPages(
   materialId: string,
@@ -448,7 +526,30 @@ export async function recognizeMaterialPages(
       body: JSON.stringify({ pages }),
     },
   );
-  return expectJson<MaterialOcrResult>(res, "扫描页识别失败。");
+  const initial = await expectJson<MaterialOcrResult>(res, "扫描页识别失败。");
+  if (
+    initial.job_id &&
+    (initial.job_status === "queued" || initial.job_status === "running")
+  ) {
+    const finalJob = await waitForMaterialJob(initial.job_id);
+    if (finalJob.status === "cancelled") {
+      throw new MaterialsApiError("扫描页识别任务已取消。", 409);
+    }
+    if (finalJob.status === "failed") {
+      throw new MaterialsApiError(
+        finalJob.error_message || "扫描页识别失败，请稍后重试。",
+        500,
+      );
+    }
+    if (finalJob.result && typeof finalJob.result === "object") {
+      return {
+        ...(finalJob.result as unknown as MaterialOcrResult),
+        job_id: finalJob.id,
+        job_status: finalJob.status,
+      };
+    }
+  }
+  return initial;
 }
 
 export async function checkMaterialReadability(
@@ -785,10 +886,43 @@ export async function generateConversationMaterialArtifact(
       }),
     },
   );
-  return expectJson<ConversationMaterialGenerateResponse>(
+  const initial = await expectJson<ConversationMaterialGenerateResponse>(
     res,
     "生成复习成果失败。",
   );
+  if (
+    initial.artifact.job_id &&
+    (initial.artifact.job_status === "queued" || initial.artifact.job_status === "running")
+  ) {
+    const finalJob = await waitForMaterialJob(initial.artifact.job_id);
+    if (finalJob.status === "cancelled") {
+      throw new MaterialsApiError("资料生成任务已取消，已完成批次已保存。", 409);
+    }
+    if (finalJob.status === "failed") {
+      throw new MaterialsApiError(
+        finalJob.error_message || "生成复习成果失败，请稍后重试。",
+        500,
+      );
+    }
+    if (finalJob.artifact_id) {
+      const artifact = await getArtifact(finalJob.artifact_id);
+      return {
+        artifact: { ...artifact, job_id: finalJob.id, job_status: finalJob.status },
+        turn_request_id: initial.turn_request_id,
+      };
+    }
+    if (finalJob.result && typeof finalJob.result === "object") {
+      return {
+        artifact: {
+          ...(finalJob.result as unknown as ArtifactDetailView),
+          job_id: finalJob.id,
+          job_status: finalJob.status,
+        },
+        turn_request_id: initial.turn_request_id,
+      };
+    }
+  }
+  return initial;
 }
 
 export async function getConversationDeleteImpact(
@@ -819,6 +953,8 @@ export type MaterialProgressItem = {
   ocr_done: number;
   ocr_total: number;
   ocr_failed_pages: number[];
+  job_id?: string | null;
+  cancel_requested?: boolean;
   updated_at: string;
 };
 

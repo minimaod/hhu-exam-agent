@@ -138,19 +138,85 @@ class _AttemptPlan:
 class ConversationStoreState:
     """启动时固定的数据库状态；存储不可用不阻止应用启动。
 
-    这里只保留数据库路径，不把全库仓库交给 HTTP/Agent；请求依赖会按当前
+    这里只保留存储句柄/路径，不把全库仓库交给 HTTP/Agent；请求依赖会按当前
     用户构造 scoped 仓库。
     """
 
     db_path: Path | None
     error: str | None
+    store: Any | None = None
+    backend: Any | None = None
 
-def build_store_state() -> ConversationStoreState:
-    """启动时调用：初始化数据库、恢复遗留轮次、清理过期待提交附件。
+    @property
+    def effective_store(self) -> Any | None:
+        from app.db.runtime import StoreHandle
 
-    旧库不会被自动升级：没有迁移管理员时返回错误，学习/认证接口 503，
-    健康检查与试卷目录仍可用。
+        if self.store is not None:
+            return self.store
+        if self.db_path is not None:
+            return StoreHandle.for_sqlite(self.db_path)
+        return None
+
+    @property
+    def dialect(self) -> str:
+        eff = self.effective_store
+        if eff is None:
+            return "unknown"
+        return str(getattr(eff, "dialect", "sqlite"))
+
+    def close(self) -> None:
+        if self.backend is not None:
+            try:
+                self.backend.close()
+            except Exception:
+                logger.warning("关闭 PostgreSQL 连接池失败。", exc_info=True)
+
+
+def build_store_state(db_config: Any | None = None) -> ConversationStoreState:
+    """启动时调用：按显式配置初始化 SQLite 或 PostgreSQL 学习库并清理过期待提交附件。
+
+    当 HHU_DATABASE_URL 非空或数据库配置出错时，绝不静默回退到 SQLite；
+    学习/认证接口返回 503，健康检查与试卷目录仍可用。
     """
+
+    from app.config import load_database_config_state
+    from app.db.backend import DatabaseBackend, DatabaseError
+    from app.db.runtime import StoreHandle
+
+    cfg = db_config if db_config is not None else load_database_config_state()
+    if cfg.error is not None:
+        logger.warning("学习库数据库配置无效：%s", cfg.error)
+        return ConversationStoreState(db_path=None, error=cfg.error, store=None, backend=None)
+
+    if cfg.is_postgres:
+        backend: DatabaseBackend | None = None
+        try:
+            backend = DatabaseBackend.from_config(cfg)
+            backend.open()
+            store = StoreHandle.for_postgres(backend)
+            repository = ConversationRepository.for_maintenance(store)
+            repository.initialize()
+        except (ConversationStorageError, DatabaseError, OSError, ValueError) as exc:
+            if backend is not None:
+                try:
+                    backend.close()
+                except Exception:
+                    pass
+            logger.warning("PostgreSQL 学习数据库不可用：%s", exc)
+            return ConversationStoreState(db_path=None, error=str(exc), store=None, backend=None)
+
+        try:
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(seconds=PENDING_TTL_SECONDS)
+            ).isoformat()
+            for stored_name in repository.cleanup_pending_attachments(cutoff):
+                delete_attachment(images.ATTACHMENTS_ROOT, stored_name)
+        except Exception:
+            logger.warning("清理过期待提交附件失败，不影响应用启动。", exc_info=True)
+
+        return ConversationStoreState(
+            db_path=None, error=None, store=store, backend=backend
+        )
 
     raw_path = os.environ.get("HHU_STUDY_DB")
     db_path = (
@@ -158,12 +224,13 @@ def build_store_state() -> ConversationStoreState:
         if raw_path
         else conversation_repository.DEFAULT_DB_PATH
     )
-    repository = ConversationRepository.for_maintenance(db_path)
+    store = StoreHandle.for_sqlite(db_path)
+    repository = ConversationRepository.for_maintenance(store)
     try:
         repository.initialize()
     except ConversationStorageError as exc:
         logger.warning("本地学习数据库不可用：%s", exc)
-        return ConversationStoreState(db_path=db_path, error=str(exc))
+        return ConversationStoreState(db_path=db_path, error=str(exc), store=None, backend=None)
 
     try:
         cutoff = (
@@ -174,7 +241,7 @@ def build_store_state() -> ConversationStoreState:
     except Exception:
         logger.warning("清理过期待提交附件失败，不影响应用启动。", exc_info=True)
 
-    return ConversationStoreState(db_path=db_path, error=None)
+    return ConversationStoreState(db_path=db_path, error=None, store=store, backend=None)
 
 @dataclass(frozen=True)
 class ReplayTurn:

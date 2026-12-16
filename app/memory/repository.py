@@ -14,9 +14,11 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from app.conversations.errors import ConversationStorageError
+from app.db.backend import DatabaseError
+from app.db.runtime import StoreHandle, coerce_store_handle
 from app.papers.courses import normalize_course
 
 _STORAGE_MESSAGE = "本地学习数据暂时不可用，请稍后再试。"
@@ -28,56 +30,62 @@ Correction = tuple[str | None, str | None, str | None]
 
 
 class MemoryRepository:
-    def __init__(self, db_path: Path, owner_id: str) -> None:
+    def __init__(self, db_path: Path | StoreHandle, owner_id: str) -> None:
         if not owner_id:
             raise ConversationStorageError("缺少用户身份，不能访问学习记忆。")
-        self._db_path = Path(db_path)
+        self._store = coerce_store_handle(db_path)
+        self._db_path = self._store.db_path
         self._owner_id = owner_id
 
     @property
-    def db_path(self) -> Path:
+    def db_path(self) -> Path | None:
         return self._db_path
+
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
     @property
     def owner_id(self) -> str:
         return self._owner_id
 
     @contextmanager
-    def _open(self) -> Iterator[sqlite3.Connection]:
-        # 读取不存在的数据库文件时不能“顺手建一个空库”：那会把“还没初始化”
+    def _open_read(self, existing: Any | None = None) -> Iterator[Any]:
+        # 读取不存在的 SQLite 文件时不能“顺手建一个空库”：那会把“还没初始化”
         # 伪装成“没有学习记录”，学生就分不清是空还是坏了。
-        if not self._db_path.is_file():
-            raise ConversationStorageError(_STORAGE_MESSAGE)
         try:
-            connection = sqlite3.connect(self._db_path, timeout=5.0)
-        except (sqlite3.Error, OSError) as exc:
+            with self._store.read_conn(existing=existing, require_sqlite_file=True) as connection:
+                yield connection
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise ConversationStorageError(_STORAGE_MESSAGE) from exc
-        connection.row_factory = sqlite3.Row
-        try:
-            connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("PRAGMA busy_timeout = 5000")
-            yield connection
-        except sqlite3.Error as exc:
-            raise ConversationStorageError(_STORAGE_MESSAGE) from exc
-        finally:
-            connection.close()
 
     @contextmanager
-    def read(self) -> Iterator[sqlite3.Connection]:
+    def _open_write(self, existing: Any | None = None) -> Iterator[Any]:
+        try:
+            with self._store.write_tx(existing=existing, require_sqlite_file=True) as connection:
+                yield connection
+        except ConversationStorageError:
+            raise
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
+            raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+
+    @contextmanager
+    def read(self) -> Iterator[Any]:
         """供上层投影证据用的只读连接。"""
 
-        with self._open() as connection:
+        with self._open_read() as connection:
             yield connection
 
     # ------------------------------------------------------------------
     # 读
     # ------------------------------------------------------------------
 
-    def corrections(self) -> dict[str, Correction]:
-        with self._open() as connection:
+    def corrections(self, *, conn: Any | None = None) -> dict[str, Correction]:
+        p = self._store.placeholder
+        with self._open_read(existing=conn) as connection:
             rows = connection.execute(
                 "SELECT entry_key, course, knowledge_point, note "
-                "FROM memory_corrections WHERE owner_id = ?",
+                f"FROM memory_corrections WHERE owner_id = {p}",
                 (self._owner_id,),
             ).fetchall()
         return {
@@ -89,19 +97,21 @@ class MemoryRepository:
             for row in rows
         }
 
-    def exclusions(self) -> set[str]:
-        with self._open() as connection:
+    def exclusions(self, *, conn: Any | None = None) -> set[str]:
+        p = self._store.placeholder
+        with self._open_read(existing=conn) as connection:
             rows = connection.execute(
-                "SELECT entry_key FROM memory_exclusions WHERE owner_id = ?",
+                f"SELECT entry_key FROM memory_exclusions WHERE owner_id = {p}",
                 (self._owner_id,),
             ).fetchall()
         return {str(row["entry_key"]) for row in rows}
 
     def is_excluded(self, entry_key: str) -> bool:
-        with self._open() as connection:
+        p = self._store.placeholder
+        with self._open_read() as connection:
             row = connection.execute(
                 "SELECT 1 FROM memory_exclusions "
-                "WHERE owner_id = ? AND entry_key = ?",
+                f"WHERE owner_id = {p} AND entry_key = {p}",
                 (self._owner_id, entry_key),
             ).fetchone()
         return row is not None
@@ -129,10 +139,11 @@ class MemoryRepository:
         }.get(kind, (None, None, None))
         if table is None:
             return False
-        with self._open() as connection:
+        p = self._store.placeholder
+        with self._open_read() as connection:
             row = connection.execute(
                 f"SELECT 1 FROM {table} {join} "
-                f"WHERE {table}.{column} = ? AND c.owner_id = ?",
+                f"WHERE {table}.{column} = {p} AND c.owner_id = {p}",
                 (source_id, self._owner_id),
             ).fetchone()
         return row is not None
@@ -148,17 +159,18 @@ class MemoryRepository:
         course: object = UNSET,
         knowledge_point: object = UNSET,
         note: object = UNSET,
-        checkpoint: Callable[[sqlite3.Connection], None] | None = None,
+        checkpoint: Callable[[Any], None] | None = None,
     ) -> Correction:
         now = datetime.now(timezone.utc).isoformat()
         if course is not UNSET and course is not None and str(course) != "":
             # 写入和读取使用同一套课程归一；否则存 “Python”、查规范名会查不到。
             # 空串保留为“改为待确认”的哨兵，不能被归一成 None 而丢掉意图。
             course = normalize_course(str(course)) or str(course)
-        with self._open() as connection:
+        p = self._store.placeholder
+        with self._open_write() as connection:
             row = connection.execute(
                 "SELECT course, knowledge_point, note FROM memory_corrections "
-                "WHERE owner_id = ? AND entry_key = ?",
+                f"WHERE owner_id = {p} AND entry_key = {p}",
                 (self._owner_id, entry_key),
             ).fetchone()
             current: Correction = (
@@ -176,7 +188,7 @@ class MemoryRepository:
             connection.execute(
                 "INSERT INTO memory_corrections "
                 "(owner_id, entry_key, course, knowledge_point, note, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}) "
                 "ON CONFLICT(owner_id, entry_key) DO UPDATE SET "
                 "course = excluded.course, "
                 "knowledge_point = excluded.knowledge_point, "
@@ -187,7 +199,6 @@ class MemoryRepository:
             if checkpoint is not None:
                 # 与记忆写入同一连接/事务：检查点失败时整笔回滚。
                 checkpoint(connection)
-            connection.commit()
         return merged
 
     def add_exclusion(
@@ -195,18 +206,18 @@ class MemoryRepository:
         entry_key: str,
         reason: str | None = None,
         *,
-        checkpoint: Callable[[sqlite3.Connection], None] | None = None,
+        checkpoint: Callable[[Any], None] | None = None,
     ) -> bool:
         """写入持续排除；返回 True 表示本次新写入，False 表示之前已排除。"""
 
         now = datetime.now(timezone.utc).isoformat()
-        with self._open() as connection:
+        p = self._store.placeholder
+        with self._open_write() as connection:
             cursor = connection.execute(
                 "INSERT INTO memory_exclusions (owner_id, entry_key, reason, created_at) "
-                "VALUES (?, ?, ?, ?) ON CONFLICT(owner_id, entry_key) DO NOTHING",
+                f"VALUES ({p}, {p}, {p}, {p}) ON CONFLICT(owner_id, entry_key) DO NOTHING",
                 (self._owner_id, entry_key, reason, now),
             )
             if checkpoint is not None:
                 checkpoint(connection)
-            connection.commit()
             return cursor.rowcount > 0

@@ -34,6 +34,7 @@ import TurnComposer, { type PdfUploadStatus, type PendingFile } from "./TurnComp
 import UsageNotice from "./UsageNotice";
 import {
   attachConversationMaterial,
+  cancelMaterialJob,
   checkMaterialReadability,
   deleteConversation,
   detachConversationMaterial,
@@ -41,6 +42,7 @@ import {
   getArtifact,
   getConversationDeleteImpact,
   getConversationMaterialProgress,
+  getMaterialJob,
   looksLikeExam,
   MaterialsApiError,
   MAX_OCR_PAGES_PER_REQUEST,
@@ -320,6 +322,8 @@ export default function ConversationWorkspace({
   const [materialTurnByConv, setMaterialTurnByConv] = useState<Record<string, string>>({});
   const [stoppingMaterialRequestId, setStoppingMaterialRequestId] = useState<string | null>(null);
   const [optimisticProgressByConv, setOptimisticProgressByConv] = useState<Record<string, MaterialProgressItem[]>>({});
+  const [cancellingJobIds, setCancellingJobIds] = useState<Record<string, boolean>>({});
+  const trackedJobsByConvRef = useRef<Map<string, Set<string>>>(new Map());
   const progressPollStopRef = useRef<Map<string, () => void>>(new Map());
   const optimisticTasksRef = useRef<Map<string, Set<string>>>(new Map());
   const chatAbortByConvRef = useRef<Map<string, AbortController>>(new Map());
@@ -2330,6 +2334,32 @@ export default function ConversationWorkspace({
       try {
         const res = await getConversationMaterialProgress(conversationId);
         const { items, chat_turn_request_id: requestId } = res;
+        const activeJobIds = new Set(
+          items
+            .map((entry) => entry.job_id)
+            .filter((jid): jid is string => typeof jid === "string" && jid.length > 0),
+        );
+        const trackedSet = trackedJobsByConvRef.current.get(conversationId) ?? new Set<string>();
+        const finishedJobIds: string[] = [];
+        for (const jid of trackedSet) {
+          if (!activeJobIds.has(jid)) {
+            finishedJobIds.push(jid);
+          }
+        }
+        for (const jid of activeJobIds) {
+          trackedSet.add(jid);
+        }
+        if (trackedSet.size > 0) {
+          trackedJobsByConvRef.current.set(conversationId, trackedSet);
+        }
+        for (const jid of finishedJobIds) {
+          trackedSet.delete(jid);
+          removeOptimisticProgress(conversationId, jid);
+        }
+        if (trackedSet.size === 0) {
+          trackedJobsByConvRef.current.delete(conversationId);
+        }
+
         setMaterialTurnByConv((prev) => {
           if (requestId) {
             return prev[conversationId] === requestId ? prev : { ...prev, [conversationId]: requestId };
@@ -2348,12 +2378,77 @@ export default function ConversationWorkspace({
           }
           return { ...prev, [conversationId]: items };
         });
+
+        if (finishedJobIds.length > 0) {
+          setCancellingJobIds((prev) => {
+            const next = { ...prev };
+            for (const jid of finishedJobIds) {
+              delete next[jid];
+            }
+            return next;
+          });
+          let shouldReload = false;
+          for (const jid of finishedJobIds) {
+            try {
+              const job = await getMaterialJob(jid);
+              if (currentIdRef.current === conversationId) {
+                if (job.status === "failed") {
+                  setErrorNotice(job.error_message || "资料生成失败，请稍后重试。");
+                  shouldReload = true;
+                } else if (job.status === "cancelled") {
+                  setNotice("资料生成任务已取消，已完成批次已保存。");
+                  shouldReload = true;
+                } else if (job.status === "completed") {
+                  shouldReload = true;
+                }
+              }
+            } catch {
+              shouldReload = true;
+            }
+          }
+          if (shouldReload && currentIdRef.current === conversationId) {
+            void loadDetail(conversationId, { preserveOnError: true });
+            void refreshList();
+            void refreshUsage();
+          }
+        }
+
         return { ok: true, active: items.length > 0 || requestId !== null };
       } catch {
         return { ok: false };
       }
     },
-    [],
+    [loadDetail, refreshList, refreshUsage, removeOptimisticProgress],
+  );
+
+  const handleCancelMaterialJob = useCallback(
+    async (conversationId: string, jobId: string) => {
+      setCancellingJobIds((prev) => ({ ...prev, [jobId]: true }));
+      try {
+        const res = await cancelMaterialJob(jobId);
+        if (res.status === "cancelled") {
+          const tracked = trackedJobsByConvRef.current.get(conversationId);
+          tracked?.delete(jobId);
+          removeOptimisticProgress(conversationId, jobId);
+          setNotice("资料生成任务已取消，已完成批次已保存。");
+          await syncConversationProgress(conversationId);
+          if (currentIdRef.current === conversationId) {
+            void loadDetail(conversationId, { preserveOnError: true });
+          }
+        } else {
+          setNotice("已提交取消请求，等待当前阶段安全停止…");
+          void syncConversationProgress(conversationId);
+        }
+      } catch (error) {
+        setCancellingJobIds((prev) => {
+          const next = { ...prev };
+          delete next[jobId];
+          return next;
+        });
+        setErrorNotice(toMessage(error));
+      }
+    },
+    [loadDetail, removeOptimisticProgress, syncConversationProgress],
   );
 
   const finishProgressTask = useCallback(
@@ -3207,8 +3302,9 @@ export default function ConversationWorkspace({
     if (!currentId) return;
     const action = pendingActions.find(({ id }) => id === actionId);
     const movement = readerMovementRef.current;
+    let confirmed: Awaited<ReturnType<typeof confirmPendingAction>>;
     try {
-      await confirmPendingAction(currentId, actionId, overrides, actionId);
+      confirmed = await confirmPendingAction(currentId, actionId, overrides, actionId);
     } catch (error) {
       if (!(error instanceof ConversationsApiError) || error.status !== 409) throw error;
       const updated = await loadDetail(currentId, { preserveOnError: true });
@@ -3216,6 +3312,52 @@ export default function ConversationWorkspace({
       if (updated?.pending_actions?.some((action) => action.id === actionId &&
         action.status === "expired" && action.action_type.startsWith("study_plan_"))) return;
       throw new Error(error.message || "确认未完成。请查看卡片状态，如资料缺页可调整缺页处理方式后重试。");
+    }
+    const confirmedResult = confirmed?.action?.result ?? null;
+    const queuedJobId =
+      action?.action_type === "material_generate" &&
+      confirmedResult &&
+      typeof confirmedResult.job_id === "string" &&
+      confirmedResult.job_id.length > 0 &&
+      (confirmedResult.queued === true ||
+        confirmedResult.job_status === "queued" ||
+        confirmedResult.job_status === "running")
+        ? confirmedResult.job_id
+        : null;
+    if (queuedJobId) {
+      const tracked = trackedJobsByConvRef.current.get(currentId) ?? new Set<string>();
+      tracked.add(queuedJobId);
+      trackedJobsByConvRef.current.set(currentId, tracked);
+      const rawOutputs = Array.isArray(confirmedResult?.outputs)
+        ? (confirmedResult.outputs as OutputKind[])
+        : (["notes"] as OutputKind[]);
+      const matId =
+        typeof confirmedResult?.material_id === "string"
+          ? confirmedResult.material_id
+          : String(action?.target_ref ?? "");
+      const meta = resolveMaterialMeta(matId);
+      addOptimisticProgress(currentId, {
+        task_id: queuedJobId,
+        job_id: queuedJobId,
+        conversation_id: currentId,
+        material_id: matId,
+        material_name:
+          typeof confirmedResult?.title === "string" && confirmedResult.title
+            ? confirmedResult.title
+            : meta.name,
+        kind: "generate",
+        start_page: Number(confirmedResult?.start_page ?? 1),
+        end_page: Number(confirmedResult?.end_page ?? 1),
+        outputs: rawOutputs,
+        stage: "queued",
+        stage_label: "等待后台队列处理…",
+        ocr_done: 0,
+        ocr_total: 0,
+        ocr_failed_pages: [],
+        updated_at: new Date().toISOString(),
+      });
+      stopProgressPolling(currentId);
+      startProgressPolling(currentId, { reloadOnEmpty: true, initialActive: true });
     }
     await loadDetail(currentId, { preserveOnError: true });
     await loadStudyPlans();
@@ -3970,9 +4112,9 @@ export default function ConversationWorkspace({
                             key={item.task_id}
                             data-testid="material-progress-banner"
                             role="status"
-                            className="workspace-notice"
+                            className="workspace-notice flex flex-wrap items-center justify-between gap-2"
                           >
-                            <div className="min-w-0 space-y-0.5 text-xs">
+                            <div className="min-w-0 flex-1 space-y-0.5 text-xs">
                               <p className="font-medium text-slate-800">
                                 {item.material_name} · {pageLabel}
                                 {outputNames.length > 0 ? ` · ${outputNames.join("、")}` : ""}
@@ -3993,6 +4135,16 @@ export default function ConversationWorkspace({
                                   : ""}
                               </p>
                             </div>
+                            {item.job_id && currentId && (
+                              <button
+                                type="button"
+                                className="quiet-button shrink-0"
+                                disabled={Boolean(cancellingJobIds[item.job_id] || item.cancel_requested)}
+                                onClick={() => void handleCancelMaterialJob(currentId, item.job_id!)}
+                              >
+                                {cancellingJobIds[item.job_id] || item.cancel_requested ? "正在取消…" : "取消任务"}
+                              </button>
+                            )}
                           </div>
                         );
                       })}

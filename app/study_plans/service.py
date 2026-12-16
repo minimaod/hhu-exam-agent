@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.conversations.pending_actions import PendingActionService, PendingActionView
+from app.db.runtime import StoreHandle, coerce_store_handle
 from app.materials.repository import MaterialRepository
 from app.memory.service import LearningMemoryService
 from app.papers.courses import normalize_course
@@ -164,19 +165,24 @@ def _proposal_to_card_payload(
 class StudyPlanService:
     def __init__(
         self,
-        db_path: Path,
+        db_path: Path | StoreHandle,
         *,
         owner_id: str,
         question_runtime: QuestionRuntime,
         papers: Any | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self._db_path = Path(db_path)
+        self._store = coerce_store_handle(db_path)
+        self._db_path = self._store.db_path
         self._owner_id = owner_id
-        self._repo = StudyPlanRepository(self._db_path, owner_id=owner_id)
+        self._repo = StudyPlanRepository(self._store, owner_id=owner_id)
         self._questions = question_runtime
         self._papers = papers
         self._clock = clock
+
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
     @property
     def repository(self) -> StudyPlanRepository:
@@ -195,7 +201,7 @@ class StudyPlanService:
     def _memory_summary_safe(self, course: str) -> Any | None:
         try:
             mem_svc = LearningMemoryService(
-                self._db_path,
+                self._store,
                 owner_id=self._owner_id,
                 papers=self._papers,
                 clock=self._clock,
@@ -209,7 +215,7 @@ class StudyPlanService:
         """仅读取已授权且明确关联到当前会话的个人讲义标题（绝不读取讲义原文）作为降级单元候选。"""
 
         try:
-            mat_repo = MaterialRepository(self._db_path, owner_id=self._owner_id)
+            mat_repo = MaterialRepository(self._store, owner_id=self._owner_id)
             linked = mat_repo.list_conversation_materials(conversation_id)
         except Exception:
             return []
@@ -346,7 +352,7 @@ class StudyPlanService:
             must_cover=must_cover,
         )
         action_type = "study_plan_update" if target_plan is not None else "study_plan_create"
-        pa_svc = PendingActionService(self._db_path)
+        pa_svc = PendingActionService(self._store)
         action = pa_svc.create(
             owner_id=self._owner_id,
             conversation_id=conversation_id,
@@ -393,7 +399,7 @@ class StudyPlanService:
             if remaining_after == 0
             else f"跳过后仍有 {remaining_after} 个待完成单元。"
         )
-        pa_svc = PendingActionService(self._db_path)
+        pa_svc = PendingActionService(self._store)
         return pa_svc.create(
             owner_id=self._owner_id,
             conversation_id=conversation_id,
@@ -1226,7 +1232,7 @@ class StudyPlanService:
         source_kind: SourceKind = "generated_variant"
         verification_material: dict[str, Any] | None = None
         try:
-            mat_repo = MaterialRepository(self._db_path, owner_id=self._owner_id)
+            mat_repo = MaterialRepository(self._store, owner_id=self._owner_id)
             mat_svc = conversation_service._material_service_instance()
             if mat_svc is None:
                 from app.config import MaterialConfigState

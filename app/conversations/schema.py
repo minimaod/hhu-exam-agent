@@ -3861,6 +3861,19 @@ def _is_compatible_v14_family(
         primary_keys = _V18_PRIMARY_KEYS
         foreign_keys = _V18_FOREIGN_KEYS
         required_checks = _V18_REQUIRED_CHECKS
+        # R010 B：允许运行态持久资料队列辅助表及其索引与 v18 共存，其他未知对象仍严格拒绝。
+        aux_objects = {
+            "material_jobs": "table",
+            "material_jobs_active_dedupe": "index",
+            "material_jobs_claimable": "index",
+            "material_jobs_owner_material": "index",
+            "material_jobs_artifact": "index",
+        }
+        objects = {
+            name: obj_type
+            for name, obj_type in objects.items()
+            if aux_objects.get(name) != obj_type
+        }
     elif study_plans:
         columns = _V17_COLUMNS
         indexes = _V17_INDEXES

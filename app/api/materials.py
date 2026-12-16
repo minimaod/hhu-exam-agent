@@ -14,7 +14,19 @@ from app.auth.dependencies import require_user
 from app.auth.models import User
 from app.config import MaterialConfigState
 from app.conversations.service import ConversationStoreState
-from app.materials.errors import MaterialCoverageRequiredError, MaterialInvalidError, MaterialStorageError, MaterialTooLargeError
+from app.materials.errors import (
+    MaterialCoverageRequiredError,
+    MaterialInvalidError,
+    MaterialNotFoundError,
+    MaterialStorageError,
+    MaterialTooLargeError,
+)
+from app.materials.job_queue import (
+    MaterialJobQueue,
+    MaterialJobRecord,
+    build_artifact_dedupe_key,
+    build_ocr_dedupe_key,
+)
 from app.materials.exam_solver import ExamSolver
 from app.materials.exampass_llm import DeepSeekExamPassGenerator
 from app.materials.llm import DeepSeekGuideGenerator
@@ -29,6 +41,8 @@ from app.materials.models import (
     GraphNoteView,
     ImportSampleArtifactRequest,
     MaterialDetailResponse,
+    MaterialJobListResponse,
+    MaterialJobView,
     MaterialLibraryResponse,
     MaterialListResponse,
     MaterialOcrRequest,
@@ -56,7 +70,8 @@ router = APIRouter(prefix="/materials", tags=["materials"])
 
 def _material_service(request: Request, user: User) -> MaterialService:
     store: ConversationStoreState = request.app.state.conversation_store
-    if store.db_path is None or store.error is not None:
+    effective = store.effective_store
+    if effective is None or store.error is not None:
         raise MaterialStorageError("本地学习数据暂时不可用，请稍后再试。")
     config: MaterialConfigState = getattr(
         request.app.state, "material_config", MaterialConfigState()
@@ -116,7 +131,7 @@ def _material_service(request: Request, user: User) -> MaterialService:
         active = settings or _resolve_context().settings
         return ExamSolver(active, http_client=http_client)
 
-    repo = MaterialRepository(store.db_path, owner_id=user.id)
+    repo = MaterialRepository(effective, owner_id=user.id)
     return MaterialService(
         repo,
         config=config,
@@ -208,6 +223,41 @@ async def check_material_readability(
     )
 
 
+def _job_queue(request: Request) -> MaterialJobQueue:
+    store: ConversationStoreState = request.app.state.conversation_store
+    effective = store.effective_store
+    if effective is None or store.error is not None:
+        raise MaterialStorageError("本地学习数据暂时不可用，请稍后再试。")
+    return MaterialJobQueue(effective)
+
+
+def _use_worker_queue(request: Request) -> bool:
+    cfg = getattr(request.app.state, "material_worker_config", None)
+    return bool(cfg is not None and getattr(cfg, "use_queue", False))
+
+
+def _job_to_view(job: MaterialJobRecord, *, reused: bool = False) -> MaterialJobView:
+    return MaterialJobView(
+        id=job.id,
+        material_id=job.material_id,
+        artifact_id=job.artifact_id,
+        job_type=job.job_type,
+        status=job.status,
+        attempt_count=job.attempt_count,
+        max_attempts=job.max_attempts,
+        reused=reused,
+        progress=job.progress,
+        result=job.result,
+        error_code=job.error_code,
+        error_message=job.error_message,
+        cancel_requested=job.cancel_requested_at is not None,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        updated_at=job.updated_at,
+    )
+
+
 @router.post("/pdfs/{material_id}/ocr", response_model=MaterialOcrResponse)
 async def recognize_material_pages(
     material_id: UUID,
@@ -217,6 +267,34 @@ async def recognize_material_pages(
     conversation_id: UUID | None = None,
 ) -> MaterialOcrResponse:
     conv_id = str(conversation_id) if conversation_id is not None else request.headers.get("X-Conversation-Id")
+    if _use_worker_queue(request):
+        svc = _material_service(request, user)
+        detail = svc.get_material_detail(str(material_id))
+        queue = _job_queue(request)
+        worker_cfg = getattr(request.app.state, "material_worker_config", None)
+        job, _reused = queue.enqueue_or_reuse(
+            owner_id=user.id,
+            material_id=str(material_id),
+            job_type="pdf_ocr",
+            dedupe_key=build_ocr_dedupe_key(material_id=str(material_id), pages=list(body.pages)),
+            payload={"pages": list(body.pages), "conversation_id": conv_id},
+            max_attempts=getattr(worker_cfg, "max_attempts", 3),
+            initial_progress={
+                "stage": "queued",
+                "message": f"OCR 识别任务已排队（共 {len(body.pages)} 页）…",
+                "pages": list(body.pages),
+            },
+        )
+        return MaterialOcrResponse(
+            recognized_pages=[],
+            excluded_pages=[],
+            reused_pages=[],
+            skipped_pages=[],
+            failures=[],
+            readability=detail.readability,
+            job_id=job.id,
+            job_status=job.status,
+        )
     return await _material_service(request, user).recognize_pages(
         str(material_id),
         body.pages,
@@ -339,6 +417,98 @@ def import_sample_artifact(
     )
 
 
+async def enqueue_artifact_job_view(
+    *,
+    request: Request,
+    user: User,
+    material_id: str,
+    start_page: int,
+    end_page: int,
+    outputs: list[str],
+    course_hint: str | None = None,
+    conversation_id: str | None = None,
+    coverage_mode: str = "full",
+) -> ArtifactDetailView:
+    """资料页与会话页共用的讲义/笔记/图谱入队逻辑（绝不以 job_id 假冒 artifact_id）。"""
+
+    from datetime import datetime, timezone
+
+    svc = _material_service(request, user)
+    detail = svc.get_material_detail(material_id)
+    if start_page < 1 or end_page < start_page or end_page > detail.material.page_count:
+        raise MaterialInvalidError("所选页码范围超出该资料总页数。")
+    await svc.preflight_artifact_coverage(
+        material_id,
+        start_page=start_page,
+        end_page=end_page,
+        coverage_mode=coverage_mode,  # type: ignore[arg-type]
+    )
+    queue = _job_queue(request)
+    worker_cfg = getattr(request.app.state, "material_worker_config", None)
+    clean_outputs = list(outputs)
+    conv_ids = [conversation_id] if conversation_id else []
+    job, reused = queue.enqueue_or_reuse(
+        owner_id=user.id,
+        material_id=material_id,
+        job_type="artifact_generate",
+        dedupe_key=build_artifact_dedupe_key(
+            material_id=material_id,
+            start_page=start_page,
+            end_page=end_page,
+            outputs=clean_outputs,
+            coverage_mode=coverage_mode,
+        ),
+        payload={
+            "start_page": start_page,
+            "end_page": end_page,
+            "course_hint": course_hint,
+            "outputs": clean_outputs,
+            "conversation_id": conversation_id,
+            "conversation_ids": conv_ids,
+            "coverage_mode": coverage_mode,
+        },
+        max_attempts=getattr(worker_cfg, "max_attempts", 3),
+        initial_progress={
+            "stage": "queued",
+            "message": "复习成果生成任务已入队，等待后台 worker 处理…",
+            "start_page": start_page,
+            "end_page": end_page,
+            "outputs": clean_outputs,
+        },
+    )
+    if job.artifact_id:
+        try:
+            art = svc.get_artifact(job.artifact_id)
+            return art.model_copy(
+                update={"job_id": job.id, "job_status": job.status, "reused": reused}
+            )
+        except MaterialNotFoundError:
+            pass
+    now_dt = datetime.now(timezone.utc)
+    return ArtifactDetailView(
+        id="",
+        material_id=material_id,
+        file_sha256="",
+        start_page=start_page,
+        end_page=end_page,
+        rule_version="queued",
+        course_hint=course_hint or "",
+        title=detail.material.display_name,
+        status="generating",
+        current_step=job.status,
+        requested_outputs=clean_outputs,  # type: ignore[arg-type]
+        notes_status="generating" if "notes" in clean_outputs else "none",
+        quiz_status="generating" if "quiz" in clean_outputs else "none",
+        graph_status="generating" if "graph" in clean_outputs else "none",
+        reused=reused,
+        conversation_id=conversation_id,
+        job_id=job.id,
+        job_status=job.status,
+        created_at=now_dt,
+        updated_at=now_dt,
+    )
+
+
 @router.post(
     "/pdfs/{material_id}/artifacts",
     response_model=ArtifactDetailView,
@@ -349,6 +519,21 @@ async def generate_or_get_artifact(
     request: Request,
     user: Annotated[User, Depends(require_user)],
 ) -> ArtifactDetailView:
+    if _use_worker_queue(request):
+        try:
+            return await enqueue_artifact_job_view(
+                request=request,
+                user=user,
+                material_id=str(material_id),
+                start_page=body.start_page,
+                end_page=body.end_page,
+                outputs=list(body.outputs),
+                course_hint=body.course_hint,
+                conversation_id=body.conversation_id,
+                coverage_mode=body.coverage_mode,
+            )
+        except MaterialCoverageRequiredError as exc:
+            raise HTTPException(status_code=409, detail=exc.detail()) from exc
     try:
         return await _material_service(request, user).generate_or_get_artifact(
             str(material_id),
@@ -369,7 +554,149 @@ def get_material_progress(
     request: Request,
     user: Annotated[User, Depends(require_user)],
 ) -> list[MaterialProgressItem]:
-    return _material_service(request, user).list_material_progress(str(material_id))
+    from datetime import datetime, timezone
+
+    svc = _material_service(request, user)
+    items = list(svc.list_material_progress(str(material_id)))
+    existing_ids = {it.task_id for it in items}
+    try:
+        queue = _job_queue(request)
+        jobs = queue.list_jobs(user.id, material_id=str(material_id), limit=10)
+    except Exception:
+        jobs = []
+    if jobs:
+        try:
+            mat_name = svc.get_material_detail(str(material_id)).material.display_name
+        except Exception:
+            mat_name = ""
+        for job in jobs:
+            if job.status not in ("queued", "running") or job.id in existing_ids:
+                continue
+            payload = job.payload or {}
+            prog = job.progress or {}
+            pages = payload.get("pages") or []
+            start_page = int(payload.get("start_page") or (min(pages) if pages else 1))
+            end_page = int(payload.get("end_page") or (max(pages) if pages else start_page))
+            outputs = [o for o in (payload.get("outputs") or []) if o in ("notes", "quiz", "graph")]
+            try:
+                updated_at = datetime.fromisoformat(job.updated_at)
+            except ValueError:
+                updated_at = datetime.now(timezone.utc)
+            items.append(
+                MaterialProgressItem(
+                    task_id=job.id,
+                    conversation_id=payload.get("conversation_id"),
+                    material_id=job.material_id,
+                    material_name=mat_name,
+                    kind="ocr" if job.job_type == "pdf_ocr" else "generate",
+                    start_page=start_page,
+                    end_page=end_page,
+                    outputs=outputs,
+                    stage=str(prog.get("stage") or job.status),
+                    stage_label=str(
+                        prog.get("message")
+                        or ("任务排队中…" if job.status == "queued" else "后台处理中…")
+                    ),
+                    ocr_total=len(pages) if job.job_type == "pdf_ocr" else 0,
+                    updated_at=updated_at,
+                )
+            )
+    return items
+
+
+@router.post("/pdfs/{material_id}/jobs/artifact", response_model=MaterialJobView)
+def enqueue_artifact_job(
+    material_id: UUID,
+    body: CreateArtifactRequest,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+) -> MaterialJobView:
+    svc = _material_service(request, user)
+    detail = svc.get_material_detail(str(material_id))
+    if body.end_page < body.start_page or body.end_page > detail.material.page_count:
+        raise MaterialInvalidError("所选页码范围超出该资料总页数。")
+    queue = _job_queue(request)
+    worker_cfg = getattr(request.app.state, "material_worker_config", None)
+    outputs = list(body.outputs)
+    job, reused = queue.enqueue_or_reuse(
+        owner_id=user.id,
+        material_id=str(material_id),
+        job_type="artifact_generate",
+        dedupe_key=build_artifact_dedupe_key(
+            material_id=str(material_id),
+            start_page=body.start_page,
+            end_page=body.end_page,
+            outputs=outputs,
+            coverage_mode=body.coverage_mode,
+        ),
+        payload={
+            "start_page": body.start_page,
+            "end_page": body.end_page,
+            "course_hint": body.course_hint,
+            "outputs": outputs,
+            "conversation_id": body.conversation_id,
+            "coverage_mode": body.coverage_mode,
+        },
+        max_attempts=getattr(worker_cfg, "max_attempts", 3),
+    )
+    return _job_to_view(job, reused=reused)
+
+
+@router.post("/pdfs/{material_id}/jobs/ocr", response_model=MaterialJobView)
+def enqueue_ocr_job(
+    material_id: UUID,
+    body: MaterialOcrRequest,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+    conversation_id: UUID | None = None,
+) -> MaterialJobView:
+    svc = _material_service(request, user)
+    svc.get_material_detail(str(material_id))
+    conv_id = str(conversation_id) if conversation_id is not None else request.headers.get("X-Conversation-Id")
+    queue = _job_queue(request)
+    worker_cfg = getattr(request.app.state, "material_worker_config", None)
+    job, reused = queue.enqueue_or_reuse(
+        owner_id=user.id,
+        material_id=str(material_id),
+        job_type="pdf_ocr",
+        dedupe_key=build_ocr_dedupe_key(material_id=str(material_id), pages=list(body.pages)),
+        payload={"pages": list(body.pages), "conversation_id": conv_id},
+        max_attempts=getattr(worker_cfg, "max_attempts", 3),
+    )
+    return _job_to_view(job, reused=reused)
+
+
+@router.get("/pdfs/{material_id}/jobs", response_model=MaterialJobListResponse)
+def list_material_jobs(
+    material_id: UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+) -> MaterialJobListResponse:
+    _material_service(request, user).get_material_detail(str(material_id))
+    jobs = _job_queue(request).list_jobs(user.id, material_id=str(material_id))
+    return MaterialJobListResponse(items=[_job_to_view(j) for j in jobs])
+
+
+@router.get("/jobs/{job_id}", response_model=MaterialJobView)
+def get_material_job(
+    job_id: UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+) -> MaterialJobView:
+    job = _job_queue(request).get_job(user.id, str(job_id))
+    if job is None:
+        raise MaterialNotFoundError("资料任务不存在。")
+    return _job_to_view(job)
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=MaterialJobView)
+def cancel_material_job(
+    job_id: UUID,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+) -> MaterialJobView:
+    job = _job_queue(request).request_cancel(user.id, str(job_id))
+    return _job_to_view(job)
 
 
 @router.get("/artifacts/{artifact_id}", response_model=ArtifactDetailView)

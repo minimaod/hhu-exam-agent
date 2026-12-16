@@ -8,12 +8,40 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import socket
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
 
 DEFAULT_RECLAIM_SECONDS = 15 * 60
+
+
+def resolve_node_id() -> str:
+    """确定当前 API 进程的稳定节点标识，用于多进程场景下归属明确的启动/退出恢复。
+
+    - 显式配置 ``HHU_NODE_ID`` 时使用配置值（多实例同机部署必须分别设置不同值）；
+    - 未显式配置时使用稳定的主机名标识（不含随机后缀或 PID），确保单实例重启后仍能
+      精确识别并回收上一任进程遗留的本节点占用。
+    """
+
+    raw = (os.environ.get("HHU_NODE_ID") or "").strip()
+    if raw:
+        safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw).strip("-")
+        if safe:
+            return safe[:48]
+    host = re.sub(r"[^a-zA-Z0-9._-]+", "-", socket.gethostname()).strip("-") or "host"
+    return f"host-{host[:40]}"
+
+
+def make_node_lease_token(node_id: str) -> str:
+    """签发带节点归属前缀的租约令牌（``<node_id>:<uuid>``）。"""
+
+    clean = re.sub(r"[:\s]+", "-", (node_id or "node").strip()) or "node"
+    return f"{clean}:{uuid.uuid4().hex}"
 
 
 @dataclass
@@ -28,8 +56,14 @@ class _LeaseState:
 class LeaseRegistry:
     reclaim_seconds: float = DEFAULT_RECLAIM_SECONDS
     clock: Callable[[], float] = time.monotonic
+    node_id: str = field(default_factory=resolve_node_id)
     _leases: dict[str, _LeaseState] = field(default_factory=dict)
     _account_tasks: dict[str, set[str]] = field(default_factory=dict)
+
+    def issue_token(self) -> str:
+        """为当前节点签发唯一租约令牌。"""
+
+        return make_node_lease_token(self.node_id)
 
     def acquire_account_task(self, owner_id: str, token: str) -> None:
         """登记账号级进程内执行占用（供 /query、资料评价/OCR/解答及会话共享互斥）。"""

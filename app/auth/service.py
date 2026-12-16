@@ -30,6 +30,7 @@ from app.auth.passwords import (
 )
 from app.auth.repository import AuthRepository
 from app.config import EmailAuthConfigState
+from app.db.runtime import StoreHandle
 
 _INVALID_CREDENTIALS = "用户名或密码错误。"
 
@@ -45,7 +46,7 @@ class AuthSettings:
 
 class AuthService:
     def __init__(
-        self, db_path: Path, settings: AuthSettings, *, email_config: EmailAuthConfigState | None = None,
+        self, db_path: Path | StoreHandle, settings: AuthSettings, *, email_config: EmailAuthConfigState | None = None,
         email_provider: EmailVerificationProvider | None = None,
     ) -> None:
         self._repository = AuthRepository(db_path)

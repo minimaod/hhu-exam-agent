@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -22,17 +23,30 @@ class QuestionRepository:
         self.db_path = self.build_dir / "questions.sqlite3"
         if not self.db_path.is_file():
             raise QuestionBankUnavailableError("事实库文件不存在")
+        self._uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        self._closed = False
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: list[sqlite3.Connection] = []
         try:
-            uri = self.db_path.resolve().as_uri() + "?mode=ro"
-            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA query_only=ON")
-            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            conn = self._open_ro_connection()
+            self._conn: sqlite3.Connection | None = conn
+            self._local.conn = conn
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
         except sqlite3.DatabaseError as exc:
+            self.close()
             raise QuestionBankUnavailableError("事实库无法打开") from exc
         if int(version) != int(self.build.get("schema_version", 1)):
             self.close()
             raise QuestionBankUnavailableError("事实库 schema 与清单不一致")
+
+    def _open_ro_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._uri, uri=True, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        with self._conns_lock:
+            self._all_conns.append(conn)
+        return conn
 
     def _load_manifest(self) -> dict[str, Any]:
         path = self.build_dir / "build.json"
@@ -47,19 +61,32 @@ class QuestionRepository:
         return payload
 
     def close(self) -> None:
-        conn = getattr(self, "_conn", None)
-        if conn is not None:
+        self._closed = True
+        self._conn = None
+        with self._conns_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
             try:
                 conn.close()
             except sqlite3.Error:
                 pass
-            self._conn = None
+        if hasattr(self, "_local") and hasattr(self._local, "conn"):
+            delattr(self._local, "conn")
 
     @property
     def conn(self) -> sqlite3.Connection:
-        if getattr(self, "_conn", None) is None:
+        if getattr(self, "_closed", True):
             raise QuestionBankUnavailableError("事实库已关闭")
-        return self._conn
+        local_conn = getattr(self._local, "conn", None)
+        if local_conn is not None:
+            return local_conn
+        try:
+            local_conn = self._open_ro_connection()
+        except sqlite3.DatabaseError as exc:
+            raise QuestionBankUnavailableError("事实库无法打开") from exc
+        self._local.conn = local_conn
+        return local_conn
 
     # ------------------------------------------------------------------
     # 过滤与计数

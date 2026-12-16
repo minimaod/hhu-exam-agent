@@ -38,9 +38,10 @@ router = APIRouter(tags=["attachments"])
 
 def _repository(request: Request, user: User) -> ConversationRepository:
     state: ConversationStoreState = request.app.state.conversation_store
-    if state.db_path is None or state.error is not None:
+    effective = state.effective_store
+    if effective is None or state.error is not None:
         raise AttachmentStorageError("本地学习数据暂时不可用，请稍后再试。")
-    return ConversationRepository(state.db_path).scoped(user.id)
+    return ConversationRepository(effective).scoped(user.id)
 
 
 def _root() -> Path:

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
+  cancelMaterialJob,
   checkMaterialReadability,
   compatibleArtifactRange,
   deleteMaterial,
@@ -11,6 +12,7 @@ import {
   getMaterialDetail,
   getMaterialPage,
   getMaterialProgress,
+  listMaterialJobs,
   listMaterials,
   materialPreviewUrl,
   revealQuizSolution,
@@ -20,11 +22,13 @@ import {
   submitQuizAttempt,
   updateGraphNote,
   uploadMaterialPdf,
+  waitForMaterialJob,
   type ArtifactDetailView,
   type ArtifactSummary,
   type DeleteImpactView,
   type GuideCategory,
   type GuideSummary,
+  type MaterialJobView,
   type MaterialPageView,
   type MaterialProgressItem,
   type MaterialSummary,
@@ -108,6 +112,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
   const [openingArtifactId, setOpeningArtifactId] = useState<string | null>(null);
   const [progress, setProgress] = useState<MaterialProgressItem[]>([]);
   const [generatingRange, setGeneratingRange] = useState<{ start: number; end: number } | null>(null);
+  const [activeJob, setActiveJob] = useState<MaterialJobView | null>(null);
+  const [cancellingJob, setCancellingJob] = useState(false);
   const [quizBusyId, setQuizBusyId] = useState<string | null>(null);
   const [studyingItemId, setStudyingItemId] = useState<string | null>(null);
 
@@ -125,6 +131,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
 
   const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
+  const materialsRef = useRef<MaterialGroup[]>(materials);
+  materialsRef.current = materials;
   const activeArtifactRef = useRef<ArtifactDetailView | null>(activeArtifact);
   activeArtifactRef.current = activeArtifact;
   const selectionSeqRef = useRef(0);
@@ -171,6 +179,61 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     void refreshList();
   }, [refreshList]);
 
+  const trackArtifactJob = useCallback(async (
+    jobId: string,
+    mid: string,
+    selectionSeq: number,
+    artSeq: number,
+    resetTab: boolean,
+  ) => {
+    const isCurrent = () => isCurrentSelection(mid, selectionSeq) && artifactSeqRef.current === artSeq;
+    try {
+      const finalJob = await waitForMaterialJob(jobId, {
+        pollIntervalMs: 1200,
+        shouldStop: () => !isCurrent(),
+        onUpdate: (job) => {
+          if (isCurrent()) setActiveJob(job);
+        },
+      });
+      if (!isCurrent()) return;
+      setActiveJob(null);
+      setCancellingJob(false);
+      if (finalJob.status === "cancelled") {
+        setActionError("资料生成任务已取消，已完成批次已保存。");
+        return;
+      }
+      if (finalJob.status === "failed") {
+        setActionError(finalJob.error_message || "后台资料生成失败，请稍后重试。");
+        return;
+      }
+      const detail = await getMaterialDetail(mid);
+      if (!isCurrent()) return;
+      setArtifacts(detail.artifacts ?? []);
+      if (finalJob.artifact_id) {
+        const readyArtifact = await getArtifact(finalJob.artifact_id);
+        const group = materialsRef.current.find(({ material }) => material.id === mid);
+        const belongs = readyArtifact.material_id === mid || Boolean(group?.ids.includes(readyArtifact.material_id));
+        if (isCurrent() && belongs) {
+          showArtifact(readyArtifact, resetTab);
+        }
+      } else if (finalJob.result && typeof finalJob.result === "object") {
+        const resultArtifact = finalJob.result as unknown as ArtifactDetailView;
+        const group = materialsRef.current.find(({ material }) => material.id === mid);
+        const belongs = resultArtifact.material_id === mid || Boolean(group?.ids.includes(resultArtifact.material_id));
+        if (resultArtifact.id && isCurrent() && belongs) {
+          showArtifact(resultArtifact, resetTab);
+        }
+      }
+    } catch (err) {
+      if (!isCurrent()) return;
+      setActiveJob(null);
+      setCancellingJob(false);
+      setActionError(err instanceof Error ? err.message : "读取后台资料任务失败。");
+    } finally {
+      if (isCurrent()) setGeneratingRange(null);
+    }
+  }, [isCurrentSelection]);
+
   const loadDetail = useCallback(async (materialId: string, selectionSeq: number) => {
     const guideSeq = ++guideSeqRef.current;
     try {
@@ -190,13 +253,32 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
           setActiveGuide(firstGuide);
         }
       }
+      // 刷新页面后自动找回仍在排队或执行的后台任务并继续轮询
+      try {
+        const jobs = await listMaterialJobs(materialId);
+        if (!isCurrentSelection(materialId, selectionSeq)) return;
+        const runningJob = jobs.find(
+          (j) => j.job_type === "artifact_generate" && (j.status === "queued" || j.status === "running"),
+        );
+        if (runningJob) {
+          const artSeq = ++artifactSeqRef.current;
+          setActiveJob(runningJob);
+          setGeneratingRange({
+            start: Number(runningJob.progress?.start_page ?? 1),
+            end: Number(runningJob.progress?.end_page ?? detail.material.page_count),
+          });
+          void trackArtifactJob(runningJob.id, materialId, selectionSeq, artSeq, false);
+        }
+      } catch {
+        // 兼容未启用任务队列的环境或模拟接口
+      }
     } catch (err) {
       if (!isCurrentSelection(materialId, selectionSeq) || guideSeqRef.current !== guideSeq) {
         return;
       }
       setActionError(err instanceof Error ? err.message : "无法读取资料详情。");
     }
-  }, [isCurrentSelection]);
+  }, [isCurrentSelection, trackArtifactJob]);
 
   useEffect(() => {
     const selectionSeq = ++selectionSeqRef.current;
@@ -211,6 +293,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     setHistoryOpen(false);
     setOpeningArtifactId(null);
     setGeneratingRange(null);
+    setActiveJob(null);
+    setCancellingJob(false);
     setProgress([]);
     setQuizBusyId(null);
     setReadability(null);
@@ -339,23 +423,71 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     }
     setGeneratingRange({ start, end });
     setActionError(null);
+    let delegatedToJob = false;
     try {
       const artifact = await generateOrGetArtifact(previous?.material_id ?? mid, start, end, previous?.course_hint);
       if (isCurrent() && belongsToSelectedMaterial(artifact.material_id)) {
-        if (Object.keys(artifact.output_sources ?? {}).length > 0) {
+        if (
+          artifact.job_id &&
+          (artifact.job_status === "queued" || artifact.job_status === "running")
+        ) {
+          delegatedToJob = true;
+          setActiveJob({
+            id: artifact.job_id,
+            material_id: artifact.material_id,
+            artifact_id: artifact.id || null,
+            job_type: "artifact_generate",
+            status: artifact.job_status,
+            attempt_count: 0,
+            max_attempts: 3,
+            reused: artifact.reused,
+            progress: {
+              stage: artifact.job_status,
+              message: artifact.job_status === "queued" ? "任务排队中，等待后台处理…" : "后台处理中…",
+            },
+            result: null,
+            error_code: null,
+            error_message: null,
+            cancel_requested: false,
+            created_at: artifact.created_at,
+            started_at: null,
+            finished_at: null,
+            updated_at: artifact.updated_at,
+          });
+          await trackArtifactJob(artifact.job_id, mid, seq, artSeq, !previous);
+        } else if (Object.keys(artifact.output_sources ?? {}).length > 0) {
           const detail = await getMaterialDetail(mid);
           if (isCurrent()) {
             setArtifacts(detail.artifacts ?? []);
             if (artifact.error_message) setActionError(artifact.error_message);
           }
-        } else {
+        } else if (artifact.id) {
           showArtifact(artifact, !previous);
         }
       }
     } catch (err) {
       if (isCurrent()) setActionError(err instanceof Error ? err.message : "生成请求未完成，请重试。");
     } finally {
-      if (isCurrent()) setGeneratingRange(null);
+      if (!delegatedToJob && isCurrent()) setGeneratingRange(null);
+    }
+  }
+
+  async function handleCancelActiveJob() {
+    if (!activeJob || cancellingJob) return;
+    setCancellingJob(true);
+    setActionError(null);
+    try {
+      const updated = await cancelMaterialJob(activeJob.id);
+      setActiveJob(updated);
+      if (updated.status === "cancelled") {
+        setActiveJob(null);
+        setGeneratingRange(null);
+        setActionError("资料生成任务已取消。");
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "取消任务失败，请重试。");
+    } finally {
+      setCancellingJob(false);
     }
   }
 
@@ -642,11 +774,26 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                       const source = matchedArtifacts.find((art) => isReady(art, id));
                       return source ? [{ id, label, source }] : [];
                     });
-                    if (generatingRange || runningMatch) {
+                    if (generatingRange || runningMatch || activeJob) {
+                      const stageText = activeJob
+                        ? (activeJob.status === "queued" ? "排队等待后台处理…" : "后台正在生成…")
+                        : "正在生成…";
                       return (
-                        <button type="button" className="primary-button" disabled>
-                          正在生成…
-                        </button>
+                        <>
+                          <button type="button" className="primary-button" disabled>
+                            {stageText}
+                          </button>
+                          {activeJob && (
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              disabled={cancellingJob || activeJob.cancel_requested}
+                              onClick={() => void handleCancelActiveJob()}
+                            >
+                              {cancellingJob || activeJob.cancel_requested ? "正在取消…" : "取消任务"}
+                            </button>
+                          )}
+                        </>
                       );
                     }
                     if (fullReadyMatch) {

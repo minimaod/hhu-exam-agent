@@ -42,7 +42,7 @@ def public_checks(raw: Any) -> dict[str, Any]:
     return checks if set(checks) - {"must_succeed"} else {}
 
 
-def export_anonymized_eval_case(db_path: Path, *, conversation_id: str, request_id: str) -> ExportEvalResponse | None:
+def export_anonymized_eval_case(db_path: Any, *, conversation_id: str, request_id: str) -> ExportEvalResponse | None:
     detail = TraceRepository(db_path).get_trace_detail(conversation_id, request_id)
     if detail is None:
         return None

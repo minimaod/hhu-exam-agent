@@ -23,13 +23,13 @@ from app.tracing.repository import TraceRepository
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 
-def _require_db_path(request: Request) -> Path:
+def _require_db_path(request: Request):
     store = getattr(request.app.state, "conversation_store", None)
-    db_path = getattr(store, "db_path", None)
+    effective = getattr(store, "effective_store", None) or getattr(store, "db_path", None)
     error = getattr(store, "error", None)
-    if db_path is None or error is not None:
+    if effective is None or error is not None:
         raise HTTPException(status_code=503, detail=error or "本地存储暂时不可用。")
-    return Path(db_path)
+    return effective
 
 
 @router.get("/traces", response_model=TurnTraceListResponse, summary="列出轮次诊断记录")

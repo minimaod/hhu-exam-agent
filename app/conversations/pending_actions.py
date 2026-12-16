@@ -22,9 +22,11 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.db.runtime import StoreHandle, coerce_store_handle
 
 PendingActionType = Literal[
     "memory_mutate",
@@ -39,8 +41,11 @@ STUDY_PLAN_ACTION_TYPES = frozenset(
 )
 PendingActionStatus = Literal["pending", "confirmed", "cancelled", "expired"]
 
-# 进程内正在执行的确认任务，用于同 idempotency_key 并发请求等待并复用同一结果，避免二次执行。
-_INFLIGHT_CONFIRMS: dict[tuple[str, str], asyncio.Task["PendingActionActionResponse"]] = {}
+# 进程内正在执行的确认任务，按 (store_scope_key, action_id, idempotency_key) 隔离，
+# 避免同一旧 action_id 同时存在于不同存储（如 SQLite 与 PG）时跨库碰撞。
+_INFLIGHT_CONFIRMS: dict[
+    tuple[tuple[Any, ...], str, str], asyncio.Task["PendingActionActionResponse"]
+] = {}
 
 
 class PendingActionError(Exception):
@@ -243,19 +248,13 @@ def _validate_overrides(
 
 
 class PendingActionService:
-    def __init__(self, db_path: Path) -> None:
-        self._db_path = Path(db_path)
+    def __init__(self, db_path: Path | StoreHandle) -> None:
+        self._store = coerce_store_handle(db_path)
+        self._db_path = self._store.db_path
 
-    @contextmanager
-    def _open(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db_path, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            yield conn
-        finally:
-            conn.close()
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
     def create(
         self,
@@ -272,9 +271,11 @@ class PendingActionService:
         defaults: dict[str, Any] | None = None,
         editable_fields: list[str] | None = None,
         extra_payload: dict[str, Any] | None = None,
+        existing_conn: Any | None = None,
     ) -> PendingActionView:
         action_id = str(uuid.uuid4())
         now = _now_iso()
+        p = self._store.placeholder
         payload = {
             "title": title,
             "consequence": consequence,
@@ -283,15 +284,15 @@ class PendingActionService:
             **(extra_payload or {}),
         }
         editable = list(editable_fields or [])
-        with self._open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+
+        def _op(conn: Any) -> Any:
             conn.execute(
-                """
+                f"""
                 INSERT INTO pending_actions (
                     id, owner_id, conversation_id, turn_request_id, action_type,
                     status, target_ref, target_version, payload_json,
                     editable_fields_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                ) VALUES ({p}, {p}, {p}, {p}, {p}, 'pending', {p}, {p}, {p}, {p}, {p})
                 """,
                 (
                     action_id,
@@ -306,21 +307,23 @@ class PendingActionService:
                     now,
                 ),
             )
-            conn.commit()
-            row = conn.execute(
-                "SELECT * FROM pending_actions WHERE id = ?", (action_id,)
+            return conn.execute(
+                f"SELECT * FROM pending_actions WHERE id = {p}", (action_id,)
             ).fetchone()
+
+        row = self._store.run_write_tx(_op, existing=existing_conn)
         assert row is not None
         return self._row_to_view(row)
 
     def list_for_conversation(
-        self, owner_id: str, conversation_id: str
+        self, owner_id: str, conversation_id: str, *, existing_conn: Any | None = None
     ) -> list[PendingActionView]:
-        with self._open() as conn:
+        p = self._store.placeholder
+        with self._store.read_conn(existing=existing_conn) as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM pending_actions
-                WHERE owner_id = ? AND conversation_id = ?
+                WHERE owner_id = {p} AND conversation_id = {p}
                 ORDER BY created_at ASC
                 """,
                 (owner_id, conversation_id),
@@ -328,13 +331,19 @@ class PendingActionService:
         return [self._row_to_view(r) for r in rows]
 
     def get_for_owner(
-        self, owner_id: str, conversation_id: str, action_id: str
+        self,
+        owner_id: str,
+        conversation_id: str,
+        action_id: str,
+        *,
+        existing_conn: Any | None = None,
     ) -> PendingActionView:
-        with self._open() as conn:
+        p = self._store.placeholder
+        with self._store.read_conn(existing=existing_conn) as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT * FROM pending_actions
-                WHERE id = ? AND owner_id = ? AND conversation_id = ?
+                WHERE id = {p} AND owner_id = {p} AND conversation_id = {p}
                 """,
                 (action_id, owner_id, conversation_id),
             ).fetchone()
@@ -352,14 +361,18 @@ class PendingActionService:
         overrides: dict[str, Any],
         version_checker: Callable[[PendingActionView, dict[str, Any]], bool] | None = None,
         executor: Callable[[PendingActionView, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
-        transactional_executor: Callable[[sqlite3.Connection, PendingActionView, dict[str, Any]], dict[str, Any]] | None = None,
-        recovery_checker: Callable[[sqlite3.Connection, PendingActionView], dict[str, Any] | None] | None = None,
+        transactional_executor: Callable[[Any, PendingActionView, dict[str, Any]], dict[str, Any]] | None = None,
+        recovery_checker: Callable[[Any, PendingActionView], dict[str, Any] | None] | None = None,
+        existing_conn: Any | None = None,
     ) -> PendingActionActionResponse:
-        with self._open() as conn:
+        p = self._store.placeholder
+        lock_suffix = " FOR UPDATE" if self._store.is_postgres else ""
+
+        with self._store.read_conn(existing=existing_conn) as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT * FROM pending_actions
-                WHERE id = ? AND owner_id = ? AND conversation_id = ?
+                WHERE id = {p} AND owner_id = {p} AND conversation_id = {p}
                 """,
                 (action_id, owner_id, conversation_id),
             ).fetchone()
@@ -392,38 +405,33 @@ class PendingActionService:
             view.action_type, payload, editable_fields, overrides
         )
 
-        # R009 A：冲刺计划类动作走单 SQLite BEGIN IMMEDIATE 事务，不依赖进程内 task 判断权属，
-        # 天然序列化多连接并发，并完整覆盖“已抢占未写计划”与“已写计划未存回执”两处退出窗口。
+        # R009 A：冲刺计划类动作走单写事务（SQLite BEGIN IMMEDIATE / PG READ COMMITTED + FOR UPDATE），
+        # 天然序列化多连接并发，并支持透传外层连接复用同一事务。
         if view.action_type in STUDY_PLAN_ACTION_TYPES and transactional_executor is not None:
-            with self._open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            def _run_tx_action(conn: Any) -> PendingActionActionResponse:
                 fresh = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM pending_actions
-                    WHERE id = ? AND owner_id = ? AND conversation_id = ?
+                    WHERE id = {p} AND owner_id = {p} AND conversation_id = {p}{lock_suffix}
                     """,
                     (action_id, owner_id, conversation_id),
                 ).fetchone()
                 if fresh is None:
-                    conn.rollback()
                     raise PendingActionError(404, "PENDING_ACTION_NOT_FOUND", "待确认动作不存在。")
                 fresh_view = self._row_to_view(fresh)
                 if fresh_view.status == "confirmed":
-                    conn.rollback()
                     return PendingActionActionResponse(
                         action=fresh_view,
                         replayed=True,
                         message="该操作已确认并执行完成，返回已保存结果。",
                     )
                 if fresh_view.status == "cancelled":
-                    conn.rollback()
                     raise PendingActionError(
                         409,
                         "PENDING_ACTION_CANCELLED",
                         "该待确认动作已取消，旧确认卡不能再执行。",
                     )
                 if fresh_view.status == "expired":
-                    conn.rollback()
                     raise PendingActionError(
                         409,
                         "PENDING_ACTION_EXPIRED",
@@ -436,13 +444,13 @@ class PendingActionService:
                     if recovered is not None:
                         now = _now_iso()
                         conn.execute(
-                            """
+                            f"""
                             UPDATE pending_actions
                             SET status = 'confirmed',
-                                idempotency_key = COALESCE(idempotency_key, ?),
-                                result_json = ?,
-                                resolved_at = ?
-                            WHERE id = ? AND status = 'pending'
+                                idempotency_key = COALESCE(idempotency_key, {p}),
+                                result_json = {p},
+                                resolved_at = {p}
+                            WHERE id = {p} AND status = 'pending'
                             """,
                             (
                                 idempotency_key,
@@ -451,9 +459,8 @@ class PendingActionService:
                                 action_id,
                             ),
                         )
-                        conn.commit()
                         updated = conn.execute(
-                            "SELECT * FROM pending_actions WHERE id = ?", (action_id,)
+                            f"SELECT * FROM pending_actions WHERE id = {p}", (action_id,)
                         ).fetchone()
                         assert updated is not None
                         return PendingActionActionResponse(
@@ -462,94 +469,90 @@ class PendingActionService:
                             message=str(recovered.get("message") or "已恢复并确认操作结果。"),
                         )
 
-                # 版本校验（含窗口 ① 接管后的重新校验）
+                # 版本校验：若版本变化，需提交 expired 状态后再抛 409
                 if version_checker is not None and not version_checker(fresh_view, merged_params):
                     conn.execute(
-                        """
+                        f"""
                         UPDATE pending_actions
                         SET status = 'expired',
-                            idempotency_key = COALESCE(idempotency_key, ?),
-                            resolved_at = ?
-                        WHERE id = ? AND status = 'pending'
+                            idempotency_key = COALESCE(idempotency_key, {p}),
+                            resolved_at = {p}
+                        WHERE id = {p} AND status = 'pending'
                         """,
                         (idempotency_key, _now_iso(), action_id),
                     )
-                    conn.commit()
-                    raise PendingActionError(
-                        409,
-                        "TARGET_VERSION_CHANGED",
-                        "计划版本或状态已变化，请刷新提案后重新确认。",
+                    return PendingActionActionResponse(
+                        action=fresh_view,
+                        replayed=False,
+                        message="__EXPIRED__",
                     )
 
-                try:
-                    exec_result = transactional_executor(conn, fresh_view, merged_params)
-                    now = _now_iso()
-                    conn.execute(
-                        """
-                        UPDATE pending_actions
-                        SET status = 'confirmed',
-                            idempotency_key = COALESCE(idempotency_key, ?),
-                            result_json = ?,
-                            resolved_at = ?
-                        WHERE id = ? AND status = 'pending'
-                        """,
-                        (
-                            idempotency_key,
-                            json.dumps(exec_result, ensure_ascii=False),
-                            now,
-                            action_id,
-                        ),
-                    )
-                    conn.commit()
-                    updated = conn.execute(
-                        "SELECT * FROM pending_actions WHERE id = ?", (action_id,)
-                    ).fetchone()
-                except PendingActionError:
-                    conn.rollback()
-                    raise
-                except Exception:
-                    conn.rollback()
-                    raise
-            assert updated is not None
-            return PendingActionActionResponse(
-                action=self._row_to_view(updated),
-                replayed=False,
-                message=str(exec_result.get("message") or "已确认并执行完成。"),
+                exec_result = transactional_executor(conn, fresh_view, merged_params)
+                now = _now_iso()
+                conn.execute(
+                    f"""
+                    UPDATE pending_actions
+                    SET status = 'confirmed',
+                        idempotency_key = COALESCE(idempotency_key, {p}),
+                        result_json = {p},
+                        resolved_at = {p}
+                    WHERE id = {p} AND status = 'pending'
+                    """,
+                    (
+                        idempotency_key,
+                        json.dumps(exec_result, ensure_ascii=False),
+                        now,
+                        action_id,
+                    ),
+                )
+                updated = conn.execute(
+                    f"SELECT * FROM pending_actions WHERE id = {p}", (action_id,)
+                ).fetchone()
+                assert updated is not None
+                return PendingActionActionResponse(
+                    action=self._row_to_view(updated),
+                    replayed=False,
+                    message=str(exec_result.get("message") or "已确认并执行完成。"),
+                )
+
+            res = self._store.run_write_tx(
+                _run_tx_action, existing=existing_conn, read_committed=True
             )
+            if res.message == "__EXPIRED__":
+                raise PendingActionError(
+                    409,
+                    "TARGET_VERSION_CHANGED",
+                    "计划版本或状态已变化，请刷新提案后重新确认。",
+                )
+            return res
 
         assert executor is not None
 
         # 严格原子抢占：仅当 status='pending' 且 idempotency_key IS NULL 时才允许进入执行器。
-        # 将 executor + 写库落盘包装为受保护的 Task，避免请求被 CancelledError 中断后
-        # 卡片卡在 pending 且同键永久等待、换键永久报 409。
-        inflight_key = (action_id, idempotency_key)
+        inflight_key = (self._store.scope_key, action_id, idempotency_key)
         wait_task: asyncio.Task[PendingActionActionResponse] | None = None
         own_task: asyncio.Task[PendingActionActionResponse] | None = None
-        with self._open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+
+        with self._store.write_tx(read_committed=True) as conn:
             fresh = conn.execute(
-                "SELECT * FROM pending_actions WHERE id = ? AND owner_id = ?",
+                f"SELECT * FROM pending_actions WHERE id = {p} AND owner_id = {p}{lock_suffix}",
                 (action_id, owner_id),
             ).fetchone()
             if fresh is None:
-                conn.rollback()
                 raise PendingActionError(404, "PENDING_ACTION_NOT_FOUND", "待确认动作不存在。")
             if fresh["status"] == "confirmed":
-                conn.rollback()
                 return PendingActionActionResponse(
                     action=self._row_to_view(fresh),
                     replayed=True,
                     message="该操作已确认并执行完成，返回已保存结果。",
                 )
             if fresh["status"] != "pending":
-                conn.rollback()
                 raise PendingActionError(
                     409,
                     f"PENDING_ACTION_{str(fresh['status']).upper()}",
                     "该待确认动作已结束，无法重复执行。",
                 )
             if fresh["idempotency_key"] is not None:
-                conn.rollback()
                 if fresh["idempotency_key"] == idempotency_key:
                     wait_task = _INFLIGHT_CONFIRMS.get(inflight_key)
                     if wait_task is None:
@@ -566,68 +569,16 @@ class PendingActionService:
                     )
             else:
                 cur = conn.execute(
-                    "UPDATE pending_actions SET idempotency_key = ? "
-                    "WHERE id = ? AND status = 'pending' AND idempotency_key IS NULL",
+                    f"UPDATE pending_actions SET idempotency_key = {p} "
+                    f"WHERE id = {p} AND status = 'pending' AND idempotency_key IS NULL",
                     (idempotency_key, action_id),
                 )
                 if cur.rowcount != 1:
-                    conn.rollback()
                     raise PendingActionError(
                         409,
                         "PENDING_ACTION_IN_PROGRESS",
                         "该确认操作正在执行中，请勿重复提交。",
                     )
-                conn.commit()
-
-                async def _run_and_persist() -> PendingActionActionResponse:
-                    try:
-                        if version_checker is not None and not version_checker(view, merged_params):
-                            self._mark_expired(action_id, idempotency_key)
-                            raise PendingActionError(409, "TARGET_VERSION_CHANGED", "目标已变化，请重新选择。")
-                        exec_result = await executor(view, merged_params)
-                    except BaseException:
-                        # 执行失败或被直接取消时清除占位，允许用户修正或重试。
-                        with self._open() as rollback_conn:
-                            rollback_conn.execute(
-                                "UPDATE pending_actions SET idempotency_key = NULL "
-                                "WHERE id = ? AND status = 'pending' AND idempotency_key = ?",
-                                (action_id, idempotency_key),
-                            )
-                            rollback_conn.commit()
-                        raise
-                    now = _now_iso()
-                    with self._open() as write_conn:
-                        write_conn.execute("BEGIN IMMEDIATE")
-                        write_conn.execute(
-                            """
-                            UPDATE pending_actions
-                            SET status = 'confirmed',
-                                result_json = ?,
-                                resolved_at = ?
-                            WHERE id = ? AND status = 'pending'
-                            """,
-                            (json.dumps(exec_result, ensure_ascii=False), now, action_id),
-                        )
-                        write_conn.commit()
-                        updated = write_conn.execute(
-                            "SELECT * FROM pending_actions WHERE id = ?", (action_id,)
-                        ).fetchone()
-                    assert updated is not None
-                    updated_view = self._row_to_view(updated)
-                    return PendingActionActionResponse(
-                        action=updated_view,
-                        replayed=False,
-                        message=str(exec_result.get("message") or "已确认并执行完成。"),
-                    )
-
-                own_task = asyncio.create_task(_run_and_persist())
-                _INFLIGHT_CONFIRMS[inflight_key] = own_task
-
-                def _cleanup(_done_task: asyncio.Task[PendingActionActionResponse]) -> None:
-                    if _INFLIGHT_CONFIRMS.get(inflight_key) is _done_task:
-                        _INFLIGHT_CONFIRMS.pop(inflight_key, None)
-
-                own_task.add_done_callback(_cleanup)
 
         if wait_task is not None:
             res = await asyncio.shield(wait_task)
@@ -637,38 +588,90 @@ class PendingActionService:
                 message=res.message,
             )
 
-        assert own_task is not None
+        async def _run_and_persist() -> PendingActionActionResponse:
+            try:
+                if version_checker is not None and not version_checker(view, merged_params):
+                    self._mark_expired(action_id, idempotency_key)
+                    raise PendingActionError(409, "TARGET_VERSION_CHANGED", "目标已变化，请重新选择。")
+                exec_result = await executor(view, merged_params)
+            except BaseException:
+                # 执行失败或被直接取消时清除占位，允许用户修正或重试。
+                self._store.run_write_tx(
+                    lambda rollback_conn: rollback_conn.execute(
+                        f"UPDATE pending_actions SET idempotency_key = NULL "
+                        f"WHERE id = {p} AND status = 'pending' AND idempotency_key = {p}",
+                        (action_id, idempotency_key),
+                    )
+                )
+                raise
+            now = _now_iso()
+
+            def _commit_result(write_conn: Any) -> Any:
+                write_conn.execute(
+                    f"""
+                    UPDATE pending_actions
+                    SET status = 'confirmed',
+                        result_json = {p},
+                        resolved_at = {p}
+                    WHERE id = {p} AND status = 'pending'
+                    """,
+                    (json.dumps(exec_result, ensure_ascii=False), now, action_id),
+                )
+                return write_conn.execute(
+                    f"SELECT * FROM pending_actions WHERE id = {p}", (action_id,)
+                ).fetchone()
+
+            updated = self._store.run_write_tx(_commit_result)
+            assert updated is not None
+            updated_view = self._row_to_view(updated)
+            return PendingActionActionResponse(
+                action=updated_view,
+                replayed=False,
+                message=str(exec_result.get("message") or "已确认并执行完成。"),
+            )
+
+        own_task = asyncio.create_task(_run_and_persist())
+        _INFLIGHT_CONFIRMS[inflight_key] = own_task
+
+        def _cleanup(_done_task: asyncio.Task[PendingActionActionResponse]) -> None:
+            if _INFLIGHT_CONFIRMS.get(inflight_key) is _done_task:
+                _INFLIGHT_CONFIRMS.pop(inflight_key, None)
+
+        own_task.add_done_callback(_cleanup)
         return await asyncio.shield(own_task)
 
     def cancel(
-        self, *, owner_id: str, conversation_id: str, action_id: str
+        self,
+        *,
+        owner_id: str,
+        conversation_id: str,
+        action_id: str,
+        existing_conn: Any | None = None,
     ) -> PendingActionActionResponse:
-        with self._open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        p = self._store.placeholder
+        lock_suffix = " FOR UPDATE" if self._store.is_postgres else ""
+
+        def _op(conn: Any) -> PendingActionActionResponse:
             row = conn.execute(
-                """
+                f"""
                 SELECT * FROM pending_actions
-                WHERE id = ? AND owner_id = ? AND conversation_id = ?
+                WHERE id = {p} AND owner_id = {p} AND conversation_id = {p}{lock_suffix}
                 """,
                 (action_id, owner_id, conversation_id),
             ).fetchone()
             if row is None:
-                conn.rollback()
                 raise PendingActionError(404, "PENDING_ACTION_NOT_FOUND", "待确认动作不存在。")
             if row["status"] == "confirmed":
-                conn.rollback()
                 raise PendingActionError(409, "PENDING_ACTION_CONFIRMED", "该动作已执行完成，无法取消。")
             if row["status"] == "expired":
                 raise PendingActionError(409, "PENDING_ACTION_EXPIRED", "目标已变化，请重新选择。")
             if row["status"] == "cancelled":
-                conn.rollback()
                 return PendingActionActionResponse(
                     action=self._row_to_view(row),
                     replayed=True,
                     message="已取消该操作。",
                 )
             if row["idempotency_key"] is not None:
-                conn.rollback()
                 raise PendingActionError(
                     409,
                     "PENDING_ACTION_IN_PROGRESS",
@@ -676,32 +679,34 @@ class PendingActionService:
                 )
             now = _now_iso()
             conn.execute(
-                "UPDATE pending_actions SET status = 'cancelled', resolved_at = ? "
-                "WHERE id = ? AND status = 'pending' AND idempotency_key IS NULL",
+                f"UPDATE pending_actions SET status = 'cancelled', resolved_at = {p} "
+                f"WHERE id = {p} AND status = 'pending' AND idempotency_key IS NULL",
                 (now, action_id),
             )
-            conn.commit()
             updated = conn.execute(
-                "SELECT * FROM pending_actions WHERE id = ?", (action_id,)
+                f"SELECT * FROM pending_actions WHERE id = {p}", (action_id,)
             ).fetchone()
-        assert updated is not None
-        return PendingActionActionResponse(
-            action=self._row_to_view(updated),
-            replayed=False,
-            message="已取消该操作，未产生任何修改。",
-        )
+            assert updated is not None
+            return PendingActionActionResponse(
+                action=self._row_to_view(updated),
+                replayed=False,
+                message="已取消该操作，未产生任何修改。",
+            )
+
+        return self._store.run_write_tx(_op, existing=existing_conn, read_committed=True)
 
     def _mark_expired(self, action_id: str, idempotency_key: str) -> None:
-        with self._open() as conn:
-            conn.execute(
-                "UPDATE pending_actions SET status = 'expired', resolved_at = ? "
-                "WHERE id = ? AND status = 'pending' AND idempotency_key = ?",
+        p = self._store.placeholder
+        self._store.run_write_tx(
+            lambda conn: conn.execute(
+                f"UPDATE pending_actions SET status = 'expired', resolved_at = {p} "
+                f"WHERE id = {p} AND status = 'pending' AND idempotency_key = {p}",
                 (_now_iso(), action_id, idempotency_key),
             )
-            conn.commit()
+        )
 
     @staticmethod
-    def _row_to_view(row: sqlite3.Row) -> PendingActionView:
+    def _row_to_view(row: Any) -> PendingActionView:
         payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
         editable = json.loads(row["editable_fields_json"]) if row["editable_fields_json"] else []
         result = json.loads(row["result_json"]) if row["result_json"] else None

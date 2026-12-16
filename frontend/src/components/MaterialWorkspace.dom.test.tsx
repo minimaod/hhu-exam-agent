@@ -814,4 +814,142 @@ describe("MaterialWorkspace", () => {
     expect(screen.queryByText("测试题目A")).toBeNull();
     expect(screen.queryByText("静电场复习样例")).toBeNull();
   });
+
+  it("队列模式入队后用 job_id 轮询状态、支持取消并在完成后拉取真实成果", async () => {
+    const pdf = {
+      id: "m-queue",
+      display_name: "高数队列讲义.pdf",
+      size_bytes: 2048,
+      page_count: 6,
+      status: "active",
+      created_at: "2026-12-16T00:00:00Z",
+    };
+    const finalArtifact = {
+      id: "art-real-99",
+      material_id: "m-queue",
+      file_sha256: "sha-q",
+      start_page: 1,
+      end_page: 6,
+      rule_version: "exampass-v4",
+      course_hint: "",
+      title: "高等数学极限专题",
+      is_sample: false,
+      status: "ready",
+      current_step: "completed",
+      notes_status: "ready",
+      quiz_status: "ready",
+      graph_status: "ready",
+      reused: false,
+      conversation_id: null,
+      skeleton: { title: "高等数学极限专题", chapters: [] },
+      notes_html: "<h2>极限重点</h2><p>核心公式整理</p>",
+      graph_tree: { title: "高等数学极限专题", nodes: [] },
+      coverage_warnings: [],
+      questions: [],
+      graph_notes: {},
+      error_code: null,
+      error_message: null,
+      created_at: "2026-12-16T00:00:05Z",
+      updated_at: "2026-12-16T00:00:05Z",
+    };
+    let jobPollCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/materials/pdfs" && method === "GET") {
+        return jsonResponse({ items: [pdf] });
+      }
+      if (url === "/api/materials/pdfs/m-queue" && method === "GET") {
+        return jsonResponse({
+          material: pdf,
+          guides: [],
+          artifacts: jobPollCount >= 2 ? [finalArtifact] : [],
+        });
+      }
+      if (url === "/api/materials/pdfs/m-queue/jobs" && method === "GET") {
+        return jsonResponse({ items: [] });
+      }
+      if (url === "/api/materials/pdfs/m-queue/progress" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === "/api/materials/pdfs/m-queue/artifacts" && method === "POST") {
+        return jsonResponse({
+          ...finalArtifact,
+          id: "",
+          status: "generating",
+          current_step: "queued",
+          notes_status: "generating",
+          quiz_status: "generating",
+          graph_status: "generating",
+          notes_html: "",
+          job_id: "job-queue-1",
+          job_status: "queued",
+        });
+      }
+      if (url === "/api/materials/jobs/job-queue-1" && method === "GET") {
+        jobPollCount += 1;
+        if (jobPollCount === 1) {
+          return jsonResponse({
+            id: "job-queue-1",
+            material_id: "m-queue",
+            artifact_id: null,
+            job_type: "artifact_generate",
+            status: "running",
+            attempt_count: 1,
+            max_attempts: 3,
+            reused: false,
+            progress: { stage: "generating", message: "后台处理中…" },
+            result: null,
+            error_code: null,
+            error_message: null,
+            cancel_requested: false,
+            created_at: "2026-12-16T00:00:00Z",
+            started_at: "2026-12-16T00:00:01Z",
+            finished_at: null,
+            updated_at: "2026-12-16T00:00:01Z",
+          });
+        }
+        return jsonResponse({
+          id: "job-queue-1",
+          material_id: "m-queue",
+          artifact_id: "art-real-99",
+          job_type: "artifact_generate",
+          status: "completed",
+          attempt_count: 1,
+          max_attempts: 3,
+          reused: false,
+          progress: { stage: "completed", message: "生成完成" },
+          result: finalArtifact,
+          error_code: null,
+          error_message: null,
+          cancel_requested: false,
+          created_at: "2026-12-16T00:00:00Z",
+          started_at: "2026-12-16T00:00:01Z",
+          finished_at: "2026-12-16T00:00:05Z",
+          updated_at: "2026-12-16T00:00:05Z",
+        });
+      }
+      if (url === "/api/materials/artifacts/art-real-99" && method === "GET") {
+        return jsonResponse(finalArtifact);
+      }
+      return jsonResponse({ detail: `unexpected ${method} ${url}` }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<MaterialWorkspace onStartStudy={vi.fn()} />);
+    await screen.findByRole("heading", { name: "高数队列讲义.pdf" });
+    fireEvent.click(screen.getByRole("button", { name: "生成复习资料" }));
+
+    // 入队后展示队列状态与取消按钮，且绝不拿 job-queue-1 当 artifact_id 请求
+    await screen.findByRole("button", { name: "取消任务" });
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u).includes("/api/materials/artifacts/job-queue-1")),
+    ).toBe(false);
+
+    // 轮询完成后自动拉取真实成果并打开阅读器
+    await screen.findByRole("heading", { name: "极限重点" }, { timeout: 5000 });
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u) === "/api/materials/artifacts/art-real-99"),
+    ).toBe(true);
+  }, 15000);
 });

@@ -27,7 +27,7 @@ from app.model_settings.models import (
 from app.model_settings.repository import ModelSettingsRepository
 from app.model_settings.verifier import DeepSeekKeyVerifier
 from app.quota.errors import TurnInProgressError
-from app.quota.gate import UsageGate
+from app.quota.gate import UsageGate, acquire_personal_key_verify_async
 from app.quota.lease import LeaseRegistry
 from app.security.crypto import KeyCryptoError, mask_api_key
 
@@ -124,8 +124,8 @@ class ModelSettingsService:
 
         self._ensure_not_busy(owner_id)
         before = self._repo.get(owner_id)
-        # 先完成发送前限流记账，再发起出站验证。
-        self._usage_gate.acquire_personal_key_verify(owner_id)
+        # 先在工作线程完成发送前限流记账，再发起出站验证。
+        await acquire_personal_key_verify_async(self._usage_gate, owner_id)
 
         await self._verifier.verify(api_key, base_url=PERSONAL_DEEPSEEK_BASE_URL)
 

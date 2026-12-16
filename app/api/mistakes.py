@@ -31,6 +31,7 @@ from app.mistakes.models import (
 )
 from app.mistakes.service import CorrectionInput, MistakeRecordService
 from app.querying.service import SSE_HEADERS
+from app.quota.gate import ensure_available_async
 from app.sse import encode_sse_event
 from app.streaming import ClosingStreamingResponse
 from app.tutoring.models import Source
@@ -307,11 +308,10 @@ async def correct_record(
         service.freeze_model_context()
         if not records.tutoring_available():
             raise TutoringUnavailableError("辅导模型尚未配置。")
-        if service.billing_source == "personal":
-            gate.ensure_available(user.id, billing_source="personal")
-        else:
-            gate.ensure_available(user.id)
-    except Exception:
+        await ensure_available_async(
+            gate, user.id, billing_source=service.billing_source
+        )
+    except BaseException:
         service.release_record_correction(lease_token)
         raise
 

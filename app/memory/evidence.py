@@ -235,20 +235,25 @@ def _load_evaluation(raw: Any) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _is_pg_conn(connection: Any) -> bool:
+    return not isinstance(connection, sqlite3.Connection)
+
+
 def _attempt_rows(
-    connection: sqlite3.Connection, exercise_ids: list[str]
-) -> dict[str, list[sqlite3.Row]]:
+    connection: Any, exercise_ids: list[str]
+) -> dict[str, list[Any]]:
     if not exercise_ids:
         return {}
-    marks = ",".join("?" for _ in exercise_ids)
+    p = "%s" if _is_pg_conn(connection) else "?"
+    marks = ",".join(p for _ in exercise_ids)
     rows = connection.execute(
         "SELECT id, exercise_id, attempt_no, kind, evaluation_json, "
         "answered_after_revealed, created_at "
         f"FROM exercise_attempts WHERE exercise_id IN ({marks}) "
         "ORDER BY exercise_id, attempt_no",
-        exercise_ids,
+        tuple(exercise_ids),
     ).fetchall()
-    grouped: dict[str, list[sqlite3.Row]] = {}
+    grouped: dict[str, list[Any]] = {}
     for row in rows:
         grouped.setdefault(str(row["exercise_id"]), []).append(row)
     return grouped
@@ -358,7 +363,7 @@ def _standalone_anchor_course(statement: str, original_topic: str | None) -> str
 
 
 def collect_evidence(
-    connection: sqlite3.Connection,
+    connection: Any,
     *,
     owner_id: str,
     course: str | None,
@@ -393,7 +398,7 @@ def collect_evidence(
 
 
 def collect_all(
-    connection: sqlite3.Connection,
+    connection: Any,
     *,
     owner_id: str,
     paper_lookup: PaperLookup,
@@ -404,19 +409,23 @@ def collect_all(
 ) -> EvidenceBundle:
     """投影全部证据（不截断），供课程列表与按课程汇总共同使用。"""
 
+    is_pg = _is_pg_conn(connection)
+    p = "%s" if is_pg else "?"
+    order_tie = "original.id" if is_pg else "original.rowid"
+
     newest_version = {
         str(row["root_problem_id"]): int(row["max_version"])
         for row in connection.execute(
             "SELECT p.root_problem_id, MAX(p.version) AS max_version "
             "FROM problems p JOIN conversations c ON c.id = p.conversation_id "
-            "WHERE c.owner_id = ? GROUP BY p.root_problem_id",
+            f"WHERE c.owner_id = {p} GROUP BY p.root_problem_id",
             (owner_id,),
         ).fetchall()
     }
     record_rows = connection.execute(
         "SELECT r.id, r.problem_id FROM mistake_records r "
         "JOIN conversations c ON c.id = r.conversation_id "
-        "WHERE r.problem_id IS NOT NULL AND c.owner_id = ?",
+        f"WHERE r.problem_id IS NOT NULL AND c.owner_id = {p}",
         (owner_id,),
     ).fetchall()
     record_by_problem = {str(row["problem_id"]): str(row["id"]) for row in record_rows}
@@ -425,9 +434,9 @@ def collect_all(
         "SELECT e.id, e.conversation_id, e.problem_id, e.root_problem_id, "
         "e.knowledge_point, e.statement_text, e.created_at, "
         "p.version AS problem_version, p.source_type, p.statement_text AS problem_statement, "
-        "CASE WHEN p.statement_text LIKE ? THEN ("
+        f"CASE WHEN p.statement_text LIKE {p} THEN ("
         "SELECT original.knowledge_point FROM exercises original WHERE original.problem_id = p.id "
-        "ORDER BY original.created_at, original.rowid LIMIT 1"
+        f"ORDER BY original.created_at, {order_tie} LIMIT 1"
         ") END AS anchor_topic, "
         "p.paper_id AS problem_paper_id, p.source_title, "
         "p.self_reported_understood, "
@@ -439,7 +448,7 @@ def collect_all(
         "LEFT JOIN problems p ON p.id = e.problem_id "
         "LEFT JOIN exercise_question_sources q ON q.exercise_id = e.id "
         "LEFT JOIN conversation_contexts cc ON cc.conversation_id = e.conversation_id "
-        "WHERE c.owner_id = ? "
+        f"WHERE c.owner_id = {p} "
         "ORDER BY e.created_at DESC",
         (f"{_STANDALONE_ANCHOR_PREFIX}%", owner_id),
     ).fetchall()
@@ -478,7 +487,7 @@ def collect_all(
         "cc.confirmed_course AS confirmed_course "
         "FROM problems p JOIN conversations c ON c.id = p.conversation_id "
         "LEFT JOIN conversation_contexts cc ON cc.conversation_id = p.conversation_id "
-        "WHERE p.self_reported_understood = 1 AND c.owner_id = ? "
+        f"WHERE p.self_reported_understood = 1 AND c.owner_id = {p} "
         "AND NOT EXISTS (SELECT 1 FROM exercises e WHERE e.problem_id = p.id) "
         "ORDER BY p.updated_at DESC",
         (owner_id,),
@@ -512,7 +521,7 @@ def collect_all(
 
 
 def _collect_material_quiz_entries(
-    connection: sqlite3.Connection,
+    connection: Any,
     *,
     owner_id: str,
     normalizer: KnowledgeNormalizer,
@@ -521,9 +530,11 @@ def _collect_material_quiz_entries(
 ) -> list[EntryEvidence]:
     """收集个人资料章节测试的作答证据，严格区分首次独立作答与看答案后订正。"""
 
+    is_pg = _is_pg_conn(connection)
+    p = "%s" if is_pg else "?"
     try:
         rows = connection.execute(
-            """
+            f"""
             SELECT a.id AS attempt_id, a.question_id, a.artifact_id, a.is_correct,
                    a.grading_status, a.evaluation_json, a.answered_after_revealed,
                    a.revealed_solution_at, a.created_at, a.updated_at,
@@ -534,7 +545,7 @@ def _collect_material_quiz_entries(
             JOIN material_quiz_questions q ON q.id = a.question_id
             JOIN material_artifacts art ON art.id = a.artifact_id
             JOIN personal_materials m ON m.id = art.material_id
-            WHERE a.owner_id = ? AND m.status = 'active' AND a.grading_status != 'unanswered'
+            WHERE a.owner_id = {p} AND m.status = 'active' AND a.grading_status != 'unanswered'
             ORDER BY a.updated_at DESC
             """,
             (owner_id,),

@@ -28,6 +28,15 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 
 from app.conversations import answer_gate, schema
+from app.db.backend import DatabaseError, DatabaseIntegrityError, advisory_lock_key
+from app.db.pg_schema import initialize_pg_schema, is_compatible_pg_v18
+from app.db.runtime import (
+    StoreHandle,
+    coerce_store_handle,
+    first_col,
+    unwrap_conn,
+    wrap_conn,
+)
 from app.conversations.errors import (
     AttachmentInvalidError,
     AttachmentNotFoundError,
@@ -344,20 +353,25 @@ class ConversationRepository:
 
     def __init__(
         self,
-        db_path: Path,
+        db_path: Path | StoreHandle,
         *,
         owner_id: str | None = None,
         maintenance: bool = False,
     ) -> None:
-        self._db_path = db_path
+        self._store = coerce_store_handle(db_path)
+        self._db_path = self._store.db_path
         self._owner_id = owner_id
         self._maintenance = maintenance
         # 仅在不含 await 的短同步区间使用，允许业务写入与动作检查点原子提交。
-        self._action_connection: ContextVar[sqlite3.Connection | None] = ContextVar("action_connection", default=None)
+        self._action_connection: ContextVar[Any | None] = ContextVar("action_connection", default=None)
 
     @property
-    def db_path(self) -> Path:
+    def db_path(self) -> Path | None:
         return self._db_path
+
+    @property
+    def store(self) -> StoreHandle:
+        return self._store
 
     @property
     def owner_id(self) -> str | None:
@@ -366,10 +380,10 @@ class ConversationRepository:
     def scoped(self, owner_id: str) -> "ConversationRepository":
         if not owner_id:
             raise ConversationStorageError("缺少用户身份，不能访问学习数据。")
-        return ConversationRepository(self._db_path, owner_id=owner_id)
+        return ConversationRepository(self._store, owner_id=owner_id)
 
     @classmethod
-    def for_maintenance(cls, db_path: Path) -> "ConversationRepository":
+    def for_maintenance(cls, db_path: Path | StoreHandle) -> "ConversationRepository":
         """仅供启动维护/迁移使用；不暴露给 HTTP/Agent。"""
 
         return cls(db_path, maintenance=True)
@@ -418,9 +432,10 @@ class ConversationRepository:
     # ------------------------------------------------------------------
 
     def _open(self) -> sqlite3.Connection:
+        assert self._store.db_path is not None
         try:
             connection = sqlite3.connect(
-                self._db_path,
+                self._store.db_path,
                 timeout=CONNECT_TIMEOUT_SECONDS,
             )
         except (sqlite3.Error, OSError) as exc:
@@ -436,59 +451,99 @@ class ConversationRepository:
         return connection
 
     @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection]:
-        if self._action_connection.get() is not None:
-            yield self._action_connection.get()
+    def _read(self) -> Iterator[Any]:
+        active = self._action_connection.get()
+        if active is not None:
+            yield active
             return
-        connection = self._open()
+        if not self._store.is_postgres:
+            connection = self._open()
+            try:
+                yield connection
+            except sqlite3.Error as exc:
+                raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+            finally:
+                connection.close()
+            return
         try:
-            yield connection
-        except sqlite3.Error as exc:
+            with self._store.read_conn(timeout=CONNECT_TIMEOUT_SECONDS) as connection:
+                yield wrap_conn(connection)
+        except (
+            ConversationNotFoundError,
+            ConversationConflictError,
+            ConversationStorageError,
+            ProblemNotFoundError,
+            AttachmentNotFoundError,
+            AttachmentInvalidError,
+            AttachmentTooLargeError,
+            MistakeRecordNotFoundError,
+            MistakeRecordConflictError,
+            TurnInProgressError,
+        ):
+            raise
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
             raise ConversationStorageError(_STORAGE_MESSAGE) from exc
-        finally:
-            connection.close()
 
     @contextmanager
-    def _write(self, *, temp_in_memory: bool = False) -> Iterator[sqlite3.Connection]:
-        if self._action_connection.get() is not None:
-            yield self._action_connection.get()
+    def _write(self, *, temp_in_memory: bool = False) -> Iterator[Any]:
+        active = self._action_connection.get()
+        if active is not None:
+            yield active
             return
-        connection = self._open()
-        try:
-            if temp_in_memory:
-                connection.execute("PRAGMA temp_store = MEMORY")
-            connection.execute("BEGIN IMMEDIATE")
-        except sqlite3.Error as exc:
-            connection.close()
-            raise ConversationStorageError(_STORAGE_MESSAGE) from exc
-
-        try:
-            yield connection
-        except (ConversationConflictError, AttachmentInvalidError):
-            with suppress(sqlite3.Error):
-                connection.rollback()
-            raise
-        except sqlite3.IntegrityError:
-            with suppress(sqlite3.Error):
-                connection.rollback()
-            raise
-        except sqlite3.Error as exc:
-            with suppress(sqlite3.Error):
-                connection.rollback()
-            raise ConversationStorageError(_STORAGE_MESSAGE) from exc
-        except BaseException:
-            with suppress(sqlite3.Error):
-                connection.rollback()
-            raise
-        else:
+        if not self._store.is_postgres:
+            connection = self._open()
             try:
-                connection.commit()
+                if temp_in_memory:
+                    connection.execute("PRAGMA temp_store = MEMORY")
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                connection.close()
+                raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+            try:
+                yield connection
+            except (ConversationConflictError, AttachmentInvalidError, sqlite3.IntegrityError):
+                with suppress(sqlite3.Error):
+                    connection.rollback()
+                raise
             except sqlite3.Error as exc:
                 with suppress(sqlite3.Error):
                     connection.rollback()
                 raise ConversationStorageError(_STORAGE_MESSAGE) from exc
-        finally:
-            connection.close()
+            except BaseException:
+                with suppress(sqlite3.Error):
+                    connection.rollback()
+                raise
+            else:
+                try:
+                    connection.commit()
+                except sqlite3.Error as exc:
+                    with suppress(sqlite3.Error):
+                        connection.rollback()
+                    raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+            finally:
+                connection.close()
+            return
+
+        try:
+            with self._store.write_tx(timeout=CONNECT_TIMEOUT_SECONDS) as connection:
+                yield wrap_conn(connection)
+        except (
+            ConversationNotFoundError,
+            ConversationConflictError,
+            ConversationStorageError,
+            ProblemNotFoundError,
+            AttachmentNotFoundError,
+            AttachmentInvalidError,
+            AttachmentTooLargeError,
+            MistakeRecordNotFoundError,
+            MistakeRecordConflictError,
+            TurnInProgressError,
+            sqlite3.IntegrityError,
+            DatabaseIntegrityError,
+        ):
+            raise
+        except (sqlite3.Error, DatabaseError, OSError) as exc:
+            raise ConversationStorageError(_STORAGE_MESSAGE) from exc
 
     # ------------------------------------------------------------------
     # 初始化
@@ -497,6 +552,19 @@ class ConversationRepository:
     def initialize(
         self, *, migration_owner: schema.SchemaOwner | None = None
     ) -> None:
+        if self._store.is_postgres:
+            try:
+                with self._store.write_tx() as conn:
+                    initialize_pg_schema(conn)
+                    ok, msg = is_compatible_pg_v18(conn)
+                    if not ok:
+                        raise ConversationStorageError(f"PostgreSQL 学习库结构不兼容：{msg}")
+            except ConversationStorageError:
+                raise
+            except (DatabaseError, OSError) as exc:
+                raise ConversationStorageError(_STORAGE_MESSAGE) from exc
+            return
+        assert self._db_path is not None
         schema.initialize_database(
             self._db_path, migration_owner=migration_owner
         )
@@ -513,7 +581,7 @@ class ConversationRepository:
 
     def save_recovery_on(
         self,
-        connection: sqlite3.Connection,
+        connection: Any,
         conversation_id: str,
         request_id: str,
         recovery: dict,
@@ -522,6 +590,7 @@ class ConversationRepository:
     ) -> None:
         """在调用方已开启的写事务内保存恢复记录。"""
 
+        connection = wrap_conn(connection)
         self._assert_conversation_owned(connection, conversation_id)
         row = connection.execute(
             "SELECT output_json FROM conversation_turns WHERE conversation_id=? AND request_id=? AND status='running'",
@@ -753,6 +822,9 @@ class ConversationRepository:
         )
 
         with self._write() as connection:
+            if self._store.is_postgres:
+                lk = advisory_lock_key("conv:turn", conversation_id)
+                unwrap_conn(connection).execute("SELECT pg_advisory_xact_lock(%s)", (lk,))
             conversation = connection.execute(
                 "SELECT title FROM conversations WHERE id = ?"
                 + (" AND owner_id = ?" if self._owner_id is not None else ""),
@@ -762,13 +834,18 @@ class ConversationRepository:
             if conversation is None:
                 raise ConversationNotFoundError("会话不存在。")
 
-            next_seq = connection.execute(
-                """
-                SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_turns
-                WHERE conversation_id = ?
-                """,
-                (conversation_id,),
-            ).fetchone()[0]
+            next_seq = int(
+                first_col(
+                    connection.execute(
+                        """
+                        SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM conversation_turns
+                        WHERE conversation_id = ?
+                        """,
+                        (conversation_id,),
+                    ).fetchone()
+                )
+                or 1
+            )
 
             title = conversation["title"]
             if title == DEFAULT_TITLE:
@@ -780,14 +857,17 @@ class ConversationRepository:
             )
 
             try:
-                cursor = connection.execute(
-                    """
+                insert_sql = """
                     INSERT INTO conversation_turns (
                         conversation_id, request_id, seq, query, status,
                         kind, input_json, started_at, output_json,
                         billing_source, credential_version
                     ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)
-                    """,
+                    """
+                if self._store.is_postgres:
+                    insert_sql += " RETURNING id"
+                cursor = connection.execute(
+                    insert_sql,
                     (
                         conversation_id,
                         request_id,
@@ -802,14 +882,19 @@ class ConversationRepository:
                         effective_credential_version,
                     ),
                 )
-            except sqlite3.IntegrityError as exc:
+                turn_row_id = (
+                    int(first_col(cursor.fetchone()))
+                    if self._store.is_postgres
+                    else cursor.lastrowid
+                )
+            except (sqlite3.IntegrityError, DatabaseIntegrityError) as exc:
                 raise ConversationConflictError(
                     "该会话已有一轮正在执行，或该请求已经提交。"
                 ) from exc
 
             self._link_turn_attachments(
                 connection,
-                cursor.lastrowid,
+                turn_row_id,
                 conversation_id,
                 attachments,
             )
@@ -831,7 +916,7 @@ class ConversationRepository:
                             now,
                         ),
                     )
-                except sqlite3.IntegrityError as exc:
+                except (sqlite3.IntegrityError, DatabaseIntegrityError) as exc:
                     raise TurnInProgressError(
                         "你已有一轮正在处理，请等待完成或先停止。"
                     ) from exc
@@ -873,7 +958,7 @@ class ConversationRepository:
                         now,
                     ),
                 )
-            except sqlite3.IntegrityError as exc:
+            except (sqlite3.IntegrityError, DatabaseIntegrityError) as exc:
                 raise TurnInProgressError(
                     "你已有一轮正在处理，请等待完成或先停止。"
                 ) from exc
@@ -906,7 +991,7 @@ class ConversationRepository:
                         _now(),
                     ),
                 )
-            except sqlite3.IntegrityError as exc:
+            except (sqlite3.IntegrityError, DatabaseIntegrityError) as exc:
                 raise TurnInProgressError(
                     "你已有一轮正在处理，请等待完成或先停止。"
                 ) from exc
@@ -965,6 +1050,53 @@ class ConversationRepository:
                 tuple(params),
             )
         return released
+
+    def recover_node_turns(self, node_id: str) -> dict[str, int]:
+        """多进程节点级启动/退出恢复：仅清理归属本节点（精确前缀 ``<node_id>:``）的占用与运行轮次。
+
+        使用 ``substr(lease_token, 1, len(prefix)) = prefix`` 做字面量前缀比对，
+        杜绝 ``LIKE`` 通配符（例如 ``api_1`` 误匹配 ``api-1``），且绝不中断或删除其他
+        存活 API 进程持有的账号占用和在途轮次。
+        """
+
+        clean = (node_id or "").strip()
+        if not clean:
+            return {"released_leases": 0, "interrupted_turns": 0}
+        prefix = f"{clean}:"
+        prefix_len = len(prefix)
+        now = _now()
+        with self._write() as connection:
+            rows = connection.execute(
+                "SELECT lease_token, conversation_id, request_id "
+                "FROM user_active_turns WHERE substr(lease_token, 1, ?) = ?",
+                (prefix_len, prefix),
+            ).fetchall()
+            if not rows:
+                return {"released_leases": 0, "interrupted_turns": 0}
+            interrupted = 0
+            for row in rows:
+                cur = connection.execute(
+                    """
+                    UPDATE conversation_turns
+                    SET status = 'interrupted', finished_at = ?
+                    WHERE conversation_id = ? AND request_id = ? AND status = 'running'
+                    """,
+                    (now, row["conversation_id"], row["request_id"]),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    interrupted += int(cur.rowcount)
+                    connection.execute(
+                        "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                        (now, row["conversation_id"]),
+                    )
+            del_cur = connection.execute(
+                "DELETE FROM user_active_turns WHERE substr(lease_token, 1, ?) = ?",
+                (prefix_len, prefix),
+            )
+            return {
+                "released_leases": int(del_cur.rowcount or len(rows)),
+                "interrupted_turns": interrupted,
+            }
 
     def complete_turn(
         self,
@@ -1196,11 +1328,16 @@ class ConversationRepository:
         with self._write() as connection:
             self._assert_conversation_owned(connection, conversation_id)
 
-            pending = connection.execute(
-                "SELECT COUNT(*) FROM attachments "
-                "WHERE conversation_id = ? AND pending = 1",
-                (conversation_id,),
-            ).fetchone()[0]
+            pending = int(
+                first_col(
+                    connection.execute(
+                        "SELECT COUNT(*) AS n FROM attachments "
+                        "WHERE conversation_id = ? AND pending = 1",
+                        (conversation_id,),
+                    ).fetchone()
+                )
+                or 0
+            )
             if pending >= 20:
                 raise AttachmentInvalidError("待提交图片过多，请先发送或稍后再试。")
 
@@ -1411,9 +1548,10 @@ class ConversationRepository:
                 raise AttachmentNotFoundError("图片不存在。")
             connection.execute(
                 """
-                INSERT OR IGNORE INTO turn_attachments
+                INSERT INTO turn_attachments
                     (turn_id, attachment_id, role)
                 VALUES (?, ?, ?)
+                ON CONFLICT DO NOTHING
                 """,
                 (turn_id, attachment_id, role),
             )
@@ -1549,11 +1687,11 @@ class ConversationRepository:
         owner_sql, owner_params = self._owner_filter("problems")
         with self._read() as connection:
             row = connection.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM problems "
+                "SELECT COALESCE(MAX(version), 0) AS n FROM problems "
                 "WHERE root_problem_id = ?" + owner_sql,
                 (root_problem_id, *owner_params),
             ).fetchone()
-        return int(row[0])
+        return int(first_col(row) or 0)
 
     def latest_explained_problem(self, root_problem_id: str) -> ProblemRecord | None:
         owner_sql, owner_params = self._owner_filter("problems")
@@ -1658,11 +1796,11 @@ class ConversationRepository:
         else:
             root_id = problem.root_problem_id
             row = connection.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM problems "
+                "SELECT COALESCE(MAX(version), 0) AS n FROM problems "
                 "WHERE root_problem_id = ? AND conversation_id = ?",
                 (root_id, conversation_id),
             ).fetchone()
-            version = int(row[0]) + 1
+            version = int(first_col(row) or 0) + 1
             if problem.supersedes_problem_id:
                 connection.execute(
                     "UPDATE problems SET active = 0 "
@@ -1930,10 +2068,10 @@ class ConversationRepository:
                 (conversation_id,),
             )
             row = connection.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM problems WHERE root_problem_id = ? AND conversation_id = ?",
+                "SELECT COALESCE(MAX(version), 0) AS n FROM problems WHERE root_problem_id = ? AND conversation_id = ?",
                 (root_id, conversation_id),
             ).fetchone()
-            version = int(row[0]) + 1
+            version = int(first_col(row) or 0) + 1
 
             connection.execute(
                 """
@@ -2240,10 +2378,13 @@ class ConversationRepository:
         owner_sql, owner_params = self._owner_filter("mistake_records")
         with self._read() as connection:
             total = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM mistake_records WHERE 1=1" + owner_sql,
-                    owner_params,
-                ).fetchone()[0]
+                first_col(
+                    connection.execute(
+                        "SELECT COUNT(*) AS n FROM mistake_records WHERE 1=1" + owner_sql,
+                        owner_params,
+                    ).fetchone()
+                )
+                or 0
             )
             rows = connection.execute(
                 f"""
@@ -2551,8 +2692,13 @@ class ConversationRepository:
         assistant_message: str,
         composite_results: list[ActionResultItem],
         title_hint: str | None = None,
+        conn: Any | None = None,
     ) -> str:
-        """在会话内追加一条已完成的个人资料操作展示轮次（不调用模型、不计入运行中占用）。"""
+        """在会话内追加一条已完成的个人资料操作展示轮次（不调用模型、不计入运行中占用）。
+
+        当传入外层事务连接 ``conn`` 时，复用该外层事务（不另起事务/提交），用于与队列
+        ``complete_job`` 在同一数据库事务内原子提交。
+        """
 
         now = _now()
         canonical = query_input(query)
@@ -2564,7 +2710,7 @@ class ConversationRepository:
         }
         output_json = json.dumps(output_payload, ensure_ascii=False)
 
-        with self._write() as connection:
+        def _write_turn(connection: Any) -> None:
             owner_sql, owner_params = self._owner_filter("conversations", column="id")
             conversation = connection.execute(
                 "SELECT title FROM conversations WHERE id = ?" + owner_sql,
@@ -2573,10 +2719,18 @@ class ConversationRepository:
             if conversation is None:
                 raise ConversationNotFoundError("会话不存在。")
 
-            next_seq = connection.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_turns WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()[0]
+            if self._store.is_postgres:
+                lk = advisory_lock_key("conv:turn", conversation_id)
+                unwrap_conn(connection).execute("SELECT pg_advisory_xact_lock(%s)", (lk,))
+            next_seq = int(
+                first_col(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM conversation_turns WHERE conversation_id = ?",
+                        (conversation_id,),
+                    ).fetchone()
+                )
+                or 1
+            )
 
             title = conversation["title"]
             if title == DEFAULT_TITLE and title_hint:
@@ -2604,6 +2758,13 @@ class ConversationRepository:
                     now,
                 ),
             )
+
+        if conn is not None:
+            self._store.assert_same_backend(conn)
+            _write_turn(wrap_conn(conn))
+        else:
+            with self._write() as connection:
+                _write_turn(connection)
         return request_id
 
     def append_completed_plan_question_turn(
@@ -2662,10 +2823,18 @@ class ConversationRepository:
             if conversation is None:
                 raise ConversationNotFoundError("会话不存在。")
 
-            next_seq = connection.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_turns WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()[0]
+            if self._store.is_postgres:
+                lk = advisory_lock_key("conv:turn", conversation_id)
+                unwrap_conn(connection).execute("SELECT pg_advisory_xact_lock(%s)", (lk,))
+            next_seq = int(
+                first_col(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM conversation_turns WHERE conversation_id = ?",
+                        (conversation_id,),
+                    ).fetchone()
+                )
+                or 1
+            )
 
             title = conversation["title"]
             if title == DEFAULT_TITLE:
@@ -2970,15 +3139,25 @@ class ConversationRepository:
             )
             if turn.retryable:
                 with self._read() as connection:
-                    retried = connection.execute(
-                        """SELECT seq FROM conversation_turns WHERE conversation_id=?
-                           AND json_valid(input_json) AND json_extract(input_json, '$.retry_of')=?
-                           ORDER BY seq DESC LIMIT 1""", (row["conversation_id"], turn.request_id),
-                    ).fetchone()
-                if retried:
-                    turn.retried_by_seq = retried["seq"]
+                    cand_rows = connection.execute(
+                        """SELECT seq, input_json FROM conversation_turns
+                           WHERE conversation_id = ? AND input_json IS NOT NULL
+                           ORDER BY seq DESC""",
+                        (row["conversation_id"],),
+                    ).fetchall()
+                retried_seq: int | None = None
+                for cand in cand_rows:
+                    try:
+                        parsed_in = json.loads(str(cand["input_json"]))
+                    except ValueError:
+                        continue
+                    if isinstance(parsed_in, dict) and parsed_in.get("retry_of") == turn.request_id:
+                        retried_seq = int(cand["seq"])
+                        break
+                if retried_seq is not None:
+                    turn.retried_by_seq = retried_seq
                     turn.retryable = False
-                    turn.retry_hint = f"该轮次已重试，请查看第 {retried['seq']} 轮的结果。"
+                    turn.retry_hint = f"该轮次已重试，请查看第 {retried_seq} 轮的结果。"
             return turn
         except ValueError as exc:
             raise ConversationStorageError(_CORRUPT_MESSAGE) from exc
@@ -3504,9 +3683,10 @@ class ConversationRepository:
         for attachment_id, role in attachments:
             connection.execute(
                 """
-                INSERT OR IGNORE INTO exercise_attempt_attachments (
+                INSERT INTO exercise_attempt_attachments (
                     attempt_id, attachment_id, role
                 ) VALUES (?, ?, ?)
+                ON CONFLICT DO NOTHING
                 """,
                 (attempt_id, attachment_id, role),
             )
@@ -3514,12 +3694,13 @@ class ConversationRepository:
             # 兼容旧入口：作答图片可能先挂在 exercises 上。
             connection.execute(
                 """
-                INSERT OR IGNORE INTO exercise_attempt_attachments (
+                INSERT INTO exercise_attempt_attachments (
                     attempt_id, attachment_id, role
                 )
                 SELECT ?, attachment_id, role
                 FROM exercise_attachments
                 WHERE exercise_id = ?
+                ON CONFLICT DO NOTHING
                 """,
                 (attempt_id, exercise_id),
             )
@@ -3527,12 +3708,13 @@ class ConversationRepository:
             previous_id = rows[-1]["id"]
             connection.execute(
                 """
-                INSERT OR IGNORE INTO exercise_attempt_attachments (
+                INSERT INTO exercise_attempt_attachments (
                     attempt_id, attachment_id, role
                 )
                 SELECT ?, attachment_id, role
                 FROM exercise_attempt_attachments
                 WHERE attempt_id = ?
+                ON CONFLICT DO NOTHING
                 """,
                 (attempt_id, previous_id),
             )
@@ -3594,9 +3776,10 @@ class ConversationRepository:
         for attachment_id, role in attachments:
             connection.execute(
                 """
-                INSERT OR IGNORE INTO exercise_attempt_attachments (
+                INSERT INTO exercise_attempt_attachments (
                     attempt_id, attachment_id, role
                 ) VALUES (?, ?, ?)
+                ON CONFLICT DO NOTHING
                 """,
                 (attempt_id, attachment_id, role),
             )
@@ -3966,8 +4149,9 @@ class ConversationRepository:
                     raise AttachmentNotFoundError("图片不存在。")
                 connection.execute(
                     """
-                    INSERT OR IGNORE INTO exercise_attachments (exercise_id, attachment_id, role)
+                    INSERT INTO exercise_attachments (exercise_id, attachment_id, role)
                     VALUES (?, ?, ?)
+                    ON CONFLICT DO NOTHING
                     """,
                     (exercise_id, aid, role),
                 )
@@ -4538,12 +4722,13 @@ class ConversationRepository:
 
     def _recent_question_contexts(self, conversation_id: str) -> list[dict[str, Any]]:
         owner_sql, owner_params = self._owner_filter("conversation_turns")
+        tie_col = "id" if self._store.is_postgres else "rowid"
         with self._read() as connection:
             rows = connection.execute(
                 "SELECT output_json FROM conversation_turns "
                 "WHERE conversation_id = ? AND output_json IS NOT NULL "
                 + owner_sql
-                + " ORDER BY seq DESC, rowid DESC LIMIT 50",
+                + f" ORDER BY seq DESC, {tie_col} DESC LIMIT 50",
                 (conversation_id, *owner_params),
             ).fetchall()
         contexts: list[dict[str, Any]] = []
@@ -4561,13 +4746,14 @@ class ConversationRepository:
         消息”的历史处理。
         """
 
+        tie_col = "id" if self._store.is_postgres else "rowid"
         with self._read() as connection:
             owner_sql, owner_params = self._owner_filter("conversation_turns")
             rows = connection.execute(
                 "SELECT request_id, output_json FROM conversation_turns "
                 "WHERE conversation_id = ? AND output_json IS NOT NULL "
                 + owner_sql
-                + " ORDER BY seq ASC, rowid ASC",
+                + f" ORDER BY seq ASC, {tie_col} ASC",
                 (conversation_id, *owner_params),
             ).fetchall()
         transcripts: dict[str, dict[str, Any]] = {}
@@ -4628,27 +4814,23 @@ class ConversationRepository:
         content_sha256: str | None = None,
     ) -> QuestionSelection | None:
         owner_sql, owner_params = self._owner_filter("question_selections")
+        tie_col = "id" if self._store.is_postgres else "rowid"
+        clauses = ["conversation_id = ?", "question_id = ?"]
+        params: list[Any] = [conversation_id, question_id]
+        if build_id is not None:
+            clauses.append("build_id = ?")
+            params.append(build_id)
+        if content_sha256 is not None:
+            clauses.append("content_sha256 = ?")
+            params.append(content_sha256)
+        params.extend(owner_params)
         with self._read() as connection:
             row = connection.execute(
-                """
-                SELECT * FROM question_selections
-                WHERE conversation_id = ? AND question_id = ?
-                  AND (? IS NULL OR build_id = ?)
-                  AND (? IS NULL OR content_sha256 = ?)
-                """
+                "SELECT * FROM question_selections WHERE "
+                + " AND ".join(clauses)
                 + owner_sql
-                + """
-                ORDER BY created_at DESC, rowid DESC LIMIT 1
-                """,
-                (
-                    conversation_id,
-                    question_id,
-                    build_id,
-                    build_id,
-                    content_sha256,
-                    content_sha256,
-                    *owner_params,
-                ),
+                + f" ORDER BY created_at DESC, {tie_col} DESC LIMIT 1",
+                tuple(params),
             ).fetchone()
         return None if row is None else self._row_to_question_selection(row)
 
@@ -4677,6 +4859,7 @@ class ConversationRepository:
         历史题干会被新版本替换。
         """
 
+        tie_col = "id" if self._store.is_postgres else "rowid"
         with self._read() as connection:
             owner_sql, owner_params = self._owner_filter("question_selections")
             row = connection.execute(
@@ -4686,8 +4869,8 @@ class ConversationRepository:
                   AND build_id = ? AND content_sha256 = ?
                 """
                 + owner_sql
-                + """
-                ORDER BY created_at ASC, rowid ASC LIMIT 1
+                + f"""
+                ORDER BY created_at ASC, {tie_col} ASC LIMIT 1
                 """,
                 (conversation_id, question_id, build_id, content_sha256, *owner_params),
             ).fetchone()
@@ -4732,18 +4915,20 @@ class ConversationRepository:
 
         now = _now()
         owner_sql, owner_params = self._owner_filter("question_selections")
+        tie_col = "id" if self._store.is_postgres else "rowid"
+        clauses = ["conversation_id = ?", "question_id = ?"]
+        params: list[Any] = [conversation_id, question_id]
+        if selection_id is not None:
+            clauses.append("id = ?")
+            params.append(selection_id)
+        params.extend(owner_params)
         with self._write() as connection:
             row = connection.execute(
-                """
-                SELECT * FROM question_selections
-                WHERE conversation_id = ? AND question_id = ?
-                  AND (? IS NULL OR id = ?)
-                """
+                "SELECT * FROM question_selections WHERE "
+                + " AND ".join(clauses)
                 + owner_sql
-                + """
-                ORDER BY created_at DESC, rowid DESC LIMIT 1
-                """,
-                (conversation_id, question_id, selection_id, selection_id, *owner_params),
+                + f" ORDER BY created_at DESC, {tie_col} DESC LIMIT 1",
+                tuple(params),
             ).fetchone()
             if row is None:
                 return None

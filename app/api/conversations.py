@@ -232,12 +232,13 @@ def get_conversation_service_state(
     """
 
     state: ConversationStoreState = request.app.state.conversation_store
-    if state.db_path is None or state.error is not None:
+    effective_store = state.effective_store
+    if effective_store is None or state.error is not None:
         return ConversationServiceState(
             service=None,
             error=state.error or "本地学习数据暂时不可用，请稍后再试。",
         )
-    repository = ConversationRepository(state.db_path).scoped(user.id)
+    repository = ConversationRepository(effective_store).scoped(user.id)
 
     client = getattr(request.app.state, "model_http_client", None)
     quota = getattr(request.app.state, "usage_gate", None)
@@ -329,7 +330,7 @@ def get_conversation_service_state(
         request.app.state, "question_runtime", None
     )
     memory = LearningMemoryService(
-        state.db_path, papers=papers, owner_id=user.id
+        effective_store, papers=papers, owner_id=user.id
     )
     return ConversationServiceState(
         service=ConversationService(
@@ -927,6 +928,27 @@ async def generate_conversation_material_artifact(
             else min(detail.material.page_count, max_range)
         )
     )
+    from app.api.materials import _use_worker_queue, enqueue_artifact_job_view
+
+    if _use_worker_queue(request):
+        try:
+            queued_artifact = await enqueue_artifact_job_view(
+                request=request,
+                user=user,
+                material_id=str(material_id),
+                start_page=start_page,
+                end_page=end_page,
+                outputs=list(body.outputs),
+                course_hint=body.course_hint,
+                conversation_id=str(conversation_id),
+                coverage_mode=body.coverage_mode,
+            )
+        except MaterialCoverageRequiredError as exc:
+            raise HTTPException(status_code=409, detail=exc.detail()) from exc
+        return ConversationMaterialGenerateResponse(
+            artifact=queued_artifact,
+            turn_request_id=None,
+        )
     tasks = _material_turn_tasks(request)
     task_request_id = str(uuid4())
     task_key = (user.id, str(conversation_id), task_request_id)
@@ -1018,7 +1040,55 @@ async def get_conversation_material_progress(
     conv_svc = require_service(state)
     await run_in_threadpool(conv_svc._require_owned_conversation, str(conversation_id))
     material_service = _material_service(request, user)
-    items = material_service.list_conversation_progress(str(conversation_id))
+    items = list(material_service.list_conversation_progress(str(conversation_id)))
+    existing_ids = {it.task_id for it in items}
+    try:
+        from datetime import datetime, timezone
+        from app.api.materials import _job_queue
+        from app.materials.models import MaterialProgressItem
+
+        queue = _job_queue(request)
+        q_jobs = queue.list_active_jobs_for_conversation(user.id, str(conversation_id))
+        for job in q_jobs:
+            if job.id in existing_ids:
+                continue
+            payload = job.payload or {}
+            prog = job.progress or {}
+            pages = payload.get("pages") or []
+            start_page = int(payload.get("start_page") or (min(pages) if pages else 1))
+            end_page = int(payload.get("end_page") or (max(pages) if pages else start_page))
+            outputs = [o for o in (payload.get("outputs") or []) if o in ("notes", "quiz", "graph")]
+            try:
+                mat_name = material_service.get_material_detail(job.material_id).material.display_name
+            except Exception:
+                mat_name = ""
+            try:
+                updated_at = datetime.fromisoformat(job.updated_at)
+            except ValueError:
+                updated_at = datetime.now(timezone.utc)
+            items.append(
+                MaterialProgressItem(
+                    task_id=job.id,
+                    conversation_id=str(conversation_id),
+                    material_id=job.material_id,
+                    material_name=mat_name,
+                    kind="ocr" if job.job_type == "pdf_ocr" else "generate",
+                    start_page=start_page,
+                    end_page=end_page,
+                    outputs=outputs,
+                    stage=str(prog.get("stage") or job.status),
+                    stage_label=str(
+                        prog.get("message")
+                        or ("任务排队中…" if job.status == "queued" else "后台处理中…")
+                    ),
+                    ocr_total=len(pages) if job.job_type == "pdf_ocr" else 0,
+                    job_id=job.id,
+                    cancel_requested=job.cancel_requested_at is not None,
+                    updated_at=updated_at,
+                )
+            )
+    except Exception:
+        pass
     chat_turn_request_id = next(
         (
             request_id
@@ -1065,12 +1135,12 @@ def list_pending_actions(
     user: Annotated[User, Depends(require_user)],
 ) -> list[PendingActionView]:
     store = getattr(request.app.state, "conversation_store", None)
-    db_path = getattr(store, "db_path", None)
-    if db_path is None or getattr(store, "error", None) is not None:
+    effective = getattr(store, "effective_store", None) or getattr(store, "db_path", None)
+    if effective is None or getattr(store, "error", None) is not None:
         raise HTTPException(status_code=503, detail="本地学习数据暂时不可用。")
-    if ConversationRepository(db_path, owner_id=user.id).get_conversation(str(conversation_id)) is None:
+    if ConversationRepository(effective, owner_id=user.id).get_conversation(str(conversation_id)) is None:
         raise HTTPException(status_code=404, detail="会话不存在。")
-    return PendingActionService(db_path).list_for_conversation(
+    return PendingActionService(effective).list_for_conversation(
         user.id, str(conversation_id)
     )
 
@@ -1092,7 +1162,7 @@ async def confirm_pending_action(
     ],
 ) -> PendingActionActionResponse:
     service = require_service(state)
-    db_path = service._repository.db_path
+    db_path = getattr(service._repository, "store", None) or service._repository.db_path
     pa_svc = PendingActionService(db_path)
 
     verified_card: QuestionCard | None = None
@@ -1204,23 +1274,64 @@ async def confirm_pending_action(
                 raise PendingActionError(422, "MEMORY_CORRECTION_UNSUPPORTED", str(exc)) from exc
 
         if view.action_type == "material_generate":
+            from app.api.materials import _use_worker_queue, enqueue_artifact_job_view
+
             mat_svc = _material_service(request, user)
             material_id = str(params.get("material_id") or view.target_ref or "")
+            start_page = int(params.get("start_page") or 1)
+            end_page = int(params.get("end_page") or 1)
+            course_hint = params.get("course_hint")
+            outputs = list(params.get("outputs") or ["notes"])
+            coverage_mode = params.get("coverage_mode", "full")
+
+            if _use_worker_queue(request):
+                try:
+                    queued = await enqueue_artifact_job_view(
+                        request=request,
+                        user=user,
+                        material_id=material_id,
+                        start_page=start_page,
+                        end_page=end_page,
+                        outputs=outputs,
+                        course_hint=course_hint,
+                        conversation_id=str(conversation_id),
+                        coverage_mode=coverage_mode,
+                    )
+                except MaterialCoverageRequiredError as exc:
+                    raise HTTPException(status_code=409, detail=exc.detail()) from exc
+                job_status = queued.job_status or "queued"
+                return {
+                    "queued": True,
+                    "job_id": queued.job_id,
+                    "job_status": job_status,
+                    "artifact_id": queued.id or None,
+                    "material_id": queued.material_id,
+                    "title": queued.title,
+                    "start_page": queued.start_page,
+                    "end_page": queued.end_page,
+                    "status": job_status,
+                    "outputs": outputs,
+                    "reused": bool(queued.reused),
+                    "message": (
+                        f"《{queued.title}》第 {queued.start_page}–{queued.end_page} 页生成任务已加入后台队列，"
+                        "完成后成果会自动出现在当前会话。"
+                    ),
+                }
+
             try:
                 artifact = await mat_svc.generate_or_get_artifact(
                     material_id,
-                    start_page=int(params.get("start_page") or 1),
-                    end_page=int(params.get("end_page") or 1),
-                    course_hint=params.get("course_hint"),
-                    outputs=list(params.get("outputs") or ["notes"]),
+                    start_page=start_page,
+                    end_page=end_page,
+                    course_hint=course_hint,
+                    outputs=outputs,
                     conversation_id=str(conversation_id),
-                    coverage_mode=params.get("coverage_mode", "full"),
+                    coverage_mode=coverage_mode,
                 )
             except MaterialCoverageRequiredError as exc:
                 raise HTTPException(status_code=409, detail=exc.detail()) from exc
             if artifact.status == "generating":
                 raise PendingActionError(409, "MATERIAL_IN_PROGRESS", "资料正在生成，请稍后重试以查看成果。")
-            outputs = list(params.get("outputs") or ["notes"])
             receipt_turn = service.record_material_artifact_turn(str(conversation_id), artifact=artifact, outputs=outputs)
             ready = all(getattr(artifact, f"{kind}_status", None) == "ready" for kind in outputs)
             message = "复习成果已就绪" if ready else "部分或全部产物未完成，可在成果卡查看详情并重试"
@@ -1314,11 +1425,11 @@ def cancel_pending_action(
     user: Annotated[User, Depends(require_user)],
 ) -> PendingActionActionResponse:
     store = getattr(request.app.state, "conversation_store", None)
-    db_path = getattr(store, "db_path", None)
-    if db_path is None or getattr(store, "error", None) is not None:
+    effective = getattr(store, "effective_store", None) or getattr(store, "db_path", None)
+    if effective is None or getattr(store, "error", None) is not None:
         raise HTTPException(status_code=503, detail="本地学习数据暂时不可用。")
     try:
-        return PendingActionService(db_path).cancel(
+        return PendingActionService(effective).cancel(
             owner_id=user.id,
             conversation_id=str(conversation_id),
             action_id=str(action_id),
@@ -1345,9 +1456,9 @@ def report_client_metrics(
     from app.tracing.repository import TraceRepository
 
     store = getattr(request.app.state, "conversation_store", None)
-    db_path = getattr(store, "db_path", None)
-    if db_path is not None and getattr(store, "error", None) is None:
-        updated = TraceRepository(db_path).update_client_metrics(
+    effective = getattr(store, "effective_store", None) or getattr(store, "db_path", None)
+    if effective is not None and getattr(store, "error", None) is None:
+        updated = TraceRepository(effective).update_client_metrics(
             owner_id=user.id,
             conversation_id=str(conversation_id),
             request_id=str(request_id),

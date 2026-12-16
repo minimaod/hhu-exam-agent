@@ -497,11 +497,11 @@ class ReviewLoopMixin:
         state: _RunState,
     ) -> None:
         recorder: TraceRecorder | None = None
-        db_path = getattr(self._repository, "db_path", None)
+        store = getattr(self._repository, "store", None) or getattr(self._repository, "db_path", None)
         owner_id = getattr(self._repository, "owner_id", None)
-        if db_path is not None and owner_id:
+        if store is not None and owner_id:
             with suppress(Exception):
-                recorder = TraceRepository(db_path).create_recorder(
+                recorder = TraceRepository(store).create_recorder(
                     owner_id=owner_id,
                     conversation_id=prepared.conversation_id,
                     request_id=prepared.request_id,
@@ -718,7 +718,7 @@ class ReviewLoopMixin:
                 from app.materials.repository import MaterialRepository
 
                 mat_repo = MaterialRepository(
-                    self._repository.db_path, owner_id=self._repository.owner_id
+                    self._repository.store, owner_id=self._repository.owner_id
                 )
                 guide, item, display_name = mat_repo.get_guide_item_context(
                     prepared.input.material_guide_id,
@@ -748,7 +748,7 @@ class ReviewLoopMixin:
                 from app.tutoring.models import Explanation, KnowledgePoint, Source, Step
 
                 mat_repo = MaterialRepository(
-                    self._repository.db_path, owner_id=self._repository.owner_id
+                    self._repository.store, owner_id=self._repository.owner_id
                 )
                 art = mat_repo.get_artifact_detail(prepared.input.material_artifact_id)
                 if not mat_repo.is_artifact_accessible_in_conversation(
@@ -850,7 +850,7 @@ class ReviewLoopMixin:
                 from app.materials.repository import MaterialRepository
 
                 mat_repo = MaterialRepository(
-                    self._repository.db_path, owner_id=self._repository.owner_id
+                    self._repository.store, owner_id=self._repository.owner_id
                 )
                 art = mat_repo.get_artifact_detail(prepared.input.material_artifact_id)
                 if not mat_repo.is_artifact_accessible_in_conversation(
@@ -882,7 +882,7 @@ class ReviewLoopMixin:
                     from app.materials.repository import MaterialRepository
 
                     mat_repo = MaterialRepository(
-                        self._repository.db_path, owner_id=self._repository.owner_id
+                        self._repository.store, owner_id=self._repository.owner_id
                     )
                     attached = mat_repo.list_conversation_materials(prepared.conversation_id)
                     if attached:
@@ -1961,15 +1961,15 @@ class ReviewLoopMixin:
         """R005 交付 C：当三类动作需要学生确认/消歧时，自动持久化 Pending Action。"""
 
         owner_id = getattr(self._repository, "owner_id", None)
-        db_path = getattr(self._repository, "db_path", None)
-        if not owner_id or db_path is None:
+        store = getattr(self._repository, "store", None) or getattr(self._repository, "db_path", None)
+        if not owner_id or store is None:
             return
         if outcome.status == "success":
             return
 
         from app.conversations.pending_actions import PendingActionService, memory_target_version
 
-        pa_svc = PendingActionService(db_path)
+        pa_svc = PendingActionService(store)
         recorder = current_trace_recorder()
 
         try:
@@ -1980,7 +1980,7 @@ class ReviewLoopMixin:
             ):
                 from app.memory.service import LearningMemoryService
 
-                mem_svc = LearningMemoryService(db_path, owner_id=owner_id)
+                mem_svc = LearningMemoryService(store, owner_id=owner_id)
                 op = "delete" if action.action == "delete_memory" else "correct"
                 req_course = ctx.confirmed_course if op == "correct" else action.parameters.get("course") or ctx.confirmed_course
                 entries = list(mem_svc.summary(course=req_course).entries) if req_course else []
@@ -3455,8 +3455,8 @@ class ReviewLoopMixin:
         from app.study_plans.service import StudyPlanService
 
         owner_id = getattr(self._repository, "_owner_id", None)
-        db_path = getattr(self._repository, "db_path", None)
-        if not owner_id or db_path is None:
+        store = getattr(self._repository, "store", None) or getattr(self._repository, "db_path", None)
+        if not owner_id or store is None:
             return self._action_result(
                 prepared,
                 ctx,
@@ -3484,7 +3484,7 @@ class ReviewLoopMixin:
             )
 
         svc = StudyPlanService(
-            db_path,
+            store,
             owner_id=owner_id,
             question_runtime=self.questions,
             papers=getattr(self, "_papers", None),
