@@ -39,12 +39,22 @@ class TraceRepository:
         self._db_path = Path(db_path)
 
     @contextmanager
-    def _open(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db_path, timeout=5.0)
+    def _open(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+        if readonly:
+            conn = sqlite3.connect(
+                f"file:{self._db_path.as_posix()}?mode=ro",
+                uri=True,
+                timeout=5.0,
+            )
+        else:
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 5000")
+            if readonly:
+                conn.execute("PRAGMA query_only = ON")
+            else:
+                conn.execute("PRAGMA foreign_keys = ON")
             yield conn
         finally:
             conn.close()
@@ -231,6 +241,8 @@ class TraceRepository:
         status: str | None = None,
         scenario_tag: str | None = None,
         bad_case_only: bool = False,
+        since_iso: str | None = None,
+        until_iso: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> TurnTraceListResponse:
@@ -247,8 +259,14 @@ class TraceRepository:
             params.append(scenario_tag)
         if bad_case_only:
             clauses.append("is_bad_case = 1")
+        if since_iso:
+            clauses.append("started_at >= ?")
+            params.append(since_iso)
+        if until_iso:
+            clauses.append("started_at < ?")
+            params.append(until_iso)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._open() as conn:
+        with self._open(readonly=True) as conn:
             total = int(
                 conn.execute(f"SELECT COUNT(*) FROM turn_traces {where}", params).fetchone()[0]
             )
@@ -262,10 +280,14 @@ class TraceRepository:
         )
 
     def get_trace_detail(
-        self, conversation_id: str, request_id: str
+        self,
+        conversation_id: str,
+        request_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
     ) -> TurnTraceDetail | None:
-        with self._open() as conn:
-            rows = conn.execute(
+        def _query(active_conn: sqlite3.Connection) -> TurnTraceDetail | None:
+            rows = active_conn.execute(
                 """
                 SELECT * FROM turn_traces
                 WHERE conversation_id = ?
@@ -278,15 +300,20 @@ class TraceRepository:
                 return None
             primary_rows = [r for r in rows if r["request_id"] == request_id]
             target = primary_rows[-1] if primary_rows else rows[-1]
-            event_rows = conn.execute(
+            event_rows = active_conn.execute(
                 "SELECT * FROM turn_trace_events WHERE trace_id = ? ORDER BY seq ASC",
                 (target["id"],),
             ).fetchall()
-        return TurnTraceDetail(
-            trace=self._row_to_summary(target),
-            attempts=[self._row_to_summary(r) for r in rows],
-            events=[self._row_to_event(r) for r in event_rows],
-        )
+            return TurnTraceDetail(
+                trace=self._row_to_summary(target),
+                attempts=[self._row_to_summary(r) for r in rows],
+                events=[self._row_to_event(r) for r in event_rows],
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with self._open(readonly=True) as owned_conn:
+            return _query(owned_conn)
 
     def mark_bad_case(
         self,
@@ -324,10 +351,27 @@ class TraceRepository:
             ).fetchone()
         return self._row_to_summary(updated) if updated else None
 
-    def aggregate_metrics(self) -> TraceMetricsResponse:
-        with self._open() as conn:
+    def aggregate_metrics(
+        self,
+        *,
+        since_iso: str | None = None,
+        until_iso: str | None = None,
+        full_scan: bool = False,
+    ) -> TraceMetricsResponse:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_iso:
+            clauses.append("started_at >= ?")
+            params.append(since_iso)
+        if until_iso:
+            clauses.append("started_at < ?")
+            params.append(until_iso)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = "" if (full_scan or since_iso or until_iso) else " LIMIT 2000"
+        with self._open(readonly=True) as conn:
             rows = conn.execute(
-                "SELECT * FROM turn_traces ORDER BY started_at DESC LIMIT 2000"
+                f"SELECT * FROM turn_traces {where} ORDER BY started_at DESC{limit_sql}",
+                params,
             ).fetchall()
         grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
         for row in rows:

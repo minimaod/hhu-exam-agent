@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -42,8 +43,16 @@ def public_checks(raw: Any) -> dict[str, Any]:
     return checks if set(checks) - {"must_succeed"} else {}
 
 
-def export_anonymized_eval_case(db_path: Path, *, conversation_id: str, request_id: str) -> ExportEvalResponse | None:
-    detail = TraceRepository(db_path).get_trace_detail(conversation_id, request_id)
+def export_anonymized_eval_case(
+    db_path: Path,
+    *,
+    conversation_id: str,
+    request_id: str,
+    conn: sqlite3.Connection | None = None,
+) -> ExportEvalResponse | None:
+    detail = TraceRepository(db_path).get_trace_detail(
+        conversation_id, request_id, conn=conn
+    )
     if detail is None:
         return None
     tag = detail.trace.scenario_tag

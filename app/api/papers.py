@@ -6,12 +6,15 @@
 """
 
 import threading
-from typing import Annotated, Literal, cast
+from collections.abc import Callable
+from pathlib import Path
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from app.analytics.service import enqueue_server_event
 from app.papers.courses import ALIASES
 from app.papers.models import ExamType, PaperListResponse
 from app.papers.service import PaperService, get_paper_service
@@ -141,6 +144,44 @@ def read_question_bank_courses(request: Request) -> QuestionBankCoursesResponse:
     return QuestionBankCoursesResponse(courses=courses, degraded=degraded)
 
 
+class _TrackedPaperFileResponse(FileResponse):
+    """在 FileResponse 真实发出成功响应头后再记账，排除 416/失败、5 字节探活与非首段 Range。"""
+
+    def __init__(
+        self,
+        *args: Any,
+        on_confirmed_download: Callable[[], None] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_confirmed_download = on_confirmed_download
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        callback = self._on_confirmed_download
+        if callback is None:
+            await super().__call__(scope, receive, send)
+            return
+
+        async def tracked_send(message: Any) -> None:
+            if message.get("type") == "http.response.start":
+                status = int(message.get("status") or 0)
+                if status == 200:
+                    callback()
+                elif status == 206:
+                    raw_headers = message.get("headers") or ()
+                    content_range = ""
+                    for k, v in raw_headers:
+                        if k.lower() == b"content-range":
+                            content_range = v.decode("latin-1", errors="ignore").strip().lower()
+                            break
+                    # 仅对从 0 字节开始且非 5 字节探活（bytes 0-4/...）的首段 206 计数
+                    if content_range.startswith("bytes 0-") and not content_range.startswith("bytes 0-4/"):
+                        callback()
+            await send(message)
+
+        await super().__call__(scope, receive, tracked_send)
+
+
 @router.get(
     "/papers/{paper_id}/download",
     response_class=FileResponse,
@@ -148,6 +189,7 @@ def read_question_bank_courses(request: Request) -> QuestionBankCoursesResponse:
 )
 def download_paper(
     paper_id: str,
+    request: Request,
     service: Annotated[PaperService, Depends(get_paper_service)],
     disposition: Annotated[
         str | None,
@@ -158,13 +200,34 @@ def download_paper(
 
     mode = normalize_disposition(disposition)
     target = service.get_download(paper_id)
+    store = getattr(request.app.state, "conversation_store", None)
+    db_path = getattr(store, "db_path", None)
+    store_ok = db_path is not None and getattr(store, "error", None) is None
+    raw_range = (request.headers.get("range") or "").strip().lower()
+    is_probe = raw_range == "bytes=0-4"
+    visitor_id = request.headers.get("x-hhu-visitor-id") or request.cookies.get("hhu_vid")
+    user_agent = request.headers.get("user-agent")
+
+    def _record() -> None:
+        if store_ok and not is_probe:
+            enqueue_server_event(
+                Path(db_path),
+                event="paper_download",
+                visitor_id=visitor_id,
+                user_agent=user_agent,
+                course=target.record.course,
+                paper_id=target.record.id,
+                mode=mode,
+            )
+
     headers = {"X-Content-Type-Options": "nosniff"}
     if mode == "inline":
         headers["X-Frame-Options"] = "SAMEORIGIN"
-    return FileResponse(
+    return _TrackedPaperFileResponse(
         path=target.path,
         media_type="application/pdf",
         filename=target.filename,
         content_disposition_type=mode,
         headers=headers,
+        on_confirmed_download=_record if (store_ok and not is_probe) else None,
     )

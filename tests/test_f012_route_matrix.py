@@ -26,6 +26,7 @@ PUBLIC_ROUTES = {
     ("GET", "/api/papers"),
     ("GET", "/api/papers/question-bank"),
     ("GET", "/api/papers/{paper_id}/download"),
+    ("POST", "/api/analytics/event"),
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/login"),
     ("GET", "/api/auth/options"),
@@ -35,11 +36,18 @@ PUBLIC_ROUTES = {
 }
 
 ADMIN_ROUTES = {
+    ("GET", "/api/admin/overview"),
+    ("GET", "/api/admin/evals/summary"),
+    ("GET", "/api/admin/evals/runs"),
+    ("GET", "/api/admin/evals/runs/{run_id}"),
+    ("POST", "/api/admin/evals/run"),
+    ("POST", "/api/admin/evals/import"),
     ("GET", "/api/admin/traces"),
     ("GET", "/api/admin/metrics"),
     ("GET", "/api/admin/traces/{conversation_id}/{request_id}"),
     ("POST", "/api/admin/traces/{conversation_id}/{request_id}/bad-case"),
     ("POST", "/api/admin/traces/{conversation_id}/{request_id}/export-eval"),
+    ("POST", "/api/admin/traces/{conversation_id}/{request_id}/replay-eval"),
 }
 CONFIRMATION_ROUTES = {
     ("GET", "/api/conversations/{conversation_id}/pending-actions"),
@@ -254,6 +262,7 @@ def test_private_routes_require_login(anon_client: TestClient) -> None:
         if "/{request_id}" in path:
             path = path.replace("{request_id}", "11111111-1111-4111-8111-111111111111")
         path = path.replace("{conversation_id}", "11111111-1111-4111-8111-111111111111")
+        path = path.replace("{run_id}", "11111111-1111-4111-8111-111111111111")
         path = path.replace("{action_id}", "11111111-1111-4111-8111-111111111111")
         path = path.replace("{exercise_id}", "11111111-1111-4111-8111-111111111111")
         path = path.replace("{attachment_id}", "11111111-1111-4111-8111-111111111111")
@@ -482,8 +491,19 @@ def test_a_b_isolation_on_owned_routes(
             )
             probes.append(((method, template), method, path, body))
         for method, template in ADMIN_ROUTES:
-            path = template.format(conversation_id=a_conversation, request_id=a_req)
-            body = {"is_bad_case": True} if path.endswith("/bad-case") else None
+            path = template.format(
+                conversation_id=a_conversation,
+                request_id=a_req,
+                run_id="11111111-1111-4111-8111-111111111111",
+            )
+            if path.endswith("/bad-case"):
+                body = {"is_bad_case": True}
+            elif path.endswith("/evals/run"):
+                body = {"suite": "r005_core"}
+            elif path.endswith("/evals/import"):
+                body = {"label": "unauth", "report": {"mode": "fake", "results": []}}
+            else:
+                body = None
             assert b.request(method, path, headers=TEST_CSRF_HEADERS, json=body).status_code == 403
         for route_key, method, path, body in probes:
             executed.add(route_key)

@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import hhuEmblem from "../assets/hhu-emblem.png";
 import { resetPassword } from "../lib/authApi";
-import type { AuthEntrySource } from "../lib/conversion";
+import { trackEvent } from "../lib/analytics";
+import { readAuthSourceFromLocation, type AuthEntrySource } from "../lib/conversion";
 import { useAuth } from "./AuthContext";
 import CoverAskPreview from "./CoverAskPreview";
 import EmailCodeControl from "./EmailCodeControl";
@@ -39,6 +40,7 @@ export default function AuthPage({
 }: Props) {
   const { emailAuth, login, register, registerEmail } = useAuth();
   const [showingCover, setShowingCover] = useState(startWithCover);
+  const authOpenTrackedRef = useRef(false);
   const authHeading = useRef<HTMLHeadingElement>(null);
   const focusForm = useRef(Boolean(onGuest && !startWithCover));
   const [username, setUsername] = useState("");
@@ -85,6 +87,13 @@ export default function AuthPage({
       authHeading.current?.focus();
     }
   }, [showingCover]);
+
+  useEffect(() => {
+    if (!showingCover && (mode === "login" || mode === "register") && !authOpenTrackedRef.current) {
+      authOpenTrackedRef.current = true;
+      trackEvent("auth_open", { fromSource: readAuthSourceFromLocation() });
+    }
+  }, [showingCover, mode]);
 
   useEffect(() => {
     setPassword("");

@@ -424,10 +424,21 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
  */
 export async function downloadPaper(item: PaperItem): Promise<void> {
   let response: Response;
+  const headers: Record<string, string> = { Accept: "application/pdf" };
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const vid = window.localStorage.getItem("hhu-exam-review.visitor-id");
+      if (vid && /^[A-Za-z0-9_-]{8,64}$/.test(vid)) {
+        headers["X-HHU-Visitor-Id"] = vid;
+      }
+    }
+  } catch {
+    // 忽略受限存储
+  }
   try {
     response = await fetch(item.download_url, {
       method: "GET",
-      headers: { Accept: "application/pdf" },
+      headers,
       cache: "no-store",
     });
   } catch {

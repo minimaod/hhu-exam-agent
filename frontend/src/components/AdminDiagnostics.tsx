@@ -3,30 +3,98 @@ import {
   exportTraceEvalCase,
   getAdminMetrics,
   getAdminTraceDetail,
+  labelScenario,
   listAdminTraces,
   markTraceBadCase,
+  replayTraceEvalCase,
+  SCENARIO_LABELS,
+  type AdminRangeDays,
   type ExportEvalResponse,
+  type ReplayTraceEvalResponse,
   type ScenarioMetricsItem,
   type TurnTraceDetail,
   type TurnTraceSummary,
 } from "../lib/adminApi";
 
+export type DiagnosticsFilterHint = {
+  status?: string;
+  scenarioTag?: string;
+  badCaseOnly?: boolean;
+  focusTarget?: { conversationId: string; requestId: string } | null;
+  seq: number;
+};
+
+type Props = {
+  days?: AdminRangeDays;
+  embedded?: boolean;
+  refreshSeq?: number;
+  filterHint?: DiagnosticsFilterHint | null;
+};
+
+const EXPECTATION_TEMPLATES: Array<{ label: string; value: string }> = [
+  {
+    label: "查题失败应提示重试",
+    value: '{"required_tools":["search_questions"],"must_contain":["稍后重试"],"must_succeed":false}',
+  },
+  {
+    label: "资料生成需先确认页码",
+    value: '{"required_tools":["list_conversation_materials","generate_material_artifact"],"must_contain":["确认","页码"]}',
+  },
+  {
+    label: "概念答疑直出",
+    value: '{"must_contain":["条件概率"],"must_succeed":true}',
+  },
+];
+
 /**
- * R005 交付 A：管理员诊断页。
- * 支持按会话/状态筛选轮次、查看阶段耗时与工具结果、查看延迟与缓存趋势、
- * 标注 Bad Case 并预览导出脱敏后的离线 Eval 样例。
+ * R005 交付 A + R013 增强：管理员单轮诊断、Bad Case 标注与公开样例离线回放台。
+ * 独立无参渲染时 100% 保持原 R005 默认行为与测试兼容。
  */
-export default function AdminDiagnostics() {
+export default function AdminDiagnostics({
+  days,
+  embedded = false,
+  refreshSeq = 0,
+  filterHint = null,
+}: Props = {}) {
   const [traces, setTraces] = useState<TurnTraceSummary[]>([]);
   const [metrics, setMetrics] = useState<ScenarioMetricsItem[]>([]);
   const [selected, setSelected] = useState<TurnTraceDetail | null>(null);
   const [exported, setExported] = useState<ExportEvalResponse | null>(null);
+  const [replayed, setReplayed] = useState<ReplayTraceEvalResponse | null>(null);
+  const [replaying, setReplaying] = useState(false);
   const [badCaseOnly, setBadCaseOnly] = useState(false);
   const [statusFilter, setStatusFilter] = useState("");
+  const [scenarioFilter, setScenarioFilter] = useState("");
   const [noteInput, setNoteInput] = useState("");
   const [expectedInput, setExpectedInput] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const openDetailByIds = useCallback(async (conversationId: string, requestId: string) => {
+    setExported(null);
+    setReplayed(null);
+    try {
+      const detail = await getAdminTraceDetail(conversationId, requestId);
+      setSelected(detail);
+      setNoteInput(detail.trace.bad_case_note ?? "");
+      setExpectedInput(detail.trace.expected_behavior ?? "");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "读取轮次详情失败");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!filterHint) return;
+    if (filterHint.status !== undefined) setStatusFilter(filterHint.status);
+    if (filterHint.scenarioTag !== undefined) setScenarioFilter(filterHint.scenarioTag);
+    if (filterHint.badCaseOnly !== undefined) setBadCaseOnly(filterHint.badCaseOnly);
+    if (filterHint.focusTarget) {
+      void openDetailByIds(
+        filterHint.focusTarget.conversationId,
+        filterHint.focusTarget.requestId,
+      );
+    }
+  }, [filterHint, openDetailByIds]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -36,9 +104,11 @@ export default function AdminDiagnostics() {
         listAdminTraces({
           badCaseOnly,
           status: statusFilter || undefined,
+          scenarioTag: scenarioFilter || undefined,
+          days,
           limit: 50,
         }),
-        getAdminMetrics(),
+        getAdminMetrics(days),
       ]);
       setTraces(traceRes.items);
       setMetrics(metricRes.items);
@@ -47,58 +117,93 @@ export default function AdminDiagnostics() {
     } finally {
       setLoading(false);
     }
-  }, [badCaseOnly, statusFilter]);
+  }, [badCaseOnly, statusFilter, scenarioFilter, days]);
 
   useEffect(() => {
     void loadData();
-  }, [loadData]);
+  }, [loadData, refreshSeq]);
 
   const openDetail = async (trace: TurnTraceSummary) => {
-    setExported(null);
-    try {
-      const detail = await getAdminTraceDetail(trace.conversation_id, trace.request_id);
-      setSelected(detail);
-      setNoteInput(detail.trace.bad_case_note ?? "");
-      setExpectedInput(detail.trace.expected_behavior ?? "");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "读取轮次详情失败");
-    }
+    await openDetailByIds(trace.conversation_id, trace.request_id);
   };
 
   const handleSaveBadCase = async (isBad: boolean) => {
     if (!selected) return;
-    const updated = await markTraceBadCase(
-      selected.trace.conversation_id,
-      selected.trace.request_id,
-      {
-        is_bad_case: isBad,
-        note: noteInput.trim() || undefined,
-        expected_behavior: expectedInput.trim() || undefined,
-      },
-    );
-    setSelected({ ...selected, trace: updated });
-    await loadData();
+    setError(null);
+    try {
+      const updated = await markTraceBadCase(
+        selected.trace.conversation_id,
+        selected.trace.request_id,
+        {
+          is_bad_case: isBad,
+          note: noteInput.trim() || undefined,
+          expected_behavior: expectedInput.trim() || undefined,
+        },
+      );
+      setSelected({ ...selected, trace: updated });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存 Bad Case 标注失败");
+    }
   };
 
   const handleExport = async () => {
     if (!selected) return;
-    const res = await exportTraceEvalCase(
-      selected.trace.conversation_id,
-      selected.trace.request_id,
-    );
-    setExported(res);
+    setError(null);
+    try {
+      const res = await exportTraceEvalCase(
+        selected.trace.conversation_id,
+        selected.trace.request_id,
+      );
+      setExported(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "导出脱敏样例失败");
+    }
+  };
+
+  const handleReplay = async () => {
+    if (!selected) return;
+    setReplaying(true);
+    setError(null);
+    try {
+      const res = await replayTraceEvalCase(
+        selected.trace.conversation_id,
+        selected.trace.request_id,
+      );
+      setReplayed(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "执行公开样例回放失败");
+    } finally {
+      setReplaying(false);
+    }
   };
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 p-6" data-testid="admin-diagnostics">
+    <div
+      className={embedded ? "admin-section-stack" : "mx-auto max-w-6xl space-y-6 p-6"}
+      data-testid="admin-diagnostics"
+    >
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-semibold text-slate-900">Agent 诊断与评测台</h2>
+          {!embedded && <h2 className="text-xl font-semibold text-slate-900">Agent 诊断与评测台</h2>}
           <p className="text-xs text-slate-500">
-            聊天调度与 R003 笔记审校分开统计；所有导出样例均自动脱敏。
+            聊天调度与 R003 笔记审校分开统计；所有导出与公开样例离线回放均自动脱敏（0 付费）。
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <select
+            aria-label="场景筛选"
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            value={scenarioFilter}
+            onChange={(e) => setScenarioFilter(e.target.value)}
+          >
+            <option value="">全部场景</option>
+            {Object.entries(SCENARIO_LABELS).map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+          </select>
           <select
             aria-label="状态筛选"
             className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
@@ -106,9 +211,9 @@ export default function AdminDiagnostics() {
             onChange={(e) => setStatusFilter(e.target.value)}
           >
             <option value="">全部状态</option>
-            <option value="completed">completed</option>
-            <option value="failed">failed</option>
-            <option value="interrupted">interrupted</option>
+            <option value="completed">已完成</option>
+            <option value="failed">失败</option>
+            <option value="interrupted">已中断</option>
           </select>
           <label className="flex items-center gap-1.5 text-xs text-slate-700">
             <input
@@ -155,7 +260,14 @@ export default function AdminDiagnostics() {
               <tbody>
                 {metrics.map((m) => (
                   <tr key={`${m.scenario_tag}-${m.billing_source}`} className="border-b border-slate-100">
-                    <td className="py-1.5 pr-3 font-medium">{m.scenario_tag}</td>
+                    <td className="py-1.5 pr-3 font-medium">
+                      <span>{m.scenario_tag}</span>
+                      {SCENARIO_LABELS[m.scenario_tag] && (
+                        <span className="ml-1.5 text-[11px] font-normal text-slate-500">
+                          {SCENARIO_LABELS[m.scenario_tag]}
+                        </span>
+                      )}
+                    </td>
                     <td className="py-1.5 pr-3">{m.billing_source}</td>
                     <td className="py-1.5 pr-3">{m.total_turns}</td>
                     <td className="py-1.5 pr-3">{m.avg_model_calls}</td>
@@ -182,15 +294,19 @@ export default function AdminDiagnostics() {
           ) : traces.length === 0 ? (
             <p className="text-xs text-slate-500">暂无轮次记录。</p>
           ) : (
-            <ul className="space-y-2">
+            <ul className="space-y-2 admin-trace-list-scroll">
               {traces.map((t) => (
                 <li key={t.id}>
                   <button
                     type="button"
-                    className="w-full rounded-lg border border-slate-200 p-2.5 text-left text-xs hover:bg-slate-50"
+                    className={`w-full rounded-lg border p-2.5 text-left text-xs hover:bg-slate-50 ${
+                      selected?.trace.request_id === t.request_id
+                        ? "border-emerald-600 bg-emerald-50/40"
+                        : "border-slate-200"
+                    }`}
                     onClick={() => void openDetail(t)}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-mono font-medium">{t.request_id.slice(0, 12)}</span>
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px]">
                         {t.status}
@@ -198,7 +314,7 @@ export default function AdminDiagnostics() {
                       </span>
                     </div>
                     <div className="mt-1 text-slate-500">
-                      场景：{t.scenario_tag ?? "general"} · 模型调用：{t.model_calls} · 耗时：
+                      场景：{labelScenario(t.scenario_tag)} · 模型调用：{t.model_calls} · 耗时：
                       {t.total_ms ?? "—"}ms
                       {t.failed_stage ? ` · 失败阶段：${t.failed_stage}` : ""}
                     </div>
@@ -210,12 +326,12 @@ export default function AdminDiagnostics() {
         </section>
 
         <section className="rounded-xl border border-slate-200 bg-white p-4">
-          <h3 className="mb-3 text-sm font-semibold text-slate-900">轮次详情与脱敏导出</h3>
+          <h3 className="mb-3 text-sm font-semibold text-slate-900">轮次详情、公开样例回放与脱敏导出</h3>
           {!selected ? (
             <p className="text-xs text-slate-500">请从左侧选择一轮查看阶段时间线与工具结果。</p>
           ) : (
             <div className="space-y-3 text-xs">
-              <div className="rounded bg-slate-50 p-2.5">
+              <div className="rounded bg-slate-50 p-2.5 space-y-1">
                 <div>请求：{selected.trace.request_id}（第 {selected.trace.attempt_no} 次尝试）</div>
                 <div>
                   状态：{selected.trace.status}
@@ -227,6 +343,9 @@ export default function AdminDiagnostics() {
                   {selected.trace.output_tokens ?? "未返回"} / cache_hit=
                   {selected.trace.cache_hit_tokens ?? "未返回"} / cache_miss=
                   {selected.trace.cache_miss_tokens ?? "未返回"}
+                </div>
+                <div>
+                  首字延迟：{selected.trace.first_delta_ms ?? "—"}ms · 整轮耗时：{selected.trace.total_ms ?? "—"}ms
                 </div>
               </div>
 
@@ -244,7 +363,7 @@ export default function AdminDiagnostics() {
               <div className="space-y-2 border-t border-slate-200 pt-3">
                 <input
                   type="text"
-                  placeholder="Bad Case 备注"
+                  placeholder="Bad Case 备注（仅后台可见，不进入导出）"
                   aria-label="Bad Case 备注"
                   className="w-full rounded border border-slate-300 px-2 py-1"
                   value={noteInput}
@@ -258,6 +377,19 @@ export default function AdminDiagnostics() {
                   value={expectedInput}
                   onChange={(e) => setExpectedInput(e.target.value)}
                 />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500">期望模板：</span>
+                  {EXPECTATION_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.label}
+                      type="button"
+                      className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100"
+                      onClick={() => setExpectedInput(tpl.value)}
+                    >
+                      {tpl.label}
+                    </button>
+                  ))}
+                </div>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -265,6 +397,23 @@ export default function AdminDiagnostics() {
                     onClick={() => void handleSaveBadCase(true)}
                   >
                     标为 Bad Case
+                  </button>
+                  {selected.trace.is_bad_case && (
+                    <button
+                      type="button"
+                      className="rounded border border-slate-300 bg-white px-3 py-1 text-slate-700 hover:bg-slate-50"
+                      onClick={() => void handleSaveBadCase(false)}
+                    >
+                      取消标记
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="rounded bg-emerald-700 px-3 py-1 text-white hover:bg-emerald-800"
+                    disabled={replaying}
+                    onClick={() => void handleReplay()}
+                  >
+                    {replaying ? "回放中…" : "公开样例离线回放"}
                   </button>
                   <button
                     type="button"
@@ -276,14 +425,44 @@ export default function AdminDiagnostics() {
                 </div>
               </div>
 
+              {replayed && (
+                <div
+                  className={`rounded border p-2.5 ${
+                    !replayed.executed
+                      ? "border-amber-200 bg-amber-50 text-amber-900"
+                      : replayed.passed
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                        : "border-rose-200 bg-rose-50 text-rose-900"
+                  }`}
+                  data-testid="replay-eval-result"
+                >
+                  <div className="font-medium">
+                    公开样例离线回放（{replayed.case_id}）：
+                    {!replayed.executed
+                      ? "待补充可执行期望（尚未执行）"
+                      : replayed.passed
+                        ? "通过"
+                        : "未通过"}
+                  </div>
+                  <p className="mt-1">{replayed.reason}</p>
+                  <p className="mt-1 text-[11px] opacity-80">
+                    说明：使用 R005 固定公开夹具在隔离子进程验证当前调度与期望规则（0 付费，模型替身调用 {replayed.model_calls} 次），不直接重放学生私有原文。
+                  </p>
+                </div>
+              )}
+
               {exported && (
                 <div className="rounded border border-emerald-200 bg-emerald-50 p-2.5" data-testid="export-eval-preview">
                   <div className="mb-1 font-medium text-emerald-900">
                     已脱敏字段：{exported.redacted_fields.join(", ")}
                   </div>
-                  <a className="mb-2 inline-block underline"
+                  <a
+                    className="mb-2 inline-block underline"
                     href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(exported.preview, null, 2))}`}
-                    download={`${exported.case_id}.json`}>下载评测 JSON</a>
+                    download={`${exported.case_id}.json`}
+                  >
+                    下载评测 JSON
+                  </a>
                   <pre className="max-h-48 overflow-auto whitespace-pre-wrap text-[11px]">
                     {JSON.stringify(exported.preview, null, 2)}
                   </pre>

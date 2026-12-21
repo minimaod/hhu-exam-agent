@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.analytics.service import enqueue_server_event
 from app.auth.dependencies import (
     get_auth_config,
     get_auth_service,
@@ -156,6 +157,7 @@ def _set_cookie(
 )
 def register(
     payload: RegisterRequest,
+    request: Request,
     response: Response,
     service: Annotated[AuthService, Depends(get_auth_service)],
     config: Annotated[AuthConfigState, Depends(get_auth_config)],
@@ -174,6 +176,16 @@ def register(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except AuthStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    store = getattr(request.app.state, "conversation_store", None)
+    db_path = getattr(store, "db_path", None)
+    if db_path is not None and getattr(store, "error", None) is None:
+        enqueue_server_event(
+            db_path,
+            event="register_success",
+            visitor_id=request.headers.get("x-hhu-visitor-id") or request.cookies.get("hhu_vid"),
+            user_agent=request.headers.get("user-agent"),
+            from_source=request.headers.get("x-hhu-from-source"),
+        )
     _set_cookie(
         response,
         config,
@@ -307,6 +319,16 @@ def register_email(
         )
     except (AuthError, AuthPasswordError) as exc:
         raise _email_http_error(exc) from exc
+    store = getattr(request.app.state, "conversation_store", None)
+    db_path = getattr(store, "db_path", None)
+    if db_path is not None and getattr(store, "error", None) is None:
+        enqueue_server_event(
+            db_path,
+            event="register_success",
+            visitor_id=request.headers.get("x-hhu-visitor-id") or request.cookies.get("hhu_vid"),
+            user_agent=request.headers.get("user-agent"),
+            from_source=request.headers.get("x-hhu-from-source"),
+        )
     _set_cookie(response, config, session.token, max_age=config.session_ttl_days * 24 * 3600)
     return _view(user, config)
 

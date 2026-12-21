@@ -1,6 +1,7 @@
 /** F012 认证客户端。 */
 
 import { apiFetch } from "./apiFetch.ts";
+import { readAuthSourceFromLocation } from "./conversion.ts";
 
 export type AuthUser = {
   id: string;
@@ -88,9 +89,19 @@ export async function fetchMe(signal?: AbortSignal): Promise<AuthUser | null> {
 }
 
 async function postAuth(path: string, body: Record<string, string>, signal?: AbortSignal): Promise<Response> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (path === "/api/auth/register" || path === "/api/auth/email/register") {
+    const source = readAuthSourceFromLocation();
+    if (source) {
+      headers["X-HHU-From-Source"] = source;
+    }
+  }
   const response = await apiFetch(path, {
     method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
     cache: "no-store",
     signal,

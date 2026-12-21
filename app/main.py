@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 import httpx
 
 from app.api.admin import router as admin_router
+from app.api.analytics import router as analytics_router
 from app.api.attachments import router as attachments_router
 from app.api.auth import router as auth_router
 from app.api.contributions import router as contributions_router
@@ -195,6 +196,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        from app.analytics.repository import ANALYTICS_WRITE_QUEUE
+
+        ANALYTICS_WRITE_QUEUE.flush(timeout=2.0)
         client = getattr(app.state, "model_http_client", None)
         if client is not None:
             await client.aclose()
@@ -214,6 +218,7 @@ app = FastAPI(
 # 统一在 /api 下对外暴露；前端开发时由 Vite 代理到同一路径。
 app.include_router(health_router, prefix="/api")
 app.include_router(papers_router, prefix="/api")
+app.include_router(analytics_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 app.include_router(
     query_router, prefix="/api", dependencies=[Depends(require_user)]
@@ -582,6 +587,8 @@ async def handle_request_validation_error(
         )
     if path.startswith("/api/auth/") or path in {"/api/me/email", "/api/me/email/code"}:
         return JSONResponse(status_code=422, content={"detail": "账号请求格式无效，请核对表单。"})
+    if path in {"/api/analytics/event", "/api/admin/evals/import"}:
+        return JSONResponse(status_code=422, content={"detail": "请求格式无效，请检查字段后重试。"})
     sanitized = [
         {k: v for k, v in err.items() if k != "ctx"}
         for err in errors

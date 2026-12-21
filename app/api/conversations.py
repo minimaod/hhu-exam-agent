@@ -18,6 +18,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.analytics.service import enqueue_server_event
 from app.api.materials import _material_service
 from app.api.query import get_query_config
 from app.auth.dependencies import require_user
@@ -494,6 +495,16 @@ async def create_turn(
         material_source_pages=tuple(payload.material_source_pages),
     )
     prepared = service.prepare_turn(str(conversation_id), data)
+    if isinstance(prepared, ExecuteTurn):
+        store = getattr(request.app.state, "conversation_store", None)
+        db_path = getattr(store, "db_path", None)
+        if db_path is not None and getattr(store, "error", None) is None:
+            enqueue_server_event(
+                db_path,
+                event="chat_turn_started",
+                visitor_id=request.headers.get("x-hhu-visitor-id") or request.cookies.get("hhu_vid"),
+                user_agent=request.headers.get("user-agent"),
+            )
     if isinstance(prepared, ExecuteTurn) and prepared.operation == "dispatch":
         return _stream_dispatch_turn(request, user.id, service, prepared)
 

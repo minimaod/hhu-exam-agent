@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "re
 import hhuEmblem from "./assets/hhu-emblem.png";
 import ConversationWorkspace from "./components/ConversationWorkspace";
 import MistakeBook from "./components/MistakeBook";
-import AdminDiagnostics from "./components/AdminDiagnostics";
+import AdminConsole from "./components/AdminConsole";
 import PaperCard from "./components/PaperCard";
 import PaperFilters from "./components/PaperFilters";
 import AuthPage, { type AuthMode } from "./auth/AuthPage";
@@ -11,6 +11,7 @@ import UserMenu from "./auth/UserMenu";
 import ContributeModal from "./components/ContributeModal";
 import ModelSettingsModal from "./components/ModelSettingsModal";
 import { listMistakeRecords } from "./lib/mistakesApi";
+import { trackEvent, trackPageViewOnce } from "./lib/analytics";
 import { fetchHealth, HealthCheckError } from "./lib/healthApi";
 import {
   buildAuthPath,
@@ -453,6 +454,7 @@ function AppShell() {
   const [catalogCourses, setCatalogCourses] = useState<[string, number][]>([]);
   const [questionBankCourses, setQuestionBankCourses] = useState<Record<string, number>>({});
   const questionBankFetchedRef = useRef(false);
+  const papersViewTrackedRef = useRef(false);
   const [downloads, setDownloads] = useState<DownloadStates>({});
   const downloadTimersRef = useRef<Record<string, number>>({});
   const downloadInFlightRef = useRef<Set<string>>(new Set());
@@ -481,6 +483,10 @@ function AppShell() {
   }, [user, learningRevision, reportMistakes]);
 
   useEffect(() => {
+    trackPageViewOnce();
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     setPapersState({ phase: "loading" });
 
@@ -495,6 +501,13 @@ function AppShell() {
           for (const paper of payload.items) courses.set(paper.course, (courses.get(paper.course) ?? 0) + 1);
           setCatalogCourses([...courses].sort((a, b) => b[1] - a[1]));
           setNavCount("papers", payload.total);
+        } else if (submitted.seq > 0) {
+          const matchedCourses = new Set(payload.items.map((item) => item.course));
+          trackEvent("paper_search", {
+            course: matchedCourses.size === 1 ? payload.items[0]?.course : undefined,
+            query: submitted.course || undefined,
+            zeroHit: payload.total === 0,
+          });
         }
         setPapersState({
           phase: "ready",
@@ -690,6 +703,13 @@ function AppShell() {
     phase !== "checking" && view === "papers" && !(!user && (authMode || firstVisit));
 
   useEffect(() => {
+    if (viewingArchive && !papersViewTrackedRef.current) {
+      papersViewTrackedRef.current = true;
+      trackEvent("papers_view");
+    }
+  }, [viewingArchive]);
+
+  useEffect(() => {
     if (!viewingArchive || questionBankFetchedRef.current) {
       return;
     }
@@ -761,7 +781,15 @@ function AppShell() {
         <button type="button" className="icon-button" aria-label="打开会话与额度抽屉" aria-expanded={drawerOpen} aria-controls="workspace-rail" onClick={(event) => showDrawer(event.currentTarget)}>
           <NavIcon name="menu" />
         </button>
-        <p>{healthState.phase === "error" && <span className="health-dot" data-phase={healthState.phase} aria-hidden="true" />}河海考试复习 · {VIEWS.find(({ key }) => key === currentView)?.label}</p>
+        <p>
+          {healthState.phase === "error" && (
+            <span className="health-dot" data-phase={healthState.phase} aria-hidden="true" />
+          )}
+          河海考试复习 ·{" "}
+          {currentView === "admin"
+            ? "管理看板"
+            : VIEWS.find(({ key }) => key === currentView)?.label}
+        </p>
       </header>
 
       {drawerOpen && <div className="drawer-mask" aria-hidden="true" onClick={closeDrawer} />}
@@ -820,7 +848,7 @@ function AppShell() {
               aria-current={currentView === "admin" ? "page" : undefined}
               data-testid="nav-admin-diagnostics"
             >
-              <span>诊断台</span>
+              <span>运营与评测</span>
             </button>
           )}
         </nav>
@@ -921,7 +949,7 @@ function AppShell() {
             )}
             {view === "admin" && user?.is_admin && (
               <div className="stage-scroll">
-                <AdminDiagnostics />
+                <AdminConsole />
               </div>
             )}
             {view === "papers" && (() => {

@@ -140,7 +140,7 @@ test("登录页可进入试卷库，访客点击私有入口时在馆藏内提�
   expect(window.location.pathname).toBe("/");
   const calledApiPaths = protectedRequest.mock.calls
     .map((args) => String((args as unknown[])[0] ?? ""))
-    .filter((url) => url.startsWith("/api/"));
+    .filter((url) => url.startsWith("/api/") && url !== "/api/analytics/event");
   expect(calledApiPaths).toEqual([]);
 });
 
