@@ -17,6 +17,7 @@ export type EmailCodePurpose = "register" | "reset" | "bind";
 export type EmailAuthOptions = {
   siteKey: string;
   region: "global" | "china";
+  standardDailyLimit?: number | null;
 };
 
 export class AuthApiError extends Error {
@@ -118,7 +119,17 @@ export async function fetchEmailAuthOptions(signal?: AbortSignal): Promise<Email
       || !data.turnstile_site_key.trim() || !["global", "china"].includes(String(data.turnstile_region))) {
     return null;
   }
-  return { siteKey: data.turnstile_site_key, region: data.turnstile_region === "china" ? "china" : "global" };
+  const limit =
+    typeof data.standard_daily_limit === "number" &&
+    Number.isFinite(data.standard_daily_limit) &&
+    data.standard_daily_limit >= 0
+      ? Math.floor(data.standard_daily_limit)
+      : null;
+  return {
+    siteKey: data.turnstile_site_key,
+    region: data.turnstile_region === "china" ? "china" : "global",
+    ...(limit !== null ? { standardDailyLimit: limit } : {}),
+  };
 }
 
 export async function requestEmailCode(

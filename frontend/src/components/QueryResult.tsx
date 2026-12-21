@@ -1,14 +1,17 @@
 import PaperCard from "./PaperCard";
-import type { PaperItem } from "../lib/papersApi";
+import type { InAppBrowserKind, PaperItem } from "../lib/papersApi";
 import type { QueryKind, ResultEvent } from "../lib/queryApi";
-import type { DownloadStates } from "../lib/display";
+import type { DownloadState, DownloadStates } from "../lib/display";
 
 type QueryResultProps = {
   result: ResultEvent;
   downloads?: DownloadStates;
+  cardKeyPrefix?: string;
+  inAppBrowser?: InAppBrowserKind;
   /** 同一段文字已在上方自然语言回复中出现时不再重复。 */
   showMessage?: boolean;
-  onDownload: (paper: PaperItem) => void;
+  onDownload: (paper: PaperItem, cardKey?: string) => void;
+  onCheckDownload?: (paper: PaperItem, cardKey?: string) => void;
 };
 
 type NonFoundKind = Exclude<QueryKind, "found">;
@@ -28,12 +31,37 @@ const NON_FOUND_COPY: Record<NonFoundKind, { title: string; hint: string }> = {
   },
 };
 
+function resolveCardDownload(
+  downloads: DownloadStates | undefined,
+  paperId: string,
+  cardKey: string | undefined,
+): DownloadState | null {
+  if (!downloads) {
+    return null;
+  }
+  if (cardKey && downloads[cardKey]) {
+    return downloads[cardKey];
+  }
+  const byId = downloads[paperId];
+  if (!byId) {
+    return null;
+  }
+  // 聊天里同一份卷出现多次时，微信/QQ 直开兼容提示只跟随本次点击的卡片。
+  if (cardKey && (byId.phase === "in_app_opened" || byId.phase === "checking")) {
+    return null;
+  }
+  return byId;
+}
+
 /** 一份已保存或刚返回的查询结果；实时结果与会话历史共用。 */
 export default function QueryResult({
   result,
   downloads,
+  cardKeyPrefix,
+  inAppBrowser = null,
   showMessage = true,
   onDownload,
+  onCheckDownload,
 }: QueryResultProps) {
   if (result.kind === "found") {
     return (
@@ -46,14 +74,20 @@ export default function QueryResult({
           <p className="mt-1 text-sm leading-6 text-slate-700">{result.message}</p>
         )}
         <ul className="paper-index mt-3">
-          {result.items.map((paper) => (
-            <PaperCard
-              key={paper.id}
-              paper={paper}
-              download={downloads?.[paper.id] ?? null}
-              onDownload={onDownload}
-            />
-          ))}
+          {result.items.map((paper) => {
+            const cardKey = cardKeyPrefix ? `${cardKeyPrefix}:${paper.id}` : undefined;
+            return (
+              <PaperCard
+                key={paper.id}
+                paper={paper}
+                cardKey={cardKey}
+                download={resolveCardDownload(downloads, paper.id, cardKey)}
+                inAppBrowser={inAppBrowser}
+                onDownload={onDownload}
+                onCheckDownload={onCheckDownload}
+              />
+            );
+          })}
         </ul>
       </section>
     );

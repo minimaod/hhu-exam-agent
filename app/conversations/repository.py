@@ -586,17 +586,63 @@ class ConversationRepository:
     # 会话
     # ------------------------------------------------------------------
 
-    def create_conversation(self) -> ConversationSummary:
+    def create_conversation(
+        self,
+        *,
+        client_conversation_id: str | None = None,
+    ) -> ConversationSummary:
         now = _now()
-        conversation_id = str(uuid.uuid4())
+        conversation_id = (
+            str(uuid.UUID(client_conversation_id))
+            if client_conversation_id is not None
+            else str(uuid.uuid4())
+        )
         with self._write() as connection:
-            connection.execute(
-                """
-                INSERT INTO conversations (id, title, created_at, updated_at, owner_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (conversation_id, DEFAULT_TITLE, now, now, self._owner_id),
-            )
+            if client_conversation_id is not None:
+                existing = connection.execute(
+                    """
+                    SELECT id, title, created_at, updated_at, owner_id
+                    FROM conversations
+                    WHERE id = ?
+                    """,
+                    (conversation_id,),
+                ).fetchone()
+                if existing is not None:
+                    if existing["owner_id"] != self._owner_id:
+                        raise ConversationConflictError("会话标识冲突，请稍后重试。")
+                    return ConversationSummary(
+                        id=str(existing["id"]),
+                        title=str(existing["title"]),
+                        created_at=datetime.fromisoformat(str(existing["created_at"])),
+                        updated_at=datetime.fromisoformat(str(existing["updated_at"])),
+                    )
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO conversations (id, title, created_at, updated_at, owner_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (conversation_id, DEFAULT_TITLE, now, now, self._owner_id),
+                )
+            except sqlite3.IntegrityError as exc:
+                if client_conversation_id is None:
+                    raise
+                existing = connection.execute(
+                    """
+                    SELECT id, title, created_at, updated_at, owner_id
+                    FROM conversations
+                    WHERE id = ?
+                    """,
+                    (conversation_id,),
+                ).fetchone()
+                if existing is None or existing["owner_id"] != self._owner_id:
+                    raise ConversationConflictError("会话标识冲突，请稍后重试。") from exc
+                return ConversationSummary(
+                    id=str(existing["id"]),
+                    title=str(existing["title"]),
+                    created_at=datetime.fromisoformat(str(existing["created_at"])),
+                    updated_at=datetime.fromisoformat(str(existing["updated_at"])),
+                )
         return ConversationSummary(
             id=conversation_id,
             title=DEFAULT_TITLE,

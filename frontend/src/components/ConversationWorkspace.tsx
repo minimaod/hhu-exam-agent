@@ -80,7 +80,7 @@ import {
   validateLocalImage,
   AttachmentsApiError,
 } from "../lib/attachmentsApi";
-import type { PaperItem } from "../lib/papersApi";
+import type { InAppBrowserKind, PaperItem } from "../lib/papersApi";
 import {
   classifySuggestion,
   type DownloadStates,
@@ -134,7 +134,9 @@ type StreamDraft = {
 
 type ConversationWorkspaceProps = {
   downloads: DownloadStates;
-  onDownload: (paper: PaperItem) => void;
+  inAppBrowser?: InAppBrowserKind;
+  onDownload: (paper: PaperItem, cardKey?: string) => void;
+  onCheckDownload?: (paper: PaperItem, cardKey?: string) => void;
   onOpenRecord: (recordId: string) => void;
   /** 从学习记忆跳回某次会话；只切到该会话，不复制任何内容。 */
   openConversationId?: string | null;
@@ -156,9 +158,23 @@ type ConversationWorkspaceProps = {
     materialStudyMode?: "explain" | "exercise" | "evaluate";
   } | null;
   onPrefillConsumed?: () => void;
+  /** R012：当前视图是否处于前台可见（切到试卷库等视图时中止等待中的自动建会话提交）。 */
+  active?: boolean;
+  /** R012：从封面或试卷库带入的待问草稿（不依赖已有 conversationId，只预填不自动扣额）。 */
+  pendingPrompt?: { text: string; seq: number } | null;
+  onPendingPromptConsumed?: () => void;
+  /** R012：从试卷库无真题空态引导进入 AI 复习上传课件 PDF 的一次性提示。 */
+  materialUploadHint?: { course: string; seq: number } | null;
+  onMaterialUploadHintConsumed?: () => void;
   usageRefreshKey?: number;
   onOpenModelSettings?: () => void;
 };
+
+const STARTER_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: "我要复习高数期末", prompt: "我要复习高数期末" },
+  { label: "找一道 Python 循环真题", prompt: "找一道 Python 循环真题" },
+  { label: "我要复习大学英语", prompt: "我要复习大学英语" },
+];
 
 const STORAGE_KEY = "hhu-exam-review.current-conversation";
 const MAX_FILES = 4;
@@ -187,6 +203,33 @@ function clearStoredId(key: string): void {
     window.localStorage.removeItem(key);
   } catch {
     // 同上。
+  }
+}
+
+function pendingCreateStorageKey(storageKey: string): string {
+  return `${storageKey}.pending-create-id`;
+}
+
+function getOrCreatePendingConversationId(storageKey: string): string {
+  const key = pendingCreateStorageKey(storageKey);
+  try {
+    const existing = window.sessionStorage.getItem(key);
+    if (existing && /^[0-9a-f-]{36}$/i.test(existing)) {
+      return existing;
+    }
+    const fresh = createRequestId();
+    window.sessionStorage.setItem(key, fresh);
+    return fresh;
+  } catch {
+    return createRequestId();
+  }
+}
+
+function clearPendingConversationId(storageKey: string): void {
+  try {
+    window.sessionStorage.removeItem(pendingCreateStorageKey(storageKey));
+  } catch {
+    // 隐私模式下忽略。
   }
 }
 
@@ -234,7 +277,9 @@ function sourceFromPaper(paperId: string, papers: PaperItem[]): Source {
  */
 export default function ConversationWorkspace({
   downloads,
+  inAppBrowser = null,
   onDownload,
+  onCheckDownload,
   onOpenRecord,
   openConversationId = null,
   onConversationOpened,
@@ -245,6 +290,11 @@ export default function ConversationWorkspace({
   onLearningChanged,
   prefillDraft = null,
   onPrefillConsumed,
+  active = true,
+  pendingPrompt = null,
+  onPendingPromptConsumed,
+  materialUploadHint = null,
+  onMaterialUploadHintConsumed,
   usageRefreshKey = 0,
   onOpenModelSettings,
 }: ConversationWorkspaceProps) {
@@ -287,7 +337,8 @@ export default function ConversationWorkspace({
     Record<string, PdfUploadStatus & { file?: File; isExam?: boolean; pageCount?: number; displayName?: string }>
   >({});
   const currentPdfUpload = currentId ? pdfUploadsByConv[currentId] ?? null : null;
-  const uploadingPdf = currentPdfUpload?.phase === "uploading";
+  const [pdfUploadPending, setPdfUploadPending] = useState(false);
+  const uploadingPdf = pdfUploadPending || currentPdfUpload?.phase === "uploading";
   const [recognizingMaterialByConv, setRecognizingMaterialByConv] = useState<Record<string, string | null>>({});
   const [checkingReadabilityId, setCheckingReadabilityId] = useState<string | null>(null);
   const [generatingMaterialByConv, setGeneratingMaterialByConv] = useState<Record<string, string | null>>({});
@@ -352,6 +403,11 @@ export default function ConversationWorkspace({
           }
         }
       }
+      for (const stashed of stashedUnboundDraftsRef.current) {
+        for (const item of stashed.files) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
     };
   }, []);
   const composerSnapshot = {
@@ -365,8 +421,36 @@ export default function ConversationWorkspace({
   const composerRef = useRef(composerSnapshot);
   composerRef.current = composerSnapshot;
   const composerDraftsRef = useRef(new Map<string, typeof composerSnapshot>());
+  const [stashedUnboundDrafts, setStashedUnboundDrafts] = useState<Array<typeof composerSnapshot>>([]);
+  const stashedUnboundDraftsRef = useRef<Array<typeof composerSnapshot>>([]);
+  stashedUnboundDraftsRef.current = stashedUnboundDrafts;
+
+  const stashUnboundComposer = useCallback(() => {
+    const snapshot = {
+      ...composerRef.current,
+      files: [...composerRef.current.files],
+    };
+    const next = [...stashedUnboundDraftsRef.current, snapshot];
+    stashedUnboundDraftsRef.current = next;
+    setStashedUnboundDrafts(next);
+  }, []);
 
   const currentIdRef = useRef<string | null>(null);
+  const activeStorageKeyRef = useRef<string>(activeStorageKey);
+  activeStorageKeyRef.current = activeStorageKey;
+  const activeViewRef = useRef<boolean>(active);
+  activeViewRef.current = active;
+  const mountedRef = useRef(true);
+  const createEpochRef = useRef(0);
+  const createAbortRef = useRef<AbortController | null>(null);
+  const ensureConvPromiseRef = useRef<Promise<string | null> | null>(null);
+  const pendingManualCreateRef = useRef(false);
+  const pdfUploadInFlightRef = useRef(false);
+  const skipInitialLoadIdRef = useRef<string | null>(null);
+  const starterPdfInputRef = useRef<HTMLInputElement | null>(null);
+  const starterPdfBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lastConsumedUploadHintSeqRef = useRef(0);
+  const lastConsumedPendingSeqRef = useRef(0);
   const liveRef = useRef<LiveState | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const streamSeqRef = useRef(0);
@@ -389,6 +473,66 @@ export default function ConversationWorkspace({
       return next;
     });
   }, []);
+
+  const restoreStashedUnboundDraft = useCallback(() => {
+    if (
+      ensureConvPromiseRef.current ||
+      submittingRef.current ||
+      pdfUploadInFlightRef.current
+    ) {
+      return;
+    }
+    const stack = stashedUnboundDraftsRef.current;
+    if (stack.length === 0) {
+      return;
+    }
+    const saved = stack[stack.length - 1];
+    let remaining = stack.slice(0, -1);
+    const prevConvId = currentIdRef.current;
+    if (prevConvId) {
+      composerDraftsRef.current.set(prevConvId, composerRef.current);
+      if (!chatMaterialActiveByConvRef.current.get(prevConvId)) {
+        abortRef.current?.abort();
+      }
+      abortRef.current = null;
+      createEpochRef.current += 1;
+      createAbortRef.current?.abort();
+      createAbortRef.current = null;
+      streamSeqRef.current += 1;
+      submittingRef.current = false;
+      setSubmitting(false);
+      updateLive(null);
+      setStreamDraft(null);
+      currentIdRef.current = null;
+      setCurrentId(null);
+      setDetailState({ phase: "idle" });
+    } else if (
+      composerRef.current.draft.trim() ||
+      composerRef.current.files.length > 0
+    ) {
+      // 当前无会话输入区已有新内容时，将其保留回暂存队列底部，绝不覆盖丢失。
+      remaining = [
+        {
+          ...composerRef.current,
+          files: [...composerRef.current.files],
+        },
+        ...remaining,
+      ];
+    }
+    stashedUnboundDraftsRef.current = remaining;
+    setStashedUnboundDrafts(remaining);
+    setDraft(saved.draft);
+    setSourcePaperId(saved.sourcePaperId);
+    setMode(saved.mode);
+    setPendingFiles(() => saved.files);
+    setTargetProblem(saved.targetProblem);
+    setMaterialStudyTarget(saved.materialStudyTarget);
+    setNotice(
+      remaining.length > 0
+        ? "已恢复上一条未发草稿，当前内容已为你暂存。"
+        : null,
+    );
+  }, [setNotice, setPendingFiles, updateLive]);
 
   const isCurrentOperation = useCallback(
     (conversationId: string, sequence: number) =>
@@ -496,12 +640,30 @@ export default function ConversationWorkspace({
       setDetailState({ phase: "idle" });
       return;
     }
+    if (skipInitialLoadIdRef.current === currentId && detailAttempt === 0) {
+      skipInitialLoadIdRef.current = null;
+      return;
+    }
     setDetailState({ phase: "loading" });
     void loadDetail(currentId);
   }, [currentId, detailAttempt, loadDetail]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    if (!active) {
+      createEpochRef.current += 1;
+      createAbortRef.current?.abort();
+      createAbortRef.current = null;
+    }
+  }, [active]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      createEpochRef.current += 1;
+      createAbortRef.current?.abort();
+      createAbortRef.current = null;
+      ensureConvPromiseRef.current = null;
       abortRef.current?.abort();
       for (const ctrl of chatAbortByConvRef.current.values()) {
         ctrl.abort();
@@ -510,9 +672,8 @@ export default function ConversationWorkspace({
       chatMaterialActiveByConvRef.current.clear();
       filesRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
       composerDraftsRef.current.forEach((saved) => saved.files.forEach((item) => URL.revokeObjectURL(item.previewUrl)));
-    },
-    [],
-  );
+    };
+  }, []);
 
   const refreshList = useCallback(async (): Promise<boolean> => {
     try {
@@ -536,6 +697,9 @@ export default function ConversationWorkspace({
         abortRef.current?.abort();
       }
       abortRef.current = null;
+      createEpochRef.current += 1;
+      createAbortRef.current?.abort();
+      createAbortRef.current = null;
       streamSeqRef.current += 1;
       submittingRef.current = false;
       setSubmitting(false);
@@ -565,27 +729,146 @@ export default function ConversationWorkspace({
     [activeStorageKey, closeWorkbench, setPendingFiles, updateLive],
   );
 
-  const handleCreate = useCallback(async () => {
-    if (creating) {
-      return;
+  /**
+   * 统一串行建会话锁：发送文字、点快捷问题、传图/传 PDF 与手动新建共用此锁，
+   * 使用可跨刷新复用的幂等 clientConversationId，绑定当前账号、视图可见态与操作纪元；
+   * 等待期间切页、切会话、点取消或卸载时立即中止后续提交。
+   */
+  const ensureConversation = useCallback(async (): Promise<string | null> => {
+    if (currentIdRef.current) {
+      return currentIdRef.current;
     }
+    if (!activeViewRef.current) {
+      return null;
+    }
+    if (ensureConvPromiseRef.current) {
+      return ensureConvPromiseRef.current;
+    }
+    const expectedKey = activeStorageKeyRef.current;
+    const epoch = createEpochRef.current;
+    const clientConversationId = getOrCreatePendingConversationId(expectedKey);
+    const createController = new AbortController();
+    createAbortRef.current = createController;
     setCreating(true);
     setNotice(null);
 
-    try {
-      const created = await createConversation();
-      setListState((current) =>
-        current.phase === "ready"
-          ? { phase: "ready", items: [created, ...current.items] }
-          : { phase: "ready", items: [created] },
-      );
-      openConversation(created.id);
-    } catch (error) {
-      setNotice(toMessage(error));
-    } finally {
-      setCreating(false);
+    const task = (async (): Promise<string | null> => {
+      try {
+        const created = await createConversation({
+          signal: createController.signal,
+          clientConversationId,
+        });
+        clearPendingConversationId(expectedKey);
+        if (
+          !mountedRef.current ||
+          !activeViewRef.current ||
+          activeStorageKeyRef.current !== expectedKey ||
+          createEpochRef.current !== epoch ||
+          currentIdRef.current !== null
+        ) {
+          return null;
+        }
+        setListState((current) => {
+          if (current.phase !== "ready") {
+            return { phase: "ready", items: [created] };
+          }
+          if (current.items.some((item) => item.id === created.id)) {
+            return current;
+          }
+          return { phase: "ready", items: [created, ...current.items] };
+        });
+        skipInitialLoadIdRef.current = created.id;
+        currentIdRef.current = created.id;
+        setCurrentId(created.id);
+        setDetailState({
+          phase: "ready",
+          detail: {
+            conversation: created,
+            turns: [],
+            active_problem: null,
+            record: null,
+          },
+        });
+        writeStoredId(expectedKey, created.id);
+        return created.id;
+      } catch (error) {
+        if (isAbortError(error)) {
+          return null;
+        }
+        if (mountedRef.current && activeStorageKeyRef.current === expectedKey) {
+          setNotice(toMessage(error));
+        }
+        return null;
+      } finally {
+        if (createAbortRef.current === createController) {
+          createAbortRef.current = null;
+        }
+        ensureConvPromiseRef.current = null;
+        if (mountedRef.current) {
+          setCreating(false);
+        }
+      }
+    })();
+
+    ensureConvPromiseRef.current = task;
+    return task;
+  }, []);
+
+  const handleCreate = useCallback(async () => {
+    if (creating || ensureConvPromiseRef.current) {
+      return;
     }
-  }, [creating, openConversation]);
+    if (!currentIdRef.current) {
+      await ensureConversation();
+      return;
+    }
+    const expectedKey = activeStorageKeyRef.current;
+    const epoch = createEpochRef.current + 1;
+    createEpochRef.current = epoch;
+    setCreating(true);
+    setNotice(null);
+
+    const task = (async (): Promise<string | null> => {
+      try {
+        const created = await createConversation();
+        if (
+          !mountedRef.current ||
+          activeStorageKeyRef.current !== expectedKey ||
+          createEpochRef.current !== epoch
+        ) {
+          return null;
+        }
+        setListState((current) =>
+          current.phase === "ready"
+            ? { phase: "ready", items: [created, ...current.items] }
+            : { phase: "ready", items: [created] },
+        );
+        openConversation(created.id);
+        return created.id;
+      } catch (error) {
+        if (mountedRef.current && activeStorageKeyRef.current === expectedKey) {
+          setNotice(toMessage(error));
+        }
+        return null;
+      } finally {
+        ensureConvPromiseRef.current = null;
+        if (mountedRef.current) {
+          setCreating(false);
+        }
+      }
+    })();
+
+    ensureConvPromiseRef.current = task;
+    await task;
+  }, [creating, ensureConversation, openConversation]);
+
+  // 从试卷库等非会话视图点击侧栏「新建 AI 复习」时，等会话页真正激活后再执行创建。
+  useEffect(() => {
+    if (active && pendingManualCreateRef.current) {
+      pendingManualCreateRef.current = false;
+      void handleCreate();
+    }
+  }, [active, handleCreate]);
 
   // 从学习记忆跳回某次会话：同一个 id 只切一次，之后仍可自由切换。
   const openedRequestRef = useRef<string | null>(null);
@@ -628,6 +911,185 @@ export default function ConversationWorkspace({
     }
     onPrefillConsumed?.();
   }, [prefillDraft, currentId, onPrefillConsumed]);
+
+  // R012：消费从封面或试卷库带入的外部待问草稿（不依赖已有会话 ID；仅预填，不自动发请求）。
+  useEffect(() => {
+    if (!pendingPrompt || !pendingPrompt.text.trim()) {
+      return;
+    }
+    if (pendingPrompt.seq === lastConsumedPendingSeqRef.current) {
+      return;
+    }
+    if (listState.phase !== "ready") {
+      return;
+    }
+    if (currentId !== null && detailState.phase === "loading") {
+      return;
+    }
+    lastConsumedPendingSeqRef.current = pendingPrompt.seq;
+    // 若当前打开的会话已有历史对话、已关联资料、未发草稿/待传图或正在进行中的轮次，
+    // 复用切会话清理流程保存旧草稿并切到全新待发草稿态，避免混入旧上下文或遗留状态。
+    const hasUnsentInput =
+      Boolean(composerRef.current.draft.trim()) ||
+      composerRef.current.files.length > 0;
+    const hasExistingActivity =
+      currentId !== null &&
+      ((detailState.phase === "ready" &&
+        (detailState.detail.turns.length > 0 ||
+          (detailState.detail.materials?.length ?? 0) > 0)) ||
+        submittingRef.current ||
+        liveRef.current !== null ||
+        hasUnsentInput);
+    if (hasExistingActivity) {
+      const prevConvId = currentId;
+      if (prevConvId) {
+        composerDraftsRef.current.set(prevConvId, composerRef.current);
+      }
+      if (!prevConvId || !chatMaterialActiveByConvRef.current.get(prevConvId)) {
+        abortRef.current?.abort();
+      }
+      abortRef.current = null;
+      createEpochRef.current += 1;
+      createAbortRef.current?.abort();
+      createAbortRef.current = null;
+      streamSeqRef.current += 1;
+      submittingRef.current = false;
+      setSubmitting(false);
+      stickToBottomRef.current = true;
+      updateLive(null);
+      setStreamDraft(null);
+      setNotice(null);
+      setErrorNotice(null);
+      closeWorkbench();
+      setLibraryOpen(false);
+      setDeleteConfirm(null);
+      currentIdRef.current = null;
+      setCurrentId(null);
+      setDetailState({ phase: "idle" });
+      setMode("auto");
+      setTargetProblem(null);
+      setMaterialStudyTarget(null);
+      setPendingFiles(() => []);
+      setSourcePaperId("");
+      setDraft(pendingPrompt.text);
+    } else if (hasUnsentInput) {
+      // 尚未建会话的欢迎态里已有文字或待传图片：单独暂存旧草稿与图片，绝不混入本次新问题一起发送，
+      // 同时在提示栏提供「恢复上次未发草稿」按钮避免丢失输入。
+      stashUnboundComposer();
+      setMode("auto");
+      setTargetProblem(null);
+      setMaterialStudyTarget(null);
+      setPendingFiles(() => []);
+      setSourcePaperId("");
+      setDraft(pendingPrompt.text);
+      setNotice("已暂存上一条未发草稿，可直接开始本次复习，或点下方按钮恢复。");
+    } else {
+      setDraft(pendingPrompt.text);
+    }
+    onPendingPromptConsumed?.();
+    if (typeof window !== "undefined") {
+      window.setTimeout(() => {
+        document.querySelector<HTMLTextAreaElement>("#turn-composer textarea")?.focus();
+      }, 0);
+    }
+  }, [
+    pendingPrompt,
+    listState.phase,
+    currentId,
+    detailState,
+    onPendingPromptConsumed,
+    setNotice,
+    setPendingFiles,
+    stashUnboundComposer,
+  ]);
+
+  // R012：从试卷库无真题空态切入「AI 复习」上传课件：切到干净欢迎态并聚焦上传按钮，不强弹系统文件框。
+  useEffect(() => {
+    if (!materialUploadHint) {
+      return;
+    }
+    if (materialUploadHint.seq === lastConsumedUploadHintSeqRef.current) {
+      return;
+    }
+    if (listState.phase !== "ready") {
+      return;
+    }
+    if (currentId !== null && detailState.phase === "loading") {
+      return;
+    }
+    lastConsumedUploadHintSeqRef.current = materialUploadHint.seq;
+    const hasUnsentInput =
+      Boolean(composerRef.current.draft.trim()) ||
+      composerRef.current.files.length > 0;
+    const hasExistingActivity =
+      currentId !== null &&
+      ((detailState.phase === "ready" &&
+        (detailState.detail.turns.length > 0 ||
+          (detailState.detail.materials?.length ?? 0) > 0)) ||
+        submittingRef.current ||
+        liveRef.current !== null ||
+        hasUnsentInput);
+    if (hasExistingActivity) {
+      const prevConvId = currentId;
+      if (prevConvId) {
+        composerDraftsRef.current.set(prevConvId, composerRef.current);
+      }
+      if (!prevConvId || !chatMaterialActiveByConvRef.current.get(prevConvId)) {
+        abortRef.current?.abort();
+      }
+      abortRef.current = null;
+      createEpochRef.current += 1;
+      createAbortRef.current?.abort();
+      createAbortRef.current = null;
+      streamSeqRef.current += 1;
+      submittingRef.current = false;
+      setSubmitting(false);
+      stickToBottomRef.current = true;
+      updateLive(null);
+      setStreamDraft(null);
+      setErrorNotice(null);
+      closeWorkbench();
+      setLibraryOpen(false);
+      setDeleteConfirm(null);
+      currentIdRef.current = null;
+      setCurrentId(null);
+      setDetailState({ phase: "idle" });
+      setMode("auto");
+      setTargetProblem(null);
+      setMaterialStudyTarget(null);
+      setPendingFiles(() => []);
+      setSourcePaperId("");
+      setDraft("");
+    } else if (hasUnsentInput) {
+      // 尚未建会话的欢迎态里已有文字或待传图片：单独暂存，进入干净欢迎态上传课件。
+      stashUnboundComposer();
+      setMode("auto");
+      setTargetProblem(null);
+      setMaterialStudyTarget(null);
+      setPendingFiles(() => []);
+      setSourcePaperId("");
+      setDraft("");
+    }
+    const courseLabel = materialUploadHint.course ? `《${materialUploadHint.course}》` : "";
+    setNotice(
+      `请点击上方「上传老师 PPT（转 PDF）生成笔记与测试题」或左下角「＋」上传${courseLabel}课件 PDF，上传后点击「生成章节笔记」或「生成章节测试」即可在当前会话生成笔记与模拟测试题。`,
+    );
+    onMaterialUploadHintConsumed?.();
+    if (typeof window !== "undefined") {
+      window.setTimeout(() => {
+        starterPdfBtnRef.current?.focus();
+      }, 0);
+    }
+  }, [
+    materialUploadHint,
+    listState.phase,
+    currentId,
+    detailState,
+    onMaterialUploadHintConsumed,
+    setNotice,
+    setPendingFiles,
+    stashUnboundComposer,
+  ]);
 
   const refreshUsage = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -980,10 +1442,6 @@ export default function ConversationWorkspace({
       if (submittingRef.current || regeneratingReplyRef.current) {
         return;
       }
-      const conversationId = currentIdRef.current;
-      if (!conversationId) {
-        return;
-      }
       // 题卡选中、查看答案、保存错题等操作后端明确不调用模型；额度耗尽时
       // 仍应可用。普通聊天和生成/评价练习继续受额度限制。
       const modelFree =
@@ -1011,6 +1469,22 @@ export default function ConversationWorkspace({
           !(options.questionAction && hasQuestionTarget) &&
           !(kindOverride === "exercise" && (options.studentAnswer?.trim() || options.solutionText?.trim() || uploadedAttachments.length > 0))) {
         return;
+      }
+
+      let conversationId = currentIdRef.current;
+      if (!conversationId) {
+        if (listState.phase !== "ready") {
+          return;
+        }
+        submittingRef.current = true;
+        setSubmitting(true);
+        const createdId = await ensureConversation();
+        if (!createdId) {
+          submittingRef.current = false;
+          setSubmitting(false);
+          return;
+        }
+        conversationId = createdId;
       }
 
       let kind: TurnKind | "auto" = kindOverride ?? "auto";
@@ -1281,10 +1755,10 @@ export default function ConversationWorkspace({
         const stored = detail?.turns.find((turn) => turn.request_id === requestId);
         const outcome = stored ? turnBusinessStatus(stored) : result.business_status;
         if (outcome === "failed" || outcome === "partial") {
-          const actions = stored?.composite_results ?? result.composite_results ?? [];
-          const isExamReply = actions.some((item) => item.action === "solve_uploaded_exam");
-          if (!isExamReply || !result.assistant_message) {
-            setErrorNotice(result.assistant_message ?? "本轮业务尚未完成，草稿已保留，请查看结果并按提示恢复。");
+          // 对话正文已用 Markdown 完整渲染时，不再把整篇回答重复塞进底部红色警报框，
+          // 避免红字裸 Markdown 刷屏；仅在确实缺少正文时给出一句简短恢复提示。
+          if (!result.assistant_message?.trim()) {
+            setErrorNotice("本轮业务尚未完成，草稿已保留，请查看结果并按提示恢复。");
           }
         } else {
           if (options.exerciseId) {
@@ -1414,7 +1888,9 @@ export default function ConversationWorkspace({
       activeProblem,
       detailState,
       draft,
+      ensureConversation,
       isCurrentOperation,
+      listState.phase,
       loadDetail,
       materialStudyTarget,
       mode,
@@ -1492,6 +1968,9 @@ export default function ConversationWorkspace({
   }, [isCurrentOperation, loadDetail, updateLive]);
 
   const handleStop = useCallback(() => {
+    createEpochRef.current += 1;
+    createAbortRef.current?.abort();
+    createAbortRef.current = null;
     const conversationId = currentIdRef.current;
     const active = liveRef.current;
     if (!conversationId || !activeMaterialTurnId || (active && active.requestId !== activeMaterialTurnId)) {
@@ -1838,53 +2317,139 @@ export default function ConversationWorkspace({
 
   const handleUploadPdf = useCallback(
     async (file: File) => {
-      const targetConvId = currentIdRef.current;
-      if (!targetConvId || pdfUploadsByConv[targetConvId]?.phase === "uploading") {
+      // 欢迎区与编辑器两个 PDF 入口共用同一同步上传锁，防止建会话期间并发提交两份文件。
+      if (pdfUploadInFlightRef.current) {
         return;
       }
-      setErrorNotice(null);
-      setNotice(null);
-      setPdfUploadsByConv((prev) => ({
-        ...prev,
-        [targetConvId]: {
-          phase: "uploading",
-          fileName: file.name,
-          file,
-          message: `正在上传并检查《${file.name}》…`,
-        },
-      }));
-      let uploaded: Awaited<ReturnType<typeof uploadConversationMaterial>>;
+      pdfUploadInFlightRef.current = true;
+      setPdfUploadPending(true);
       try {
-        uploaded = await uploadConversationMaterial(targetConvId, file);
-      } catch (error) {
+        let targetConvId = currentIdRef.current;
+        if (!targetConvId) {
+          if (listState.phase !== "ready") {
+            return;
+          }
+          const createdId = await ensureConversation();
+          if (!createdId) {
+            return;
+          }
+          targetConvId = createdId;
+        }
+        if (pdfUploadsByConv[targetConvId]?.phase === "uploading") {
+          return;
+        }
+        setErrorNotice(null);
+        setNotice(null);
         setPdfUploadsByConv((prev) => ({
           ...prev,
           [targetConvId]: {
-            phase: "error",
+            phase: "uploading",
             fileName: file.name,
             file,
-            canRetry: true,
-            message: `上传《${file.name}》失败：${toMessage(error)}`,
+            message: `正在上传并检查《${file.name}》…`,
           },
         }));
-        return;
-      }
+        let uploaded: Awaited<ReturnType<typeof uploadConversationMaterial>>;
+        try {
+          uploaded = await uploadConversationMaterial(targetConvId, file);
+        } catch (error) {
+          setPdfUploadsByConv((prev) => ({
+            ...prev,
+            [targetConvId]: {
+              phase: "error",
+              fileName: file.name,
+              file,
+              canRetry: true,
+              message: `上传《${file.name}》失败：${toMessage(error)}`,
+            },
+          }));
+          return;
+        }
 
-      const displayName = uploaded.item.material.display_name || file.name;
-      const isExam = Boolean(
-        uploaded.item.material.is_exam ?? looksLikeExam(displayName),
-      );
-      const pageCount = uploaded.item.material.page_count;
+        const displayName = uploaded.item.material.display_name || file.name;
+        const isExam = Boolean(
+          uploaded.item.material.is_exam ?? looksLikeExam(displayName),
+        );
+        const pageCount = uploaded.item.material.page_count;
 
-      const successMessage = isExam
-        ? `已添加《${displayName}》，可以问我某道题`
-        : uploaded.item.readability && !uploaded.item.readability.sufficient
-          ? uploaded.item.readability.summary || uploaded.assistant_notice || `已添加《${displayName}》（文字不足，可预览原件或识别扫描页）`
-          : `已添加《${displayName}》（${pageCount} 页），可按页检查文字或生成笔记、测试与图谱`;
+        const successMessage = isExam
+          ? `已添加《${displayName}》，可以问我某道题`
+          : uploaded.item.readability && !uploaded.item.readability.sufficient
+            ? uploaded.item.readability.summary || uploaded.assistant_notice || `已添加《${displayName}》（文字不足，可预览原件或识别扫描页）`
+            : `已添加《${displayName}》（${pageCount} 页），可按页检查文字或生成笔记、测试与图谱`;
 
-      // 用户在上传期间已切到其他会话：绝不调用 loadDetail(targetConvId) 推进全局请求序号，
-      // 避免新会话 B 的详情请求被误判为过期而卡在加载中。
-      if (currentIdRef.current !== targetConvId) {
+        // 用户在上传期间已切到其他会话：绝不调用 loadDetail(targetConvId) 推进全局请求序号，
+        // 避免新会话 B 的详情请求被误判为过期而卡在加载中。
+        if (currentIdRef.current !== targetConvId) {
+          setPdfUploadsByConv((prev) => ({
+            ...prev,
+            [targetConvId]: {
+              phase: "succeeded",
+              fileName: displayName,
+              isExam,
+              pageCount,
+              displayName,
+              message: successMessage,
+            },
+          }));
+          void refreshList();
+          return;
+        }
+
+        // 先用上传响应乐观合并已挂接的资料，确保即便刷新详情失败也能立即看到资料卡。
+        setDetailState((prev) => {
+          if (prev.phase !== "ready" || prev.detail.conversation.id !== targetConvId) {
+            return prev;
+          }
+          const existing = prev.detail.materials ?? [];
+          if (existing.some((entry) => entry.material.id === uploaded.item.material.id)) {
+            return prev;
+          }
+          return {
+            phase: "ready",
+            detail: {
+              ...prev.detail,
+              materials: [uploaded.item, ...existing],
+            },
+          };
+        });
+
+        const [detailRes, listOk] = await Promise.all([
+          loadDetail(targetConvId, { preserveOnError: true }),
+          refreshList(),
+        ]);
+
+        if (currentIdRef.current !== targetConvId) {
+          setPdfUploadsByConv((prev) => ({
+            ...prev,
+            [targetConvId]: {
+              phase: "succeeded",
+              fileName: displayName,
+              isExam,
+              pageCount,
+              displayName,
+              message: successMessage,
+            },
+          }));
+          return;
+        }
+
+        if (detailRes === null || !listOk) {
+          setPdfUploadsByConv((prev) => ({
+            ...prev,
+            [targetConvId]: {
+              phase: "refresh_failed",
+              fileName: displayName,
+              isExam,
+              pageCount,
+              displayName,
+              canRetry: true,
+              message: `《${displayName}》已上传，刷新列表失败，请点击重试刷新。`,
+            },
+          }));
+          return;
+        }
+
         setPdfUploadsByConv((prev) => ({
           ...prev,
           [targetConvId]: {
@@ -1896,77 +2461,14 @@ export default function ConversationWorkspace({
             message: successMessage,
           },
         }));
-        void refreshList();
-        return;
-      }
-
-      // 先用上传响应乐观合并已挂接的资料，确保即便刷新详情失败也能立即看到资料卡。
-      setDetailState((prev) => {
-        if (prev.phase !== "ready" || prev.detail.conversation.id !== targetConvId) {
-          return prev;
+      } finally {
+        pdfUploadInFlightRef.current = false;
+        if (mountedRef.current) {
+          setPdfUploadPending(false);
         }
-        const existing = prev.detail.materials ?? [];
-        if (existing.some((entry) => entry.material.id === uploaded.item.material.id)) {
-          return prev;
-        }
-        return {
-          phase: "ready",
-          detail: {
-            ...prev.detail,
-            materials: [uploaded.item, ...existing],
-          },
-        };
-      });
-
-      const [detailRes, listOk] = await Promise.all([
-        loadDetail(targetConvId, { preserveOnError: true }),
-        refreshList(),
-      ]);
-
-      if (currentIdRef.current !== targetConvId) {
-        setPdfUploadsByConv((prev) => ({
-          ...prev,
-          [targetConvId]: {
-            phase: "succeeded",
-            fileName: displayName,
-            isExam,
-            pageCount,
-            displayName,
-            message: successMessage,
-          },
-        }));
-        return;
       }
-
-      if (detailRes === null || !listOk) {
-        setPdfUploadsByConv((prev) => ({
-          ...prev,
-          [targetConvId]: {
-            phase: "refresh_failed",
-            fileName: displayName,
-            isExam,
-            pageCount,
-            displayName,
-            canRetry: true,
-            message: `《${displayName}》已上传，刷新列表失败，请点击重试刷新。`,
-          },
-        }));
-        return;
-      }
-
-      setPdfUploadsByConv((prev) => ({
-        ...prev,
-        [targetConvId]: {
-          phase: "succeeded",
-          fileName: displayName,
-          isExam,
-          pageCount,
-          displayName,
-          message: successMessage,
-        },
-      }));
     },
-    [loadDetail, pdfUploadsByConv, refreshList],
+    [ensureConversation, listState.phase, loadDetail, pdfUploadsByConv, refreshList],
   );
 
   const handleRetryPdfUpload = useCallback(async () => {
@@ -2688,11 +3190,19 @@ export default function ConversationWorkspace({
   const listError = listState.phase === "error" ? listState.message : null;
   const visibleConversations = useMemo(
     () =>
-      listItems.filter(
-        (item) =>
-          item.id === currentId ||
-          !((item.title === "新会话" || item.title === "新建学习会话") && item.created_at === item.updated_at),
-      ),
+      listItems.filter((item) => {
+        if (item.id === currentId) {
+          return true;
+        }
+        const savedDraft = composerDraftsRef.current.get(item.id);
+        if (savedDraft && (savedDraft.draft.trim() || savedDraft.files.length > 0)) {
+          return true;
+        }
+        return !(
+          (item.title === "新会话" || item.title === "新建学习会话") &&
+          item.created_at === item.updated_at
+        );
+      }),
     [currentId, listItems],
   );
   useEffect(() => {
@@ -2700,10 +3210,11 @@ export default function ConversationWorkspace({
   }, [listState.phase, visibleConversations.length, onCountChange]);
   const currentConversation =
     detailState.phase === "ready" ? detailState.detail.conversation : null;
+  const noConversationReady = currentId === null && listState.phase === "ready";
   const canSubmit =
-    currentId !== null &&
-    detailState.phase === "ready" &&
+    ((currentId !== null && detailState.phase === "ready") || noConversationReady) &&
     !submitting &&
+    !creating &&
     regeneratingReplyId === null &&
     !quotaBlocksRequests(usage);
   const busy = submitting || live !== null || regeneratingReplyId !== null;
@@ -2791,7 +3302,11 @@ export default function ConversationWorkspace({
       : null;
   const composerDisabledReason: "no-conversation" | "loading" | null =
     currentId === null
-      ? "no-conversation"
+      ? listState.phase === "ready"
+        ? null
+        : listState.phase === "loading"
+          ? "loading"
+          : "no-conversation"
       : detailState.phase === "ready"
         ? null
         : "loading";
@@ -2859,6 +3374,11 @@ export default function ConversationWorkspace({
       creating={creating}
       createTarget={rail?.create}
       onCreate={() => {
+        if (!activeViewRef.current) {
+          pendingManualCreateRef.current = true;
+          onNavigateToConversation?.();
+          return;
+        }
         onNavigateToConversation?.();
         void handleCreate();
       }}
@@ -2960,17 +3480,48 @@ export default function ConversationWorkspace({
     }
     void handleGenerateMaterial(materialId, [output]);
   };
-  const renderNotice = () => notice && (
+  const renderNotice = () => (notice || stashedUnboundDrafts.length > 0) && (
     <div role="status" className="workspace-notice">
-      <p>{notice.text}</p>
-      {currentId && notice.canRefresh && (
-        <button type="button" onClick={() => setDetailAttempt((value) => value + 1)} className="quiet-button">
-          刷新会话记录
-        </button>
-      )}
+      {notice && <p>{notice.text}</p>}
+      <div className="flex flex-wrap gap-2">
+        {currentId && notice?.canRefresh && (
+          <button type="button" onClick={() => setDetailAttempt((value) => value + 1)} className="quiet-button">
+            刷新会话记录
+          </button>
+        )}
+        {stashedUnboundDrafts.length > 0 && (
+          <button
+            type="button"
+            disabled={creating || submitting || uploadingPdf}
+            onClick={restoreStashedUnboundDraft}
+            className="quiet-button"
+          >
+            {stashedUnboundDrafts.length > 1
+              ? `恢复上次未发草稿（剩余 ${stashedUnboundDrafts.length} 条）`
+              : "恢复上次未发草稿"}
+          </button>
+        )}
+      </div>
     </div>
   );
-  const dockAvailable = currentId !== null && detailState.phase === "ready";
+  const dockAvailable =
+    (currentId !== null && detailState.phase === "ready") || noConversationReady;
+  const showWelcomeStarters =
+    (noConversationReady || (currentId !== null && detailState.phase === "ready" && visibleTurns.length === 0));
+  const handleOpenMaterialLibrary = useCallback(() => {
+    if (currentIdRef.current) {
+      setLibraryOpen(true);
+      return;
+    }
+    if (listState.phase !== "ready") {
+      return;
+    }
+    void ensureConversation().then((createdId) => {
+      if (createdId) {
+        setLibraryOpen(true);
+      }
+    });
+  }, [ensureConversation, listState.phase]);
 
   return (
     <section className="conversation-workspace" aria-labelledby="conversation-heading">
@@ -2989,10 +3540,10 @@ export default function ConversationWorkspace({
             <>
               <h2 id="conversation-heading">{confirmedCourse}</h2>
               <span aria-hidden="true">/</span>
-              <h3>{currentConversation?.title ?? "新建学习会话"}</h3>
+              <h3>{currentConversation?.title ?? "开启 AI 复习"}</h3>
             </>
           ) : (
-            <h2 id="conversation-heading">{currentConversation?.title ?? "新建学习会话"}</h2>
+            <h2 id="conversation-heading">{currentConversation?.title ?? "开启 AI 复习"}</h2>
           )}
         </div>
       </header>
@@ -3006,14 +3557,23 @@ export default function ConversationWorkspace({
 
         <div className="conversation-content">
           {!dockAvailable && renderNotice()}
-          {currentId === null && (
+          {currentId === null && listState.phase === "loading" && (
             <div className="reading-scroll">
               <div className="empty-study">
-                <p className="eyebrow">学习会话</p>
-                <h3>今天准备复习哪一门科目？</h3>
-                <p>新建一个会话，就能输入题目、上传手写解法或检索真题。</p>
-                <button type="button" onClick={() => void handleCreate()} disabled={creating} className="primary-button">
-                  {creating ? "创建中…" : "新建会话"}
+                <p className="eyebrow">AI 复习</p>
+                <h3>正在准备复习工作区…</h3>
+              </div>
+            </div>
+          )}
+
+          {currentId === null && listState.phase === "error" && (
+            <div className="reading-scroll">
+              <div className="empty-study">
+                <p className="eyebrow">AI 复习</p>
+                <h3>暂时没能读取历史会话</h3>
+                <p>{listState.message}</p>
+                <button type="button" onClick={() => setListAttempt((value) => value + 1)} className="primary-button">
+                  重新读取
                 </button>
               </div>
             </div>
@@ -3049,11 +3609,11 @@ export default function ConversationWorkspace({
             </div>
           )}
 
-          {currentId !== null && detailState.phase === "ready" && (
+          {dockAvailable && (
             <div className="conversation-content">
               <div ref={scrollRef} onScroll={handleMessageScroll} data-testid="message-scroll" className="reading-scroll">
                 <div className="reading-column">
-                  {conversationMaterials.length > 0 && (
+                  {currentId !== null && conversationMaterials.length > 0 && (
                     <ConversationMaterialPanel
                       items={conversationMaterials}
                       generatingKey={generatingMaterialKey}
@@ -3075,16 +3635,57 @@ export default function ConversationWorkspace({
                   )}
 
 
-                  {visibleTurns.length === 0 && (
+                  {showWelcomeStarters && (
                     <div className="flex h-full min-h-40 items-center justify-center px-4 text-center">
                       <div className="empty-study">
+                        <p className="eyebrow">AI 复习</p>
                         <h3>今天准备复习哪一门科目？</h3>
-                        <p>这是新会话。可以输入“我要复习高数”，也可以直接粘贴一道题。</p>
+                        <p>
+                          {currentId !== null
+                            ? "这是新会话。直接输入课程或粘贴题目，也可以上传试卷、课件 PDF 让 AI 帮你讲题、出练习。"
+                            : "直接输入课程或粘贴题目，也可以上传试卷、课件 PDF 让 AI 帮你讲题、出练习。"}
+                        </p>
+                        <div className="starter-prompts" aria-label="快捷开场示例">
+                          {STARTER_PROMPTS.map((item) => (
+                            <button
+                              key={item.label}
+                              type="button"
+                              className="starter-prompt-btn"
+                              disabled={!canSubmit}
+                              onClick={() => void submit("auto", item.prompt)}
+                            >
+                              {item.label}
+                            </button>
+                          ))}
+                          <button
+                            ref={starterPdfBtnRef}
+                            type="button"
+                            className="starter-prompt-btn starter-prompt-btn--upload"
+                            disabled={uploadingPdf || creating}
+                            onClick={() => starterPdfInputRef.current?.click()}
+                          >
+                            上传老师 PPT（转 PDF）生成笔记与测试题
+                          </button>
+                          <input
+                            ref={starterPdfInputRef}
+                            type="file"
+                            accept=".pdf,application/pdf"
+                            aria-label="上传课件或讲义 PDF"
+                            hidden
+                            onChange={(event) => {
+                              const file = event.target.files?.[0];
+                              event.target.value = "";
+                              if (file) {
+                                void handleUploadPdf(file);
+                              }
+                            }}
+                          />
+                        </div>
                       </div>
                     </div>
                   )}
 
-                  {visibleTurns.length > 0 && (
+                  {currentId !== null && detailState.phase === "ready" && visibleTurns.length > 0 && (
                     <ul className="conversation-turns">
                       {visibleTurns.map((turn) => {
                         const exercise = turn.exercise ?? null;
@@ -3129,7 +3730,9 @@ export default function ConversationWorkspace({
                             questionSnapshots={questionPresentation.snapshots}
                             onJumpToQuestion={(key) => document.getElementById(`question-${key}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}
                             downloads={downloads}
+                            inAppBrowser={inAppBrowser}
                             onDownload={onDownload}
+                            onCheckDownload={onCheckDownload}
                             onRetry={handleRetry}
                             onRegenerateReply={(item) => void handleRegenerateReply(item)}
                             regeneratingReply={regeneratingReplyId === turn.request_id}
@@ -3299,7 +3902,7 @@ export default function ConversationWorkspace({
                   remainingRequests={usage?.requests.remaining ?? undefined}
                   value={draft}
                   running={busy}
-                  canCancel={(live !== null || Boolean(activeMaterialTurnId)) &&
+                  canCancel={(creating || live !== null || Boolean(activeMaterialTurnId)) &&
                     (!stoppingMaterialRequestId || stoppingMaterialRequestId !== activeMaterialTurnId)}
                   disabled={!canSubmit}
                   quotaBlocked={quotaBlocksRequests(usage)}
@@ -3315,7 +3918,7 @@ export default function ConversationWorkspace({
                   onChange={setDraft}
                   onAddFiles={addFiles}
                   onUploadPdf={(file) => void handleUploadPdf(file)}
-                  onOpenMaterialLibrary={currentId ? () => setLibraryOpen(true) : undefined}
+                  onOpenMaterialLibrary={handleOpenMaterialLibrary}
                   uploadingPdf={uploadingPdf}
                   pdfUploadStatus={currentPdfUpload}
                   onRetryPdfUpload={() => void handleRetryPdfUpload()}

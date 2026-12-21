@@ -21,6 +21,7 @@ import {
   type AuthUser,
 } from "../lib/authApi";
 import { UNAUTHORIZED_EVENT } from "../lib/apiFetch";
+import { clearPendingAiIntent } from "../lib/conversion";
 
 export type AuthPhase = "checking" | "anonymous" | "authenticated" | "error";
 
@@ -126,6 +127,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // 只有服务端确认退出（204/401）才切换界面；网络错误或 5xx 时保留
     // 当前用户，避免服务端会话仍有效却在刷新后“自动登录”。
     await apiLogout();
+    clearPendingAiIntent();
     if (user) {
       try {
         window.localStorage.removeItem(`${STORAGE_PREFIX}.${user.id}`);

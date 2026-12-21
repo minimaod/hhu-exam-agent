@@ -1,6 +1,6 @@
-/** 封面底部的动态提问预览框；点击或按 Enter/空格等同于点击“登录”。 */
+/** 封面底部的可交互提问预览框；保留打字机轮播，支持直接输入或点示例带着问题进入。 */
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 export type CoverAskGroup = "papers" | "practice" | "explain" | "mistakes";
 
@@ -32,6 +32,12 @@ export const COVER_ASK_POOL: readonly CoverAskItem[] = [
 export const ALL_COVER_ASK_ITEMS: readonly CoverAskItem[] = [
   ...COVER_ASK_LEAD,
   ...COVER_ASK_POOL,
+];
+
+const QUICK_ASK_CHIPS: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: "高数期末复习", prompt: "我要复习高数期末" },
+  { label: "Python 刷真题", prompt: "找一道 Python 循环真题" },
+  { label: "传课件出模拟题", prompt: "帮我根据课件整理复习重点并出模拟题" },
 ];
 
 function arrangeAskItems(items: readonly CoverAskItem[], lastGroup: CoverAskGroup): CoverAskItem[] | null {
@@ -66,10 +72,11 @@ function prefersReducedMotion(): boolean {
 type Phase = "typing" | "holding" | "deleting" | "pausing";
 
 type Props = {
-  onEnterLogin: () => void;
+  onEnterLogin: (promptText?: string) => void;
 };
 
 export default function CoverAskPreview({ onEnterLogin }: Props) {
+  const [typed, setTyped] = useState("");
   const [reducedMotion, setReducedMotion] = useState<boolean>(prefersReducedMotion);
   const [hidden, setHidden] = useState<boolean>(() =>
     typeof document !== "undefined" ? Boolean(document.hidden) : false,
@@ -105,7 +112,7 @@ export default function CoverAskPreview({ onEnterLogin }: Props) {
     };
   }, []);
 
-  // 动画进度保存在组件内部，后台暂停恢复时从当前句子与进度继续
+  // 动画进度保存在组件内部，后台暂停或用户清空输入后从当前进度继续。
   const [animState, setAnimState] = useState<{
     leadIndex: number;
     currentItem: CoverAskItem;
@@ -120,8 +127,10 @@ export default function CoverAskPreview({ onEnterLogin }: Props) {
     phase: "typing",
   }));
 
+  const hasTyped = typed.length > 0;
+
   useEffect(() => {
-    if (reducedMotion || hidden) {
+    if (reducedMotion || hidden || hasTyped) {
       return;
     }
 
@@ -192,20 +201,24 @@ export default function CoverAskPreview({ onEnterLogin }: Props) {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [reducedMotion, hidden, animState]);
+  }, [reducedMotion, hidden, hasTyped, animState]);
 
+  const activeExample = reducedMotion
+    ? COVER_ASK_LEAD[0].text
+    : animState.currentItem.text;
   const displayText = reducedMotion
     ? COVER_ASK_LEAD[0].text
     : animState.currentItem.text.slice(0, animState.charCount);
 
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const prompt = typed.trim() || activeExample;
+    onEnterLogin(prompt);
+  }
+
   return (
     <div className="cover-ask-wrap" data-reduced-motion={reducedMotion ? "true" : undefined}>
-      <button
-        type="button"
-        className="cover-ask"
-        aria-label="登录后开始提问"
-        onClick={onEnterLogin}
-      >
+      <form className="cover-ask" onSubmit={handleSubmit}>
         <svg
           className="cover-ask-icon"
           width="18"
@@ -219,12 +232,42 @@ export default function CoverAskPreview({ onEnterLogin }: Props) {
           <circle cx="11" cy="11" r="7" />
           <path d="M20 20l-3.5-3.5" />
         </svg>
-        <span className="cover-ask-text" aria-hidden="true">
-          <span>{displayText}</span>
-          <span className="cover-ask-caret" />
-        </span>
-        <span className="cover-ask-hint" aria-hidden="true">↵</span>
-      </button>
+        <div className="cover-ask-field">
+          <input
+            type="text"
+            className="cover-ask-input"
+            aria-label="输入你想复习的课程或问题"
+            value={typed}
+            onChange={(event) => setTyped(event.target.value)}
+            maxLength={300}
+          />
+          {!hasTyped && (
+            <span className="cover-ask-text" aria-hidden="true">
+              <span>{displayText}</span>
+              <span className="cover-ask-caret" />
+            </span>
+          )}
+        </div>
+        <button
+          type="submit"
+          className="cover-ask-submit"
+          aria-label="登录后开始提问"
+        >
+          <span className="cover-ask-hint" aria-hidden="true">去问 AI ↵</span>
+        </button>
+      </form>
+      <div className="cover-ask-chips" aria-label="热门复习示例">
+        {QUICK_ASK_CHIPS.map((chip) => (
+          <button
+            key={chip.label}
+            type="button"
+            className="cover-ask-chip"
+            onClick={() => onEnterLogin(chip.prompt)}
+          >
+            {chip.label}
+          </button>
+        ))}
+      </div>
       <p className="cover-ask-caption">一句话说出你想复习什么</p>
     </div>
   );

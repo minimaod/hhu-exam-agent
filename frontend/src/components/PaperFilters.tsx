@@ -47,7 +47,7 @@ export default function PaperFilters({
           type="search"
           value={course}
           onChange={(event) => onCourseChange(event.target.value)}
-          placeholder="例如 高数、高等数学BⅠ"
+          placeholder="例如 高数、高数B、大英、线代、Python"
           className="field-control"
         />
       </label>

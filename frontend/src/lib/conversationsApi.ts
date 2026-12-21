@@ -1238,14 +1238,27 @@ async function ensureOk(response: Response): Promise<void> {
 }
 
 export async function createConversation(
-  signal?: AbortSignal,
+  signalOrOptions?:
+    | AbortSignal
+    | { signal?: AbortSignal; clientConversationId?: string },
 ): Promise<ConversationSummary> {
+  const signal =
+    signalOrOptions instanceof AbortSignal
+      ? signalOrOptions
+      : signalOrOptions?.signal;
+  const clientConversationId =
+    signalOrOptions instanceof AbortSignal
+      ? undefined
+      : signalOrOptions?.clientConversationId;
+  const body = clientConversationId
+    ? JSON.stringify({ client_conversation_id: clientConversationId })
+    : "{}";
   let response: Response;
   try {
     response = await apiFetch(CONVERSATIONS_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: "{}",
+      body,
       cache: "no-store",
       signal,
     });

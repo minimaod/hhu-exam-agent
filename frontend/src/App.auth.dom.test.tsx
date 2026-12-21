@@ -9,8 +9,9 @@ const { fetchMe, fetchEmailAuthOptions, login, register, logout } = vi.hoisted((
   register: vi.fn(),
   logout: vi.fn(),
 }));
-const { fetchPapers, downloadPaper } = vi.hoisted(() => ({
+const { fetchPapers, fetchQuestionBankCourses, downloadPaper } = vi.hoisted(() => ({
   fetchPapers: vi.fn(),
+  fetchQuestionBankCourses: vi.fn(),
   downloadPaper: vi.fn(),
 }));
 const { fetchHealth } = vi.hoisted(() => ({ fetchHealth: vi.fn() }));
@@ -26,6 +27,7 @@ vi.mock("./lib/authApi", async (importOriginal) => ({
 vi.mock("./lib/papersApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./lib/papersApi")>()),
   fetchPapers,
+  fetchQuestionBankCourses,
   downloadPaper,
 }));
 vi.mock("./lib/healthApi", async (importOriginal) => ({
@@ -40,6 +42,7 @@ beforeEach(() => {
   fetchEmailAuthOptions.mockResolvedValue(null);
   fetchHealth.mockResolvedValue({ status: "ok", service: "hhu-exam-review" });
   fetchPapers.mockResolvedValue({ items: [], total: 0 });
+  fetchQuestionBankCourses.mockResolvedValue({ courses: {}, degraded: false });
 });
 
 afterEach(() => {
@@ -122,27 +125,30 @@ test("登录页可进入试卷库，访客点击私有入口时在馆藏内提�
   expect(screen.getByText("已登记的试卷")).toBeTruthy();
   expect(screen.getByRole("button", { name: "下载原始 PDF" })).toBeTruthy();
 
-  fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "学习会话" }));
-  expect(screen.getByRole("heading", { name: "登录后新建学习会话、上传题目并保存讲解。" })).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "AI 复习" }));
+  expect(screen.getByRole("heading", { name: "免费注册或登录后，即可向 AI 问考点、拍照讲题、刷真题，或上传课件 PDF 生成笔记与测试题。" })).toBeTruthy();
   expect(screen.getByText("共 1 份试卷")).toBeTruthy();
   expect(window.location.pathname).toBe("/");
 
   fireEvent.click(screen.getByRole("button", { name: "登录后继续" }));
   expect(screen.getByRole("heading", { name: "登录学习工作区" })).toBeTruthy();
-  expect(screen.getByText("登录后新建学习会话、上传题目并保存讲解。")).toBeTruthy();
+  expect(screen.getByText("免费注册或登录后，即可向 AI 问考点、拍照讲题、刷真题，或上传课件 PDF 生成笔记与测试题。")).toBeTruthy();
   expect(window.location.pathname).toBe("/login");
 
   fireEvent.click(screen.getByRole("button", { name: "访客进入试卷库" }));
   expect(screen.getByRole("heading", { name: archiveHeading })).toBeTruthy();
   expect(window.location.pathname).toBe("/");
-  expect(protectedRequest).not.toHaveBeenCalled();
+  const calledApiPaths = protectedRequest.mock.calls
+    .map((args) => String((args as unknown[])[0] ?? ""))
+    .filter((url) => url.startsWith("/api/"));
+  expect(calledApiPaths).toEqual([]);
 });
 
 test("可从封面直接进入试卷库，访客刷新后留在馆藏", async () => {
   const first = render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: "访客进入试卷库" }));
   expect(screen.getByRole("heading", { name: archiveHeading })).toBeTruthy();
-  await screen.findByText("没有符合条件的试卷");
+  await screen.findByText("当前筛选条件下没有匹配试卷");
   first.unmount();
 
   render(<App />);
@@ -207,12 +213,12 @@ test("切换主视图保留会话和草稿，原会话跳转可消费并再次�
   fetchMe.mockResolvedValue({ id: "test-user", username: "chen", created_at: date });
   fetchHealth.mockResolvedValue({ status: "ok", service: "hhu-exam-review" });
   fetchPapers.mockResolvedValue({ items: [], total: 0 });
+  fetchQuestionBankCourses.mockResolvedValue({ courses: {}, degraded: false });
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     const path = url.split("?")[0];
     if (path === "/api/conversations") return Response.json({ items: sessions, total: 2 });
     const conversation = sessions.find(({ id }) => path === "/api/conversations/" + id);
     if (conversation) return Response.json({ conversation, turns: [], active_problem: null, record: null });
-    if (path === "/api/mistake-records") return Response.json({ items: [], total: 0 });
     if (path === "/api/usage/today") {
       return Response.json({
         date: "2026-11-11", reset_at: "2099-01-01T00:00:00+08:00",
@@ -224,8 +230,50 @@ test("切换主视图保留会话和草稿，原会话跳转可消费并再次�
     if (path === "/api/learning-memory/courses") {
       return Response.json({ items: [{ course: "高等数学", label: "高等数学", evidence: 1 }], pending: 0 });
     }
-    if (path === "/api/learning-memory") {
-      return Response.json({ entries: [{ entry_id: "exercise:1", source: { conversation_id: "origin" } }] });
+    if (path === "/api/mistake-records") {
+      return Response.json({
+        items: [{
+          id: "rec-1",
+          title: "求极限错题",
+          root_problem_id: "prob-1",
+          conversation_id: "origin",
+          problem_id: "prob-1",
+          problem_version: 1,
+          statement_excerpt: "求极限",
+          statement_text: "求极限",
+          source: { type: "none" },
+          has_explanation: false,
+          self_reported_understood: false,
+          conversation_has_newer_version: false,
+          created_at: "2026-10-01T10:00:00Z",
+          updated_at: "2026-10-01T10:00:00Z",
+        }],
+        total: 1,
+      });
+    }
+    if (path === "/api/mistake-records/rec-1") {
+      return Response.json({
+        id: "rec-1",
+        title: "求极限错题",
+        conversation_id: "origin",
+        problem_id: "prob-1",
+        root_problem_id: "prob-1",
+        problem_version: 1,
+        statement_text: "求极限",
+        source: { type: "none" },
+        student_answer_text: null,
+        solution_text: null,
+        attachments: [],
+        explanation: null,
+        followups: [],
+        feedback: { text: null, self_reported_understood: false, self_reported_at: null, updated_at: null },
+        self_reported_understood: false,
+        conversation_has_newer_version: false,
+        newer_problem: null,
+        revisions: [],
+        created_at: "2026-10-01T10:00:00Z",
+        updated_at: "2026-10-01T10:00:00Z",
+      });
     }
     throw new Error("Unexpected request: " + url);
   }));
@@ -237,19 +285,20 @@ test("切换主视图保留会话和草稿，原会话跳转可消费并再次�
   const mainNav = within(screen.getByRole("navigation", { name: "主导航" }));
   fireEvent.click(mainNav.getByRole("button", { name: "试卷库" }));
   expect(screen.queryByRole("textbox", { name: "学习指令" })).toBeNull();
-  fireEvent.click(mainNav.getByRole("button", { name: "学习会话" }));
+  fireEvent.click(mainNav.getByRole("button", { name: "AI 复习" }));
   expect(screen.getByRole("textbox", { name: "学习指令" })).toBe(composer);
   expect(composer.value).toBe("尚未发送的草稿");
 
   const openOrigin = async () => {
-    fireEvent.click(mainNav.getByRole("button", { name: "学习记忆" }));
-    fireEvent.click(await screen.findByRole("button", { name: "回到原会话" }));
+    fireEvent.click(mainNav.getByRole("button", { name: /错题本/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /求极限错题/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开原会话" }));
     await screen.findByRole("heading", { name: "来源会话" });
   };
   await openOrigin();
   fireEvent.click(screen.getByRole("button", { name: /另一会话/ }));
   fireEvent.click(mainNav.getByRole("button", { name: "试卷库" }));
-  fireEvent.click(mainNav.getByRole("button", { name: "学习会话" }));
+  fireEvent.click(mainNav.getByRole("button", { name: "AI 复习" }));
   expect(await screen.findByRole("heading", { name: "另一会话" })).toBeTruthy();
   await openOrigin();
 });
@@ -267,7 +316,7 @@ test("封面动态提问框点击后进入登录表单并隐藏自身", async ()
   expect(screen.queryByRole("button", { name: "登录后开始提问" })).toBeNull();
 });
 
-test("移动端底部导航保持 5 项且命名统一，试卷库分批展示并支持加载更多", async () => {
+test("移动端底部导航精简为 4 项且命名统一，试卷库分批展示并支持加载更多", async () => {
   const manyPapers = Array.from({ length: 35 }, (_, i) => ({
     id: `p-${i + 1}`,
     title: `高等数学试卷 ${i + 1}`,
@@ -285,7 +334,7 @@ test("移动端底部导航保持 5 项且命名统一，试卷库分批展示�
 
   const mobileNav = within(screen.getByRole("navigation", { name: "移动端导航" }));
   const mobileButtons = mobileNav.getAllByRole("button").map((btn) => btn.textContent);
-  expect(mobileButtons).toEqual(["学习会话", "试卷库", "学习记忆", "错题本", "我的"]);
+  expect(mobileButtons).toEqual(["AI 复习", "试卷库", "错题本", "我的"]);
 
   expect(screen.getByText("高等数学试卷 30")).toBeTruthy();
   expect(screen.queryByText("高等数学试卷 31")).toBeNull();

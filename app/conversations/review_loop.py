@@ -2657,6 +2657,10 @@ class ReviewLoopMixin:
                         papers_res = papers_svc.list_papers(course=course)
                         details["paper_count"] = len(papers_res.items)
                         summary_parts.append(f"可下载历年试卷 {len(papers_res.items)} 份")
+                if not details.get("has_question_bank") and details.get("paper_count") == 0:
+                    summary_parts.append(
+                        "可把老师发的 PPT 导出为 PDF，点击输入框左下角「＋」上传到当前会话，上传后点击「生成章节笔记」或「生成章节测试」，即可生成复习笔记、知识图谱和模拟测试题"
+                    )
             return self._action_result(prepared, ctx, ActionOutcome(
                 name,
                 "success",

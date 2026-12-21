@@ -99,7 +99,12 @@ def _login(client, identifier, password=TEST_PASSWORD):
 def test_email_is_closed_by_default_even_when_invite_signup_works(anon_client, study_db_path, monkeypatch):
     # Startup fixture has already loaded the default disabled config in the isolated repository.
     options = anon_client.get("/api/auth/options").json()
-    assert options == {"email_auth_enabled": False, "turnstile_site_key": None, "turnstile_region": None}
+    assert options == {
+        "email_auth_enabled": False,
+        "turnstile_site_key": None,
+        "turnstile_region": None,
+        "standard_daily_limit": 50,
+    }
     assert _send(anon_client).status_code == 503
     invited = register(anon_client, "invited", invite_code=create_invite(study_db_path))
     assert invited["account_tier"] == "invited" and invited["email"] is None
@@ -110,8 +115,12 @@ def test_email_is_closed_by_default_even_when_invite_signup_works(anon_client, s
 def test_register_normalizes_verified_email_and_keeps_invite_and_admin_identity(email_flow):
     client, mailbox, _, db_path = email_flow
     options = client.get("/api/auth/options").json()
-    assert options == {"email_auth_enabled": True, "turnstile_site_key": SETTINGS.turnstile_site_key,
-                       "turnstile_region": "global"}
+    assert options == {
+        "email_auth_enabled": True,
+        "turnstile_site_key": SETTINGS.turnstile_site_key,
+        "turnstile_region": "global",
+        "standard_daily_limit": 10,
+    }
     assert _send(client, " Learner@EXAMPLE.COM ").status_code == 202
     assert mailbox.sent[-1][0] == ADDRESS
     code = mailbox.last_code()

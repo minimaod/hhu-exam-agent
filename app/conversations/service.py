@@ -290,8 +290,14 @@ class ConversationService(
         if self._repository.get_conversation(conversation_id) is None:
             raise ConversationNotFoundError("会话不存在。")
 
-    def create_conversation(self) -> ConversationSummary:
-        return self._repository.create_conversation()
+    def create_conversation(
+        self,
+        *,
+        client_conversation_id: str | None = None,
+    ) -> ConversationSummary:
+        return self._repository.create_conversation(
+            client_conversation_id=client_conversation_id,
+        )
 
     def list_conversations(self) -> ConversationListResponse:
         items = self._repository.list_conversations()

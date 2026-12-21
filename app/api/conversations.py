@@ -92,9 +92,11 @@ MAX_SOLUTION_TEXT = 4000
 
 
 class CreateConversationRequest(BaseModel):
-    """POST /api/conversations 接收空对象。"""
+    """POST /api/conversations 接收空对象，或可选幂等 client_conversation_id（UUID）。"""
 
     model_config = ConfigDict(extra="forbid")
+
+    client_conversation_id: UUID | None = None
 
 
 class AttachmentInput(BaseModel):
@@ -383,7 +385,14 @@ def create_conversation(
         Depends(get_conversation_service_state),
     ],
 ) -> ConversationSummary:
-    return require_service(state).create_conversation()
+    client_id = (
+        str(payload.client_conversation_id)
+        if payload.client_conversation_id is not None
+        else None
+    )
+    return require_service(state).create_conversation(
+        client_conversation_id=client_id,
+    )
 
 
 @router.get(

@@ -514,8 +514,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
     <div className={`page-frame material-workspace${readingArtifact ? " material-workspace--reader" : ""}`}>
       {!readingArtifact && <header className="page-heading material-header">
         <div>
-          <h1>个人资料</h1>
-          <p>从课程 PDF 生成章节笔记、章节测试和知识图谱。</p>
+          <h1>讲义笔记</h1>
+          <p>没有真题的课程，把老师发的 PPT 导出为 PDF（或直接上传讲义 PDF），上传后点击「生成复习资料」，即可生成章节笔记、章节测试题和知识图谱。</p>
         </div>
         <label className="primary-button material-upload-btn">
           {uploading ? "正在上传解析…" : "上传课程 PDF"}
@@ -538,7 +538,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
           {listLoading ? (
             <p className="page-message">正在加载个人资料…</p>
           ) : materials.length === 0 ? (
-            <p className="page-message">尚未上传个人 PDF，请点击右上角上传。</p>
+            <p className="page-message">尚未上传课件或讲义 PDF，请点右上角上传（老师发的 PPT 导出为 PDF 后即可使用）。</p>
           ) : (
             <ul className="material-list">
               {materials.map(({ material: item, ids }) => (
@@ -565,7 +565,7 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
         <section className={readingArtifact ? "material-reader-pane" : "material-detail-pane"}>
           {!selectedMaterial ? (
             <div className="material-empty-state">
-              <p>选择左侧一份资料，或上传新的课程 PDF 开始章节复习。</p>
+              <p>选择左侧一份资料，或把老师发的 PPT 导出为 PDF 上传，随后点击「生成复习资料」生成章节笔记、模拟测试题与知识图谱。</p>
             </div>
           ) : (
             <>

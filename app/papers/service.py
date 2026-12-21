@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.papers.courses import parse_paper_query
 from app.papers.errors import PaperUnavailableError
 from app.papers.models import ExamType, PaperItem, PaperListResponse, PaperRecord
 from app.papers.repository import PaperRepository
@@ -32,8 +33,18 @@ class PaperService:
         self,
         course: str | None = None,
         exam_type: ExamType | None = None,
+        *,
+        infer_exam_type: bool = True,
     ) -> PaperListResponse:
-        records = self._repository.list_papers(course=course, exam_type=exam_type)
+        parsed_course, parsed_exam_type = parse_paper_query(
+            course,
+            exam_type,
+            infer_exam_type=infer_exam_type,
+        )
+        records = self._repository.list_papers(
+            course=parsed_course,
+            exam_type=parsed_exam_type,
+        )
         items = [self._to_item(record) for record in records]
         return PaperListResponse(items=items, total=len(items))
 
@@ -88,11 +99,14 @@ class PaperService:
 
         try:
             with path.open("rb") as probe:
-                probe.read(1)
+                first_byte = probe.read(1)
         except OSError as exc:
             raise PaperUnavailableError(
                 "该试卷的原始文件当前无法读取，请稍后再试。"
             ) from exc
+
+        if not first_byte:
+            raise PaperUnavailableError("该试卷的原始文件为空，当前无法读取。")
 
     @staticmethod
     def _to_item(record: PaperRecord) -> PaperItem:

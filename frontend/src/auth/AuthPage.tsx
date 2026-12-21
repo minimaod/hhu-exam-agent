@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import hhuEmblem from "../assets/hhu-emblem.png";
 import { resetPassword } from "../lib/authApi";
+import type { AuthEntrySource } from "../lib/conversion";
 import { useAuth } from "./AuthContext";
 import CoverAskPreview from "./CoverAskPreview";
 import EmailCodeControl from "./EmailCodeControl";
@@ -12,20 +13,28 @@ export type AuthMode = "login" | "register" | "reset-password";
 type Props = {
   mode: AuthMode;
   onSwitch: (mode: AuthMode) => void;
+  onEnterAuth?: (mode: AuthMode, source: AuthEntrySource, promptText?: string) => void;
   onSuccess?: () => void;
   onGuest?: () => void;
   startWithCover?: boolean;
   reason?: string;
+  targetHint?: "materials" | "conversations" | null;
+  pendingPrompt?: string | null;
+  onClearPendingPrompt?: () => void;
   footer?: ReactNode;
 };
 
 export default function AuthPage({
   mode,
   onSwitch,
+  onEnterAuth,
   onSuccess,
   onGuest,
   startWithCover = false,
   reason,
+  targetHint = null,
+  pendingPrompt = null,
+  onClearPendingPrompt,
   footer,
 }: Props) {
   const { emailAuth, login, register, registerEmail } = useAuth();
@@ -55,9 +64,19 @@ export default function AuthPage({
     ? inviteRegistration ? "用邀请码注册" : "用邮箱注册"
     : "登录学习工作区";
 
-  function enterLogin() {
+  const standardDailyLimit = emailAuth?.standardDailyLimit ?? null;
+  const freeQuotaCopy = standardDailyLimit && standardDailyLimit > 0
+    ? `公开邮箱免费注册，每天赠送 ${standardDailyLimit} 次免费站内 AI 请求体验`
+    : "公开邮箱免费注册，每日赠送免费站内 AI 体验额度";
+
+  function enterAuth(nextMode: AuthMode, source: AuthEntrySource, promptText?: string) {
     focusForm.current = true;
     setShowingCover(false);
+    if (onEnterAuth) {
+      onEnterAuth(nextMode, source, promptText);
+    } else if (nextMode !== mode) {
+      onSwitch(nextMode);
+    }
   }
 
   useEffect(() => {
@@ -130,21 +149,53 @@ export default function AuthPage({
             <img className="brand-emblem auth-emblem" src={hhuEmblem} alt="河海大学校徽" />
             <p className="brand-subtitle">HOHAI UNIVERSITY · EXAM REVIEW</p>
             <PosterTitle className="auth-poster-title">河海大学<br className="auth-line-break" />考试复习助手</PosterTitle>
-            <p className="auth-poster-description">查阅历年真题，练习解题推导，整理自己的错题。</p>
+            <p className="auth-poster-description">
+              {emailAuth
+                ? "查阅 162 份历年真题，AI 讲题、刷真题，上传课件 PDF 生成笔记与测试题。"
+                : "查阅历年真题，练习解题推导，整理自己的错题。"}
+            </p>
+            {showingCover && emailAuth && (
+              <p className="cover-benefit">{freeQuotaCopy}</p>
+            )}
             {showingCover && (
               <div className="cover-actions">
-                <button
-                  type="button"
-                  className="cover-continue"
-                  onClick={enterLogin}
-                >
-                  登录
-                </button>
+                {emailAuth ? (
+                  <>
+                    <button
+                      type="button"
+                      className="cover-continue"
+                      onClick={() => enterAuth("register", "cover_cta")}
+                    >
+                      免费注册体验 AI
+                    </button>
+                    <button
+                      type="button"
+                      className="cover-guest"
+                      onClick={() => enterAuth("login", "cover_cta")}
+                    >
+                      登录
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="cover-continue"
+                    onClick={() => enterAuth("login", "cover_cta")}
+                  >
+                    登录
+                  </button>
+                )}
                 {onGuest && <button type="button" className="cover-guest" onClick={onGuest}>访客进入试卷库</button>}
               </div>
             )}
           </div>
-          {showingCover && <CoverAskPreview onEnterLogin={enterLogin} />}
+          {showingCover && (
+            <CoverAskPreview
+              onEnterLogin={(promptText) =>
+                enterAuth(emailAuth ? "register" : "login", "cover_ask", promptText)
+              }
+            />
+          )}
         </div>
         {showingCover && footer && (
           <footer className="entry-filing auth-cover-filing">{footer}</footer>
@@ -155,13 +206,45 @@ export default function AuthPage({
           <h1 ref={authHeading} tabIndex={-1} className="auth-title">
             {title}
           </h1>
-          {!emailRegistration && <p className="auth-description">
+          <p className="auth-description">
             {isReset
               ? emailAuth ? "使用已验证的邮箱设置新密码。" : "邮箱找回密码暂不可用。"
+              : emailRegistration
+              ? `${freeQuotaCopy}，注册成功后自动登录。`
               : isRegister
               ? "邀请码由管理员发放，注册成功后会自动登录。"
-              : reason ?? "登录后可以保存学习会话、查看学习记忆和整理错题。"}
-          </p>}
+              : reason ?? "登录后可以使用 AI 复习、上传课件生成笔记与测试题，以及整理错题。"}
+          </p>
+          {pendingPrompt && !isReset && (
+            <div className="auth-pending-prompt" role="status">
+              <p>
+                {isRegister ? "注册" : "登录"}后将自动填入「{pendingPrompt}」到 AI 输入框，确认后即可发送。
+              </p>
+              {onClearPendingPrompt && (
+                <button
+                  type="button"
+                  className="auth-pending-clear"
+                  onClick={onClearPendingPrompt}
+                >
+                  清除
+                </button>
+              )}
+            </div>
+          )}
+          {!pendingPrompt && !isReset && targetHint === "materials" && (
+            <div className="auth-pending-prompt" role="status">
+              <p>
+                {isRegister ? "注册" : "登录"}后将直接进入「AI 复习」页，点击「上传老师 PPT（转 PDF）生成笔记与测试题」或输入框左下角「＋」上传课件 PDF，上传后点击「生成章节笔记」或「生成章节测试」，即可在当前会话生成复习笔记、知识图谱和模拟测试题（原件与成果仅自己可见）。
+              </p>
+            </div>
+          )}
+          {!pendingPrompt && !isReset && targetHint === "conversations" && (
+            <div className="auth-pending-prompt" role="status">
+              <p>
+                {isRegister ? "注册" : "登录"}后将直接进入「AI 复习」页，无需新建会话即可直接提问、拍题讲题或上传课件 PDF。
+              </p>
+            </div>
+          )}
           {status && mode === "login" && <p role="status" className="mt-4 text-sm text-slate-700">{status}</p>}
 
           {canSubmit && <form className="mt-6 space-y-4" onSubmit={handleSubmit}>

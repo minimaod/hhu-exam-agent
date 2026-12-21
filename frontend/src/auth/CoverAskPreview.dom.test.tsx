@@ -50,14 +50,15 @@ describe("CoverAskPreview", () => {
     vi.spyOn(Math, "random").mockReturnValue(0);
     const onEnterLogin = vi.fn();
 
-    render(<CoverAskPreview onEnterLogin={onEnterLogin} />);
+    const { container } = render(<CoverAskPreview onEnterLogin={onEnterLogin} />);
 
     const btn = screen.getByRole("button", { name: "登录后开始提问" });
+    const animated = container.querySelector(".cover-ask-text");
     expect(screen.getByText("一句话说出你想复习什么")).toBeTruthy();
 
     // 第一句：“我要复习高数”（6 字），每次 110ms
     advanceSteps(6, 110);
-    expect(btn.textContent).toContain("我要复习高数");
+    expect(animated?.textContent).toContain("我要复习高数");
 
     // 停留 1600ms -> 删除 6 次 * 40ms -> 换句前空 400ms
     advanceSteps(1, 1600);
@@ -66,7 +67,7 @@ describe("CoverAskPreview", () => {
 
     // 第二句：“找一道 Python 循环题”（14 字符）
     advanceSteps(14, 110);
-    expect(btn.textContent).toContain("找一道 Python 循环题");
+    expect(animated?.textContent).toContain("找一道 Python 循环题");
 
     // 停留 1600ms -> 删除 14 次 * 40ms -> 换句前空 400ms
     advanceSteps(1, 1600);
@@ -75,10 +76,11 @@ describe("CoverAskPreview", () => {
 
     // 第三句：“这道题我选 A，帮我讲讲”（12 字）
     advanceSteps(12, 110);
-    expect(btn.textContent).toContain("这道题我选 A，帮我讲讲");
+    expect(animated?.textContent).toContain("这道题我选 A，帮我讲讲");
 
     fireEvent.click(btn);
     expect(onEnterLogin).toHaveBeenCalledTimes(1);
+    expect(onEnterLogin).toHaveBeenCalledWith("这道题我选 A，帮我讲讲");
   });
 
   test("动画按整轮显示候选，用完后才进入下一轮", () => {

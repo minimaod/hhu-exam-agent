@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import hhuEmblem from "./assets/hhu-emblem.png";
 import ConversationWorkspace from "./components/ConversationWorkspace";
-import LearningMemory from "./components/LearningMemory";
-import MaterialWorkspace, { type MaterialStudyTarget } from "./components/MaterialWorkspace";
 import MistakeBook from "./components/MistakeBook";
 import AdminDiagnostics from "./components/AdminDiagnostics";
 import PaperCard from "./components/PaperCard";
@@ -12,44 +10,51 @@ import { AuthProvider, storageKeyFor, useAuth } from "./auth/AuthContext";
 import UserMenu from "./auth/UserMenu";
 import ContributeModal from "./components/ContributeModal";
 import ModelSettingsModal from "./components/ModelSettingsModal";
-import { fetchMemoryCourses } from "./lib/memoryApi";
 import { listMistakeRecords } from "./lib/mistakesApi";
 import { fetchHealth, HealthCheckError } from "./lib/healthApi";
 import {
+  buildAuthPath,
+  clearPendingAiIntent,
+  readAuthSourceFromLocation,
+  readPendingAiIntent,
+  recordAuthEntryVisit,
+  savePendingAiIntent,
+  type AuthEntrySource,
+} from "./lib/conversion";
+import {
+  copyTextToClipboard,
+  detectInAppBrowser,
   downloadPaper,
   fetchPapers,
+  fetchQuestionBankCourses,
+  openPaperInApp,
   PapersApiError,
+  probePaperDownload,
   type ExamTypeFilter,
   type PaperItem,
 } from "./lib/papersApi";
 import type { DownloadState, DownloadStates } from "./lib/display";
 
-type View = "conversations" | "materials" | "memory" | "mistakes" | "papers" | "admin";
+type View = "conversations" | "mistakes" | "papers" | "admin";
 type PrivateView = Exclude<View, "papers" | "admin">;
 
 const GUEST_ENTRY_KEY = "hhu-exam-review.guest-entry";
 const PRIVATE_VIEW_PROMPTS: Record<PrivateView, string> = {
-  conversations: "登录后新建学习会话、上传题目并保存讲解。",
-  materials: "登录后上传个人课程 PDF，生成带页码引用的章节复习清单。",
-  memory: "登录后查看你的学习记忆和复习建议。",
+  conversations: "免费注册或登录后，即可向 AI 问考点、拍照讲题、刷真题，或上传课件 PDF 生成笔记与测试题。",
   mistakes: "登录后查看你的错题本。",
 };
 
 const PAPERS_PAGE_SIZE = 30;
 
 const VIEWS = [
-  { key: "conversations", label: "学习会话", mobileBar: true },
-  { key: "materials", label: "个人资料", mobileBar: false },
+  { key: "conversations", label: "AI 复习", mobileBar: true },
   { key: "papers", label: "试卷库", mobileBar: true },
-  { key: "memory", label: "学习记忆", mobileBar: true },
   { key: "mistakes", label: "错题本", mobileBar: true },
 ] as const;
 
 const ICON_PATHS = {
   conversations: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
-  materials: "M4 19.5A2.5 2.5 0 0 1 6.5 17H20 M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z",
   papers: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6",
-  memory: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z",
   mistakes: "M12 20h9 M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z",
   account: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0z",
   menu: "M3 6h18M3 12h18M3 18h18",
@@ -110,7 +115,13 @@ function pathAuthMode(): AuthMode | null {
 
 function readAuthTarget(): PrivateView | null {
   const target: unknown = window.history.state?.hhuAuthTarget;
-  return target === "conversations" || target === "materials" || target === "memory" || target === "mistakes" ? target : null;
+  if (target === "conversations" || target === "mistakes") {
+    return target;
+  }
+  if (target === "materials" || target === "memory" || readAuthSourceFromLocation() === "papers_empty_material") {
+    return "conversations";
+  }
+  return null;
 }
 
 function SiteFooterLinks() {
@@ -125,12 +136,41 @@ function SiteFooterLinks() {
 }
 
 function AppShell() {
-  const { phase, user, error: authError, retry } = useAuth();
+  const { phase, user, emailAuth, error: authError, retry } = useAuth();
+  const inAppBrowser = detectInAppBrowser();
   const [view, setView] = useState<View>(() => {
     if (!user) return "papers";
     return (pathAuthMode() && readAuthTarget()) || "conversations";
   });
   const [authMode, setAuthMode] = useState<AuthMode | null>(pathAuthMode);
+  const [authSource, setAuthSource] = useState<AuthEntrySource | null>(
+    () => readAuthSourceFromLocation(),
+  );
+  const [pendingPromptText, setPendingPromptText] = useState<string | null>(
+    () => readPendingAiIntent()?.text ?? null,
+  );
+  const [workspacePendingPrompt, setWorkspacePendingPrompt] = useState<{
+    text: string;
+    seq: number;
+  } | null>(() => {
+    if (!user) return null;
+    const saved = readPendingAiIntent();
+    return saved ? { text: saved.text, seq: 1 } : null;
+  });
+  const pendingSeqRef = useRef(workspacePendingPrompt ? 1 : 0);
+  const [materialUploadHint, setMaterialUploadHint] = useState<{
+    course: string;
+    seq: number;
+  } | null>(() => {
+    if (!user) return null;
+    if (readAuthSourceFromLocation() === "papers_empty_material") {
+      return { course: "", seq: 1 };
+    }
+    return null;
+  });
+  const materialUploadSeqRef = useRef(materialUploadHint ? 1 : 0);
+  const [inAppNoticeDismissed, setInAppNoticeDismissed] = useState(false);
+  const [siteCopyState, setSiteCopyState] = useState<"idle" | "copied" | "fallback">("idle");
   const [guestEntry, setGuestEntry] = useState(() => {
     try {
       return sessionStorage.getItem(GUEST_ENTRY_KEY) === "yes";
@@ -177,17 +217,113 @@ function AppShell() {
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
 
-  const openAuth = useCallback((mode: AuthMode, nextView: PrivateView | null = null) => {
-    setAuthMode(mode);
-    setDrawerOpen(false);
-    window.history.pushState(
-      nextView ? { hhuAuthTarget: nextView } : null,
-      "",
-      `/${mode}`,
-    );
+  const clearPendingPrompt = useCallback(() => {
+    clearPendingAiIntent();
+    setPendingPromptText(null);
+    setWorkspacePendingPrompt(null);
   }, []);
 
+  const openAuth = useCallback(
+    (
+      mode: AuthMode,
+      nextView: PrivateView | null = null,
+      source: AuthEntrySource | null = null,
+      promptText?: string,
+    ) => {
+      const effectiveSource = source ?? authSource;
+      if (promptText !== undefined) {
+        if (promptText.trim()) {
+          savePendingAiIntent(promptText, effectiveSource);
+          setPendingPromptText(promptText.trim());
+        } else {
+          clearPendingAiIntent();
+          setPendingPromptText(null);
+        }
+      } else if (source === "nav_auth" || source === "guest_prompt") {
+        // 普通菜单或非带题入口进入登录/注册，不继承旧流程残留的待问草稿。
+        clearPendingAiIntent();
+        setPendingPromptText(null);
+      }
+      setAuthSource(effectiveSource);
+      setAuthMode(mode);
+      setDrawerOpen(false);
+      const nextUrl = buildAuthPath(mode, effectiveSource);
+      const effectiveTarget = nextView ?? readAuthTarget();
+      window.history.pushState(
+        effectiveTarget ? { hhuAuthTarget: effectiveTarget } : null,
+        "",
+        nextUrl,
+      );
+      recordAuthEntryVisit(mode, effectiveSource);
+    },
+    [authSource],
+  );
+
+  const handleCoverEnterAuth = useCallback(
+    (mode: AuthMode, source: AuthEntrySource, promptText?: string) => {
+      if (promptText !== undefined && promptText.trim()) {
+        savePendingAiIntent(promptText, source);
+        setPendingPromptText(promptText.trim());
+      } else {
+        // 封面无题入口进入登录/注册时清理历史残留草稿，避免带入已放弃的问题。
+        clearPendingAiIntent();
+        setPendingPromptText(null);
+      }
+      setAuthSource(source);
+      setAuthMode(mode);
+      const nextUrl = buildAuthPath(mode, source);
+      window.history.pushState({ hhuAuthTarget: "conversations" }, "", nextUrl);
+      recordAuthEntryVisit(mode, source);
+    },
+    [],
+  );
+
+  const startAiReview = useCallback(
+    (promptText: string, source: AuthEntrySource) => {
+      const trimmed = promptText.trim();
+      setGuestTarget(null);
+      if (user) {
+        if (trimmed) {
+          pendingSeqRef.current += 1;
+          setWorkspacePendingPrompt({ text: trimmed, seq: pendingSeqRef.current });
+        }
+        setView("conversations");
+        return;
+      }
+      openAuth(
+        emailAuth ? "register" : "login",
+        "conversations",
+        source,
+        trimmed,
+      );
+    },
+    [emailAuth, openAuth, user],
+  );
+
+  const openMaterialUpload = useCallback(
+    (courseName = "", source: AuthEntrySource = "papers_empty_material") => {
+      setGuestTarget(null);
+      if (user) {
+        materialUploadSeqRef.current += 1;
+        setMaterialUploadHint({
+          course: courseName.trim(),
+          seq: materialUploadSeqRef.current,
+        });
+        setView("conversations");
+        return;
+      }
+      openAuth(
+        emailAuth ? "register" : "login",
+        "conversations",
+        source,
+        "",
+      );
+    },
+    [emailAuth, openAuth, user],
+  );
+
   const continueAsGuest = () => {
+    clearPendingPrompt();
     try {
       sessionStorage.setItem(GUEST_ENTRY_KEY, "yes");
     } catch {
@@ -197,21 +333,31 @@ function AppShell() {
     setGuestEntry(true);
     setGuestTarget(null);
     setAuthMode(null);
+    setAuthSource(null);
     setView("papers");
     window.history.replaceState(null, "", "/");
   };
 
   useEffect(() => {
-    const onPop = () => setAuthMode(pathAuthMode());
+    const onPop = () => {
+      const nextMode = pathAuthMode();
+      setAuthMode(nextMode);
+      setAuthSource(readAuthSourceFromLocation());
+      if (nextMode === null) {
+        // 浏览器返回离开登录/注册流程时清理待问草稿，避免下次从普通入口登录时残留旧问题。
+        clearPendingPrompt();
+      }
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [clearPendingPrompt]);
 
   useEffect(() => {
     if (phase === "authenticated" && authMode) {
       // 账号切换会重挂 AppShell。新工作区先从登录历史读取目标，再清理 URL。
       window.history.replaceState(null, "", "/");
       setAuthMode(null);
+      setAuthSource(null);
     }
   }, [authMode, phase]);
 
@@ -305,6 +451,8 @@ function AppShell() {
     phase: "loading",
   });
   const [catalogCourses, setCatalogCourses] = useState<[string, number][]>([]);
+  const [questionBankCourses, setQuestionBankCourses] = useState<Record<string, number>>({});
+  const questionBankFetchedRef = useRef(false);
   const [downloads, setDownloads] = useState<DownloadStates>({});
   const downloadTimersRef = useRef<Record<string, number>>({});
   const downloadInFlightRef = useRef<Set<string>>(new Set());
@@ -318,25 +466,19 @@ function AppShell() {
     setCounts((current) => current[key] === count ? current : { ...current, [key]: count });
   }, []);
   const reportConversations = useCallback((count: number) => setNavCount("conversations", count), [setNavCount]);
-  const reportMemory = useCallback((count: number) => setNavCount("memory", count), [setNavCount]);
   const reportMistakes = useCallback((count: number) => setNavCount("mistakes", count), [setNavCount]);
   const refreshLearningCounts = useCallback(() => setLearningRevision((value) => value + 1), []);
 
   useEffect(() => {
     if (!user) return;
     const controller = new AbortController();
-    fetchMemoryCourses(controller.signal)
-      .then((payload) => {
-        if (!controller.signal.aborted) reportMemory(payload.items.reduce((total, item) => total + item.evidence, 0) + payload.pending);
-      })
-      .catch(() => {});
     listMistakeRecords({ limit: 1, offset: 0 }, controller.signal)
       .then((payload) => {
         if (!controller.signal.aborted) reportMistakes(payload.total);
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [user, learningRevision, reportMemory, reportMistakes]);
+  }, [user, learningRevision, reportMistakes]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -438,26 +580,38 @@ function AppShell() {
   );
 
   const handleDownload = useCallback(
-    async (paper: PaperItem) => {
-      // 同一份文件正在请求时忽略重复点击；不靠按钮禁用兜底。
-      if (downloadInFlightRef.current.has(paper.id)) {
+    async (paper: PaperItem, cardKey?: string) => {
+      const stateKey = cardKey ?? paper.id;
+      if (inAppBrowser) {
+        // 微信/QQ 内置浏览器在同步用户手势内打开真实同源链接，彻底避开静默失败的 Blob 下载。
+        window.clearTimeout(downloadTimersRef.current[stateKey]);
+        openPaperInApp(paper);
+        setDownloadState(stateKey, {
+          phase: "in_app_opened",
+          inAppBrowser,
+        });
         return;
       }
-      downloadInFlightRef.current.add(paper.id);
-      window.clearTimeout(downloadTimersRef.current[paper.id]);
-      setDownloadState(paper.id, { phase: "downloading" });
+
+      // 同一份文件正在请求时忽略重复点击；不靠按钮禁用兜底。
+      if (downloadInFlightRef.current.has(stateKey)) {
+        return;
+      }
+      downloadInFlightRef.current.add(stateKey);
+      window.clearTimeout(downloadTimersRef.current[stateKey]);
+      setDownloadState(stateKey, { phase: "downloading" });
 
       try {
         await downloadPaper(paper);
-        setDownloadState(paper.id, {
+        setDownloadState(stateKey, {
           phase: "triggered",
           message: "已开始下载，请在浏览器下载栏确认是否保存成功。",
         });
-        downloadTimersRef.current[paper.id] = window.setTimeout(() => {
-          setDownloadState(paper.id, null);
-        }, 10_000);
+        downloadTimersRef.current[stateKey] = window.setTimeout(() => {
+          setDownloadState(stateKey, null);
+        }, 12_000);
       } catch (error: unknown) {
-        setDownloadState(paper.id, {
+        setDownloadState(stateKey, {
           phase: "error",
           message:
             error instanceof PapersApiError
@@ -465,10 +619,46 @@ function AppShell() {
               : "下载时发生未知错误，请重试。",
         });
       } finally {
-        downloadInFlightRef.current.delete(paper.id);
+        downloadInFlightRef.current.delete(stateKey);
       }
     },
-    [setDownloadState],
+    [inAppBrowser, setDownloadState],
+  );
+
+  const handleCheckDownload = useCallback(
+    async (paper: PaperItem, cardKey?: string) => {
+      const stateKey = cardKey ?? paper.id;
+      if (downloadInFlightRef.current.has(stateKey)) {
+        return;
+      }
+      downloadInFlightRef.current.add(stateKey);
+      setDownloadState(stateKey, {
+        phase: "checking",
+        inAppBrowser: inAppBrowser ?? undefined,
+      });
+      try {
+        const probeResult = await probePaperDownload(paper);
+        // 探活是异步请求，不在此处异步打开新页（避免丢掉 WebKit 点击权限），
+        // 改为在卡片内明确区分“已校验文件头”与“仅确认服务响应”，由用户下一次同步点击打开或复制直链。
+        setDownloadState(stateKey, {
+          phase: "in_app_opened",
+          inAppBrowser: inAppBrowser ?? undefined,
+          checkedOk: probeResult === "verified",
+          probeResult,
+        });
+      } catch (error: unknown) {
+        setDownloadState(stateKey, {
+          phase: "error",
+          message:
+            error instanceof PapersApiError
+              ? error.message
+              : "检查原卷时发生未知错误，请稍后重试。",
+        });
+      } finally {
+        downloadInFlightRef.current.delete(stateKey);
+      }
+    },
+    [inAppBrowser, setDownloadState],
   );
 
   useEffect(
@@ -496,6 +686,25 @@ function AppShell() {
 
   const theme = swiss ? "swiss" : "archival";
   const firstVisit = !user && phase === "anonymous" && !guestEntry && authMode === null;
+  const viewingArchive =
+    phase !== "checking" && view === "papers" && !(!user && (authMode || firstVisit));
+
+  useEffect(() => {
+    if (!viewingArchive || questionBankFetchedRef.current) {
+      return;
+    }
+    const controller = new AbortController();
+    fetchQuestionBankCourses(controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || res === null) return;
+        setQuestionBankCourses(res.courses);
+        if (!res.degraded) {
+          questionBankFetchedRef.current = true;
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [viewingArchive]);
 
   if (phase === "checking" && !user) {
     return (
@@ -507,17 +716,35 @@ function AppShell() {
 
   if (!user && (authMode || firstVisit)) {
     const target = authMode ? readAuthTarget() : null;
+    const targetHint =
+      authSource === "papers_empty_material"
+        ? "materials"
+        : target === "conversations" &&
+            (authSource === "papers_banner" ||
+              authSource === "cover_cta" ||
+              authSource === "papers_empty" ||
+              authSource === "guest_prompt")
+          ? "conversations"
+          : null;
     return (
       <main className="entry-screen" data-theme={theme}>
         <AuthPage
           mode={authMode ?? "login"}
           startWithCover={firstVisit}
           reason={target ? PRIVATE_VIEW_PROMPTS[target] : undefined}
+          targetHint={targetHint}
+          pendingPrompt={pendingPromptText}
+          onClearPendingPrompt={clearPendingPrompt}
+          onEnterAuth={handleCoverEnterAuth}
           onGuest={continueAsGuest}
           footer={<SiteFooterLinks />}
           onSwitch={(mode) => {
             setAuthMode(mode);
-            window.history.replaceState(window.history.state, "", `/${mode}`);
+            window.history.replaceState(
+              window.history.state,
+              "",
+              buildAuthPath(mode, authSource),
+            );
           }}
         />
       </main>
@@ -562,11 +789,11 @@ function AppShell() {
         {user && <div ref={setCreateHost} />}
         {!user && (
           <button type="button" className="rail-create" aria-describedby="guest-access-note" onClick={() => handleNav("conversations")}>
-            <span aria-hidden="true">＋ </span>新建学习会话
-            <span className="guest-required" aria-hidden="true">需登录</span>
+            <span aria-hidden="true">＋ </span>开启 AI 复习
+            <span className="guest-free-badge" aria-hidden="true">免费体验</span>
           </button>
         )}
-        {!user && <span id="guest-access-note" className="sr-only">此功能需要登录</span>}
+        {!user && <span id="guest-access-note" className="sr-only">此功能需要登录或免费注册</span>}
         <nav className="rail-nav" aria-label="主导航">
           {VIEWS.map(({ key, label }) => (
             <button
@@ -578,7 +805,8 @@ function AppShell() {
             >
               <NavIcon name={key} />
               <span>{label}</span>
-              {!user && key !== "papers" && <span className="guest-required" aria-hidden="true">需登录</span>}
+              {!user && key === "conversations" && <span className="guest-free-badge" aria-hidden="true">免费体验</span>}
+              {!user && key !== "papers" && key !== "conversations" && <span className="guest-required" aria-hidden="true">需登录</span>}
               {counts[key] !== undefined && <span className="rail-count" aria-hidden="true">{counts[key]}</span>}
             </button>
           ))}
@@ -632,8 +860,8 @@ function AppShell() {
             </span>
           </button>
           <UserMenu
-            onLogin={() => openAuth("login")}
-            onRegister={() => openAuth("register")}
+            onLogin={() => openAuth("login", null, "nav_auth")}
+            onRegister={() => openAuth("register", null, "nav_auth")}
           />
           <SiteFooterLinks />
         </div>
@@ -643,8 +871,11 @@ function AppShell() {
         {user && (
           <div className={currentView === "conversations" && phase !== "error" ? "h-full" : "hidden"} hidden={currentView !== "conversations" || phase === "error"}>
             <ConversationWorkspace
+              active={currentView === "conversations" && phase !== "error"}
               downloads={downloads}
+              inAppBrowser={inAppBrowser}
               onDownload={handleDownload}
+              onCheckDownload={handleCheckDownload}
               onOpenRecord={openRecord}
               openConversationId={openConversationId}
               onConversationOpened={consumeConversationRequest}
@@ -655,6 +886,10 @@ function AppShell() {
               onLearningChanged={refreshLearningCounts}
               prefillDraft={prefillDraft}
               onPrefillConsumed={() => setPrefillDraft(null)}
+              pendingPrompt={workspacePendingPrompt}
+              onPendingPromptConsumed={clearPendingPrompt}
+              materialUploadHint={materialUploadHint}
+              onMaterialUploadHintConsumed={() => setMaterialUploadHint(null)}
               usageRefreshKey={usageRefreshKey}
               onOpenModelSettings={() => {
                 closeDrawer();
@@ -674,30 +909,6 @@ function AppShell() {
           </div>
         ) : (
           <>
-            {view === "materials" && user && (
-              <div className="stage-scroll">
-                <MaterialWorkspace
-                  onStartStudy={(conversationId, prompt, target: MaterialStudyTarget) => {
-                    setPrefillDraft({
-                      conversationId,
-                      text: prompt,
-                      materialGuideId: target.guideId,
-                      materialItemId: target.itemId,
-                      materialArtifactId: target.artifactId,
-                      materialQuestionId: target.questionId,
-                      materialKcId: target.kcId,
-                      materialStudyMode: target.mode,
-                    });
-                    openConversationFromMemory(conversationId);
-                  }}
-                />
-              </div>
-            )}
-            {view === "memory" && user && (
-              <div className="stage-scroll">
-                <LearningMemory onOpenConversation={openConversationFromMemory} onCountChange={reportMemory} />
-              </div>
-            )}
             {view === "mistakes" && user && (
               <div className="stage-scroll">
                 <MistakeBook
@@ -713,7 +924,38 @@ function AppShell() {
                 <AdminDiagnostics />
               </div>
             )}
-            {view === "papers" && (
+            {view === "papers" && (() => {
+              const trimmedCourse = submitted.course.trim();
+              const isArchiveEmpty = papersState.phase === "ready" && papersState.total === 0;
+              const hasExamSuffixInCourse = /(期中|期末)/.test(trimmedCourse);
+              const isUnlistedCourseEmpty =
+                isArchiveEmpty &&
+                Boolean(trimmedCourse) &&
+                submitted.examType === "all" &&
+                !hasExamSuffixInCourse;
+              const showGeneralAiBanner = !guestTarget && !isArchiveEmpty;
+              const siteUrl = typeof window !== "undefined" ? window.location.href : "";
+              const resetAllFilters = () => {
+                setCourseInput("");
+                setExamTypeInput("all");
+                setVisiblePaperCount(PAPERS_PAGE_SIZE);
+                setSubmitted((current) => ({ course: "", examType: "all", seq: current.seq + 1 }));
+              };
+              const resetExamTypeFilter = () => {
+                const nextCourse = hasExamSuffixInCourse
+                  ? trimmedCourse.replace(/(期中|期末)/g, "").trim()
+                  : trimmedCourse;
+                setCourseInput(nextCourse);
+                setExamTypeInput("all");
+                setVisiblePaperCount(PAPERS_PAGE_SIZE);
+                setSubmitted((current) => ({
+                  course: nextCourse,
+                  examType: "all",
+                  seq: current.seq + 1,
+                }));
+              };
+
+              return (
               <div className="stage-scroll" ref={papersScrollRef}>
                 <div className="page-frame archive-page">
                   <header className="page-heading">
@@ -721,6 +963,50 @@ function AppShell() {
                     <h1 ref={paperTitleRef} tabIndex={-1}>河海大学历年试卷馆藏目录</h1>
                     <p>按课程和考试类型检索，下载馆藏原卷 PDF。</p>
                   </header>
+
+                  {inAppBrowser && !inAppNoticeDismissed && (
+                    <section className="inapp-notice" aria-label="内置浏览器下载提示">
+                      <div className="inapp-notice-body">
+                        <p>
+                          当前在{inAppBrowser === "wechat" ? "微信" : "QQ"}内打开，内置浏览器常拦截 PDF 下载。建议点右上角「⋯」选择「在浏览器中打开」。
+                        </p>
+                        {siteCopyState === "fallback" && (
+                          <div className="paper-copy-fallback">
+                            <p>当前环境不支持一键复制，请长按全选下方网址到系统浏览器打开：</p>
+                            <input
+                              type="text"
+                              readOnly
+                              value={siteUrl}
+                              aria-label="网站链接"
+                              className="field-control paper-copy-input"
+                              onFocus={(event) => event.currentTarget.select()}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      <div className="inapp-notice-actions">
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          onClick={() => {
+                            void copyTextToClipboard(siteUrl).then((ok) => {
+                              setSiteCopyState(ok ? "copied" : "fallback");
+                            });
+                          }}
+                        >
+                          {siteCopyState === "copied" ? "已复制网站链接" : "复制网站链接"}
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label="关闭内置浏览器提示"
+                          onClick={() => setInAppNoticeDismissed(true)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </section>
+                  )}
 
                   {!user && guestTarget && (
                     <section
@@ -734,7 +1020,32 @@ function AppShell() {
                         <p>你仍可用访客身份查找和下载试卷。</p>
                       </div>
                       <div className="guest-prompt-actions">
-                        <button type="button" className="primary-button" onClick={() => openAuth("login", guestTarget)}>登录后继续</button>
+                        {emailAuth ? (
+                          <>
+                            <button
+                              type="button"
+                              className="primary-button"
+                              onClick={() => openAuth("register", guestTarget, "guest_prompt")}
+                            >
+                              免费注册
+                            </button>
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              onClick={() => openAuth("login", guestTarget, "guest_prompt")}
+                            >
+                              登录后继续
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="primary-button"
+                            onClick={() => openAuth("login", guestTarget, "guest_prompt")}
+                          >
+                            登录后继续
+                          </button>
+                        )}
                         <button type="button" className="quiet-button" onClick={() => {
                           setGuestTarget(null);
                           paperTitleRef.current?.focus();
@@ -742,6 +1053,64 @@ function AppShell() {
                       </div>
                     </section>
                   )}
+
+                  {showGeneralAiBanner && (() => {
+                    const matchedCourses =
+                      papersState.phase === "ready"
+                        ? Array.from(new Set(papersState.items.map((item) => item.course)))
+                        : [];
+                    const matchedSingleCourse =
+                      Boolean(trimmedCourse) && matchedCourses.length === 1
+                        ? matchedCourses[0]
+                        : null;
+                    const matchedBankCount = matchedSingleCourse
+                      ? (questionBankCourses[matchedSingleCourse] ?? 0)
+                      : 0;
+                    const totalBankQuestions = Object.values(questionBankCourses).reduce(
+                      (sum, count) => sum + count,
+                      0,
+                    );
+                    const hasCourseBank = Boolean(matchedSingleCourse && matchedBankCount > 0);
+                    return (
+                      <section className="archive-ai-banner" aria-label="AI 复习入口">
+                        <p>
+                          {hasCourseBank
+                            ? `「${matchedSingleCourse}」已收录 ${matchedBankCount} 道历年真题，${user ? "" : "免费邮箱注册后"}可按考点刷真题、逐题自测、看分步讲解并存错题。`
+                            : trimmedCourse
+                              ? `正在看「${trimmedCourse}」？${user ? "" : "免费邮箱注册后"}可用 AI 分步讲题、出练习或上传课件 PDF 生成笔记与测试题。`
+                              : totalBankQuestions > 0
+                                ? `下载试卷后有题不会？${user ? "" : "免费邮箱注册后"}可用 AI 拍照讲题、刷 ${totalBankQuestions} 道历年真题或上传课件 PDF 生成笔记与测试题。`
+                                : `下载试卷后有题不会？${user ? "" : "免费邮箱注册后"}可用 AI 拍照讲题、刷真题或上传课件 PDF 生成笔记与测试题。`}
+                        </p>
+                        <button
+                          type="button"
+                          className="primary-button"
+                          onClick={() =>
+                            startAiReview(
+                              hasCourseBank
+                                ? `找一道${matchedSingleCourse}历年真题，先让我自己做`
+                                : trimmedCourse
+                                  ? `我要复习${trimmedCourse}`
+                                  : "",
+                              "papers_banner",
+                            )
+                          }
+                        >
+                          {hasCourseBank
+                            ? user
+                              ? `去刷「${matchedSingleCourse}」真题`
+                              : emailAuth
+                                ? `免费注册，去刷「${matchedSingleCourse}」真题`
+                                : `登录后刷「${matchedSingleCourse}」真题`
+                            : user
+                              ? "去 AI 复习"
+                              : emailAuth
+                                ? "免费注册体验 AI"
+                                : "登录后体验 AI"}
+                        </button>
+                      </section>
+                    );
+                  })()}
 
                   <section aria-labelledby="manual-heading">
                     <h2 id="manual-heading" className="sr-only">已登记的试卷</h2>
@@ -773,10 +1142,88 @@ function AppShell() {
                           <button type="button" className="quiet-button" onClick={retryQuery}>重试</button>
                         </div>
                       )}
-                      {papersState.phase === "ready" && papersState.total === 0 && (
-                        <div className="page-message">
-                          <p className="font-semibold">没有符合条件的试卷</p>
-                          <p>可以换一个课程关键词，或把考试类型改回“全部类型”。</p>
+                      {isUnlistedCourseEmpty && (
+                        <div className="archive-empty-card">
+                          <p className="archive-empty-title">暂未收录「{trimmedCourse}」的馆藏原卷</p>
+                          <p className="archive-empty-desc">
+                            当前收录 13 门公共基础课真题。没有真题的科目，可以把老师发的 PPT 导出为 PDF（或直接上传讲义 PDF）到 AI 复习会话里，上传后点击「生成章节笔记」或「生成章节测试」，即可生成复习笔记、知识图谱和模拟测试题。
+                          </p>
+                          <div className="archive-empty-actions">
+                            <button
+                              type="button"
+                              className="primary-button"
+                              onClick={() => openMaterialUpload(trimmedCourse, "papers_empty_material")}
+                            >
+                              {user
+                                ? "上传课件（PPT 转 PDF）生成笔记与测试题"
+                                : emailAuth
+                                  ? "免费注册 / 登录，上传课件生成笔记与测试题"
+                                  : "登录后上传课件生成笔记与测试题"}
+                            </button>
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              onClick={() =>
+                                startAiReview(
+                                  `我要复习${trimmedCourse}，目前没有历年原卷，请帮我梳理考前重点和复习路线`,
+                                  "papers_empty",
+                                )
+                              }
+                            >
+                              {user
+                                ? `先让 AI 梳理「${trimmedCourse}」重点`
+                                : emailAuth
+                                  ? `免费注册，让 AI 梳理「${trimmedCourse}」重点`
+                                  : `登录后让 AI 梳理「${trimmedCourse}」重点`}
+                            </button>
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              onClick={resetAllFilters}
+                            >
+                              查看全部馆藏课程
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {isArchiveEmpty && !isUnlistedCourseEmpty && (
+                        <div className="archive-empty-card">
+                          <p className="archive-empty-title">当前筛选条件下没有匹配试卷</p>
+                          <p className="archive-empty-desc">
+                            可以切回“全部类型”或换一个课程关键词查看馆藏原卷。
+                          </p>
+                          <div className="archive-empty-actions">
+                            {(submitted.examType !== "all" || hasExamSuffixInCourse) && (
+                              <button
+                                type="button"
+                                className="primary-button"
+                                onClick={resetExamTypeFilter}
+                              >
+                                查看全部类型
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={submitted.examType !== "all" || hasExamSuffixInCourse ? "quiet-button" : "primary-button"}
+                              onClick={() =>
+                                startAiReview(
+                                  trimmedCourse ? `我要复习${trimmedCourse}` : "",
+                                  "papers_empty",
+                                )
+                              }
+                            >
+                              {user ? "去 AI 复习" : emailAuth ? "免费注册体验 AI" : "登录后体验 AI"}
+                            </button>
+                            {trimmedCourse && (
+                              <button
+                                type="button"
+                                className="quiet-button"
+                                onClick={resetAllFilters}
+                              >
+                                清空筛选
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
                       {papersState.phase === "ready" && papersState.total > 0 && (
@@ -789,9 +1236,42 @@ function AppShell() {
                             <span>学年</span><span>试卷题名 / 课程</span><span>考试类型</span><span>考试日期</span><span>获取试卷</span>
                           </div>
                           <ul className="paper-index">
-                            {papersState.items.slice(0, visiblePaperCount).map((paper) => (
-                              <PaperCard key={paper.id} paper={paper} download={downloads[paper.id]} onDownload={handleDownload} />
-                            ))}
+                            {papersState.items.slice(0, visiblePaperCount).map((paper) => {
+                              const cardKey = `archive:${paper.id}`;
+                              const hasPaperBank = (questionBankCourses[paper.course] ?? 0) > 0;
+                              return (
+                                <PaperCard
+                                  key={paper.id}
+                                  paper={paper}
+                                  cardKey={cardKey}
+                                  download={downloads[cardKey] ?? downloads[paper.id]}
+                                  inAppBrowser={inAppBrowser}
+                                  onDownload={handleDownload}
+                                  onCheckDownload={handleCheckDownload}
+                                  onAskAi={(item) =>
+                                    startAiReview(
+                                      hasPaperBank
+                                        ? `${inAppBrowser ? "正在看" : "刚下载了"}《${item.title}》，给我找一道${item.course}历年真题先让我自己做`
+                                        : `我要复习${item.course}，${inAppBrowser ? "正在看" : "刚下载了"}《${item.title}》`,
+                                      "paper_download",
+                                    )
+                                  }
+                                  askAiLabel={
+                                    hasPaperBank
+                                      ? user
+                                        ? "去刷这门课真题"
+                                        : emailAuth
+                                          ? "免费注册，去刷这门课真题"
+                                          : "登录后刷这门课真题"
+                                      : user
+                                        ? "去 AI 复习这门课"
+                                        : emailAuth
+                                          ? "免费注册，用 AI 复习这门课"
+                                          : "登录后用 AI 复习这门课"
+                                  }
+                                />
+                              );
+                            })}
                           </ul>
                           {(papersState.items.length > visiblePaperCount || visiblePaperCount > PAPERS_PAGE_SIZE) && (
                             <div className="archive-load-more">
@@ -824,7 +1304,8 @@ function AppShell() {
                   </section>
                 </div>
               </div>
-            )}
+              );
+            })()}
           </>
         )}
       </main>
@@ -843,10 +1324,9 @@ function AppShell() {
         ))}
         <button
           type="button"
-          aria-current={currentView === "materials" ? "page" : undefined}
           aria-expanded={user ? drawerOpen : undefined}
           aria-controls={user ? "workspace-rail" : undefined}
-          onClick={(event) => user ? showDrawer(event.currentTarget) : openAuth("login")}
+          onClick={(event) => user ? showDrawer(event.currentTarget) : openAuth("login", null, "nav_auth")}
         >
           <NavIcon name="account" /><span>我的</span>
         </button>

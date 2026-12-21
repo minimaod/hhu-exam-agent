@@ -81,6 +81,7 @@ class AuthOptions(BaseModel):
     email_auth_enabled: bool
     turnstile_site_key: str | None = None
     turnstile_region: str | None = None
+    standard_daily_limit: int | None = None
 
 
 class SendEmailCodeRequest(BaseModel):
@@ -253,12 +254,22 @@ def me(
 
 
 @router.get("/auth/options", response_model=AuthOptions, summary="公开登录与注册选项")
-def auth_options(service: Annotated[AuthService, Depends(get_auth_service)]) -> AuthOptions:
+def auth_options(
+    request: Request,
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> AuthOptions:
     site_key = service.email_site_key
+    usage_config = getattr(request.app.state, "usage_config", None)
+    standard_daily_limit = (
+        usage_config.standard_model_requests
+        if usage_config is not None and getattr(usage_config, "error", None) is None
+        else None
+    )
     return AuthOptions(
         email_auth_enabled=site_key is not None,
         turnstile_site_key=site_key,
         turnstile_region=service.email_region if site_key is not None else None,
+        standard_daily_limit=standard_daily_limit,
     )
 
 

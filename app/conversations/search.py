@@ -15,7 +15,7 @@ from app.conversations.turn_types import (
     ExecuteTurn,
     _DynamicContext,
 )
-from app.papers.courses import normalize_course
+from app.papers.courses import normalize_course, parse_paper_query
 from app.papers.locator import (
     PaperLocation,
     RANK_AMBIGUOUS,
@@ -553,9 +553,19 @@ class SearchMixin:
     ) -> ActionOutcome:
         name = "query_papers"
         params = dict(action.parameters)
-        course = normalize_course(str(params.get("course") or "")) if params.get("course") else None
-        if course is None and ctx.confirmed_course:
-            course = normalize_course(ctx.confirmed_course)
+        all_exam_types = bool(params.get("all_exam_types"))
+        raw_exam_type = None if all_exam_types else params.get("exam_type")
+        raw_course = str(params.get("course") or "").strip() if params.get("course") else None
+        if raw_course:
+            parsed_course, exam_type = parse_paper_query(
+                raw_course,
+                raw_exam_type,
+                infer_exam_type=not all_exam_types,
+            )
+            course = normalize_course(parsed_course)
+        else:
+            exam_type = raw_exam_type
+            course = normalize_course(ctx.confirmed_course) if ctx.confirmed_course else None
         if not course:
             return ActionOutcome(
                 name,
@@ -567,11 +577,18 @@ class SearchMixin:
         if self._papers is None:
             return ActionOutcome(name, "failed", "试卷目录暂时不可用，请稍后重试。", error_code="CATALOG_UNAVAILABLE", retryable=True)
 
-        all_exam_types = bool(params.get("all_exam_types"))
-        exam_type = None if all_exam_types else params.get("exam_type")
         emit("retrieving", "正在检索试卷资料")
         try:
-            papers = self._papers.list_papers(course=course, exam_type=exam_type)
+            # 课程与考试类型已在上方统一解析一次，这里禁用二次推断，确保目录与定位状态一致。
+            try:
+                papers = self._papers.list_papers(
+                    course=course,
+                    exam_type=exam_type,
+                    infer_exam_type=False,
+                )
+            except TypeError:
+                # 兼容测试替身未声明 infer_exam_type 关键字参数的情况。
+                papers = self._papers.list_papers(course=course, exam_type=exam_type)
         except Exception as exc:
             logger.warning("查卷执行失败：%s", exc)
             return ActionOutcome(name, "failed", "试卷检索失败，请稍后重试。", error_code="QUERY_FAILED", retryable=True)

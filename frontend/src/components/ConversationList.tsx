@@ -31,14 +31,14 @@ export default function ConversationList({
   const createButton = (
     <button type="button" onClick={onCreate} disabled={creating} className={createTarget ? "rail-create" : "primary-button"}>
       {createTarget && <span aria-hidden="true">＋ </span>}
-      {creating ? "创建中…" : createTarget ? "新建学习会话" : "新建会话"}
+      {creating ? "创建中…" : createTarget ? "新建 AI 复习" : "新建对话"}
     </button>
   );
 
   return (
     <section className="history-list">
       {createTarget ? createPortal(createButton, createTarget) : createButton}
-      <h2 className="rail-section-title">最近学习会话</h2>
+      <h2 className="rail-section-title">最近 AI 复习</h2>
 
       {loading && (
         <p className="mt-3 text-xs text-slate-500">正在读取会话…</p>

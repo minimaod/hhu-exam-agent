@@ -24,6 +24,7 @@ from tests.f012_support import (
 PUBLIC_ROUTES = {
     ("GET", "/api/health"),
     ("GET", "/api/papers"),
+    ("GET", "/api/papers/question-bank"),
     ("GET", "/api/papers/{paper_id}/download"),
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/login"),

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { PaperItem } from "../lib/papersApi";
+import type { InAppBrowserKind, PaperItem } from "../lib/papersApi";
 import { looksLikeExam, materialPreviewUrl, type ArtifactInputMode, type ArtifactOutputSource, type ArtifactSummary, type OutputKind } from "../lib/materialsApi";
 import type {
   AttachmentInput,
@@ -43,7 +43,9 @@ type ConversationTurnProps = {
   onCancelPendingAction?: (actionId: string) => Promise<void> | void;
   unsavedDraft?: boolean;
   downloads?: DownloadStates;
-  onDownload: (paper: PaperItem) => void;
+  inAppBrowser?: InAppBrowserKind;
+  onDownload: (paper: PaperItem, cardKey?: string) => void;
+  onCheckDownload?: (paper: PaperItem, cardKey?: string) => void;
   onRetry: (turn: StoredTurn) => void;
   /** 只重做正文：业务操作已经成功，不能重跑。 */
   onRegenerateReply?: (turn: StoredTurn) => void;
@@ -222,7 +224,9 @@ export default function ConversationTurn({
   onCancelPendingAction,
   unsavedDraft = false,
   downloads,
+  inAppBrowser = null,
   onDownload,
+  onCheckDownload,
   onRetry,
   onRegenerateReply,
   regeneratingReply = false,
@@ -344,8 +348,22 @@ export default function ConversationTurn({
     hasExerciseCard;
   const compositeRows = compositeItems
     .filter((item) => {
+      // 内部防重拦截（skipped）属于调度器细节，不向学生展示。
+      if (item.details?.skipped === true) {
+        return false;
+      }
       if (assistantText && item.details?.rejected &&
           (item.details.tool === "generate_material_artifact" || item.details.tool === "solve_uploaded_exam")) {
+        return false;
+      }
+      // 已有自然语言正文时，不再把底层技术解析失败（如 MODEL_RESPONSE_INVALID）原样挂成开发报错条。
+      if (
+        assistantText &&
+        item.status === "failed" &&
+        item.action !== "generate_material_artifact" &&
+        item.action !== "solve_uploaded_exam" &&
+        item.details?.error_code === "MODEL_RESPONSE_INVALID"
+      ) {
         return false;
       }
       return (
@@ -356,12 +374,17 @@ export default function ConversationTurn({
       );
     })
     .map((item) => {
-      const message = item.action === "generate_material_artifact" ? trimOldArtifactHint(item.message) : item.message;
-      const showMessage = Boolean(message) && !isCoveredText(message, shownTexts);
+      const rawMessage =
+        item.action === "generate_material_artifact"
+          ? trimOldArtifactHint(item.message)
+          : item.status === "failed" && item.details?.error_code === "MODEL_RESPONSE_INVALID"
+            ? "本轮部分内容生成失败，可点击右上角重试或换一种问法。"
+            : item.message;
+      const showMessage = Boolean(rawMessage) && !isCoveredText(rawMessage, shownTexts);
       if (showMessage) {
-        shownTexts.push(message);
+        shownTexts.push(rawMessage);
       }
-      return { item, message, showMessage };
+      return { item, message: rawMessage, showMessage };
     });
 
   const isQuestionRelatedTurn =
@@ -743,8 +766,11 @@ export default function ConversationTurn({
             <QueryResult
               result={turn.result}
               downloads={downloads}
+              cardKeyPrefix={turn.request_id}
+              inAppBrowser={inAppBrowser}
               showMessage={showResultMessage}
               onDownload={onDownload}
+              onCheckDownload={onCheckDownload}
             />
           )}
 

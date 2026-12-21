@@ -267,11 +267,19 @@ export function memoryValidityLabel(validity: string | null | undefined): string
   return VALIDITY_LABELS[validity ?? ""] ?? "待核对";
 }
 
-export type DownloadPhase = "downloading" | "triggered" | "error";
+export type DownloadPhase =
+  | "downloading"
+  | "triggered"
+  | "in_app_opened"
+  | "checking"
+  | "error";
 
 export type DownloadState = {
   phase: DownloadPhase;
   message?: string;
+  inAppBrowser?: "wechat" | "qq";
+  checkedOk?: boolean;
+  probeResult?: "verified" | "unverified";
 };
 
 export type DownloadStates = Record<string, DownloadState>;
