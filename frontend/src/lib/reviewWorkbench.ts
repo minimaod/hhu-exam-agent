@@ -54,11 +54,17 @@ export function reviewProgressKey(accountKey: string, artifactId: string) {
 }
 
 export function readCollapsedDirectory(accountKey: string) {
+  if (typeof window !== "undefined" && window.innerWidth <= 720) {
+    return true;
+  }
   return storage(accountKey + ".review-directory") === "collapsed";
 }
 
 export function outputAvailable(artifact: ArtifactDetailView, view: OutputKind) {
   const status = artifact[`${view}_status`];
+  if (view === "quiz" && (artifact.quiz_partial_ready || artifact.questions.length > 0)) {
+    return true;
+  }
   if (status) return status === "ready";
   return view === "notes" ? Boolean(artifact.notes_html)
     : view === "graph" ? Boolean(artifact.graph_tree)

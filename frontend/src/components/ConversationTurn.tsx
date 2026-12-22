@@ -625,6 +625,16 @@ export default function ConversationTurn({
                   return liveArtifact?.[`${output}_status`] ?? det[`${output}_status`];
                 };
                 const failedOutput = isGenMat && visibleOutputs.some((output) => getMaterialStatus(output) === "failed");
+                const staleBackgroundCard =
+                  isGenMat &&
+                  Boolean(det.generating_in_background) &&
+                  liveArtifact !== undefined &&
+                  liveArtifact.quiz_status !== "generating";
+                const resolvedMessage = staleBackgroundCard
+                  ? liveArtifact.quiz_status === "ready"
+                    ? `《${liveArtifact.title}》章节测试已全部生成完成（共 ${liveArtifact.question_count} 题），可在复习工作台查看。`
+                    : `《${liveArtifact.title}》后台补题已停止${liveArtifact.question_count > 0 ? `，已保存 ${liveArtifact.question_count} 题可继续作答` : ""}。`
+                  : message;
                 const effectiveStatus = failedOutput ? "failed" : item.status;
                 if (isGenMat && effectiveStatus === "success" && !previousPartial &&
                     hasResultCard && !hasSplitSources) {
@@ -644,7 +654,7 @@ export default function ConversationTurn({
                     {(showMessage || !isGenMat || effectiveStatus !== "success") && (
                       <div className="flex items-center justify-between gap-2">
                         <span className="break-words">
-                          {showMessage ? message : actionStatusLabel(effectiveStatus)}
+                          {showMessage ? resolvedMessage : actionStatusLabel(effectiveStatus)}
                         </span>
                       </div>
                     )}
@@ -659,7 +669,7 @@ export default function ConversationTurn({
                         >
                           预览原件（{String(det.page_count ?? "")} 页）
                         </a>
-                        {det.sufficient !== false && onGenerateMaterialOutput && (
+                        {onGenerateMaterialOutput && (
                           <>
                             <button
                               type="button"
@@ -667,7 +677,7 @@ export default function ConversationTurn({
                               onClick={() => onGenerateMaterialOutput(String(det.material_id), "notes")}
                               className="quiet-button text-xs"
                             >
-                              章节笔记
+                              生成章节笔记
                             </button>
                             <button
                               type="button"
@@ -675,7 +685,7 @@ export default function ConversationTurn({
                               onClick={() => onGenerateMaterialOutput(String(det.material_id), "quiz")}
                               className="quiet-button text-xs"
                             >
-                              章节测试
+                              生成章节测试
                             </button>
                             <button
                               type="button"
@@ -683,7 +693,7 @@ export default function ConversationTurn({
                               onClick={() => onGenerateMaterialOutput(String(det.material_id), "graph")}
                               className="quiet-button text-xs"
                             >
-                              知识图谱
+                              生成知识图谱
                             </button>
                           </>
                         )}

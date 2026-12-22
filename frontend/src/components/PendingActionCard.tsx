@@ -71,7 +71,11 @@ export default function PendingActionCard({
       : ["notes"],
   );
   const [memoryChanges, setMemoryChanges] = useState<Record<string, string>>({});
-  const [coverageMode, setCoverageMode] = useState("full");
+  const [coverageMode, setCoverageMode] = useState(
+    typeof action.defaults.coverage_mode === "string" && action.defaults.coverage_mode
+      ? action.defaults.coverage_mode
+      : "recognize",
+  );
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -105,7 +109,9 @@ export default function PendingActionCard({
         overrides.start_page = Number(startPage);
         overrides.end_page = Number(endPage);
         overrides.outputs = outputs;
-        if (coverageMode !== "full") overrides.coverage_mode = coverageMode;
+        if (action.editable_fields.includes("coverage_mode")) {
+          overrides.coverage_mode = coverageMode;
+        }
       }
       await onConfirm(action.id, overrides);
     } catch (cause) {
@@ -140,7 +146,7 @@ export default function PendingActionCard({
     >
       <div className="flex items-center justify-between gap-2">
         <h4 className="font-semibold text-slate-900">{action.title}</h4>
-        <span className="rounded-full bg-white px-2.5 py-0.5 text-xs font-medium text-slate-600">
+        <span className="shrink-0 whitespace-nowrap rounded-full bg-white px-2.5 py-0.5 text-xs font-medium text-slate-600">
           {action.status === "pending"
             ? "待确认"
             : action.status === "confirmed"
@@ -237,9 +243,10 @@ export default function PendingActionCard({
                   <span>起始页</span>
                   <input
                     type="number"
+                    inputMode="numeric"
                     min={1}
                     aria-label="起始页"
-                    className="w-20 rounded border border-slate-300 px-2 py-1"
+                    className="min-h-9 w-20 rounded border border-slate-300 px-2 py-1"
                     value={startPage}
                     onChange={(e) => setStartPage(e.target.value)}
                     disabled={disabled}
@@ -249,9 +256,10 @@ export default function PendingActionCard({
                   <span>结束页</span>
                   <input
                     type="number"
+                    inputMode="numeric"
                     min={1}
                     aria-label="结束页"
-                    className="w-20 rounded border border-slate-300 px-2 py-1"
+                    className="min-h-9 w-20 rounded border border-slate-300 px-2 py-1"
                     value={endPage}
                     onChange={(e) => setEndPage(e.target.value)}
                     disabled={disabled}
@@ -259,12 +267,17 @@ export default function PendingActionCard({
                 </label>
               </div>
               {action.editable_fields.includes("coverage_mode") && (
-                <label className="flex items-center gap-2 text-xs">
-                  遇到缺页时
-                  <select value={coverageMode} onChange={(event) => setCoverageMode(event.target.value)} disabled={disabled}>
-                    <option value="full">暂停生成，先通知我</option>
-                    <option value="recognize">识别缺页后生成（会使用模型额度）</option>
-                    <option value="partial">仅用已读页生成</option>
+                <label className="flex flex-wrap items-center gap-2 text-xs">
+                  <span>扫描页处理方式</span>
+                  <select
+                    className="min-h-9 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800"
+                    value={coverageMode}
+                    onChange={(event) => setCoverageMode(event.target.value)}
+                    disabled={disabled}
+                  >
+                    <option value="recognize">自动识别扫描页并生成（推荐）</option>
+                    <option value="partial">跳过扫描页，仅用已有文字生成</option>
+                    <option value="full">先暂停，让我确认扫描页</option>
                   </select>
                 </label>
               )}

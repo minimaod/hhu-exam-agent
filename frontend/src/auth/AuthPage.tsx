@@ -157,7 +157,7 @@ export default function AuthPage({
           <div className="auth-poster-intro">
             <img className="brand-emblem auth-emblem" src={hhuEmblem} alt="河海大学校徽" />
             <p className="brand-subtitle">HOHAI UNIVERSITY · EXAM REVIEW</p>
-            <PosterTitle className="auth-poster-title">河海大学<br className="auth-line-break" />考试复习助手</PosterTitle>
+            <PosterTitle className="auth-poster-title"><span className="whitespace-nowrap">河海大学</span><br className="auth-line-break" /><span className="whitespace-nowrap">考试复习助手</span></PosterTitle>
             <p className="auth-poster-description">
               {emailAuth
                 ? "查阅 162 份历年真题，AI 讲题、刷真题，上传课件 PDF 生成笔记与测试题。"

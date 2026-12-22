@@ -12,6 +12,21 @@ const TYPE_LABELS: Record<QuizQuestionPublicView["q_type"], string> = {
   short: "简答题",
 };
 
+const DIFFICULTY_LABELS: Record<string, string> = {
+  basic: "基础",
+  easy: "基础",
+  medium: "中等",
+  normal: "中等",
+  hard: "进阶",
+  difficult: "进阶",
+  advanced: "进阶",
+};
+
+function formatDifficulty(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  return DIFFICULTY_LABELS[key] ?? raw;
+}
+
 function formatRevealedAnswer(q: QuizQuestionPublicView): string {
   const ans = q.revealed_answer;
   if (ans === null || ans === undefined) return "";
@@ -169,7 +184,7 @@ export default function MaterialQuizView({
                 <span className="epa-quiz-index">第 {questionNumbers?.[q.id] ?? idx + 1} 题</span>
                 <span className="guide-category-badge">{TYPE_LABELS[q.q_type]}</span>
                 <span className="muted-note">{q.points} 分</span>
-                {q.difficulty && <span className="muted-note">· {q.difficulty}</span>}
+                {q.difficulty && <span className="muted-note">· {formatDifficulty(q.difficulty)}</span>}
                 {q.source_pages.length > 0 ? (
                   <button
                     type="button"

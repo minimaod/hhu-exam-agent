@@ -253,6 +253,35 @@ def describe_artifact_input(
     return text
 
 
+class SkeletonPreviewChapter(BaseModel):
+    chapter: str
+    points: list[str] = Field(default_factory=list)
+
+
+def extract_skeleton_preview(skeleton: dict[str, object] | None) -> list[SkeletonPreviewChapter]:
+    if not isinstance(skeleton, dict):
+        return []
+    chapters = skeleton.get("chapters")
+    if not isinstance(chapters, list):
+        return []
+    result: list[SkeletonPreviewChapter] = []
+    for ch in chapters:
+        if not isinstance(ch, dict):
+            continue
+        title = str(ch.get("label") or ch.get("title") or "").strip()
+        raw_kcs = ch.get("kcs")
+        points: list[str] = []
+        if isinstance(raw_kcs, list):
+            for kc in raw_kcs:
+                if isinstance(kc, dict):
+                    label = str(kc.get("label") or "").strip()
+                    if label:
+                        points.append(label)
+        if title or points:
+            result.append(SkeletonPreviewChapter(chapter=title or "核心考点", points=points[:8]))
+    return result
+
+
 class ArtifactSummary(BaseModel):
     coverage: ArtifactCoverage | None = None
     id: str
@@ -272,6 +301,7 @@ class ArtifactSummary(BaseModel):
     notes_error_code: str | None = None
     notes_error_message: str | None = None
     quiz_status: OutputStatus = "none"
+    quiz_partial_ready: bool = False
     quiz_error_code: str | None = None
     quiz_error_message: str | None = None
     graph_status: OutputStatus = "none"
@@ -279,6 +309,7 @@ class ArtifactSummary(BaseModel):
     graph_error_message: str | None = None
     conversation_id: str | None = None
     question_count: int = 0
+    skeleton_preview: list[SkeletonPreviewChapter] = Field(default_factory=list)
     error_code: str | None = None
     error_message: str | None = None
     created_at: datetime
@@ -332,6 +363,7 @@ class ArtifactDetailView(BaseModel):
     notes_error_code: str | None = None
     notes_error_message: str | None = None
     quiz_status: OutputStatus = "none"
+    quiz_partial_ready: bool = False
     quiz_error_code: str | None = None
     quiz_error_message: str | None = None
     graph_status: OutputStatus = "none"
@@ -340,6 +372,7 @@ class ArtifactDetailView(BaseModel):
     reused: bool = False
     conversation_id: str | None = None
     skeleton: dict[str, object] | None = None
+    skeleton_preview: list[SkeletonPreviewChapter] = Field(default_factory=list)
     notes_html: str = ""
     graph_tree: dict[str, object] | None = None
     coverage_warnings: list[str] = Field(default_factory=list)
@@ -362,7 +395,7 @@ class ImportSampleArtifactRequest(BaseModel):
 class CreateArtifactRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    coverage_mode: ArtifactInputMode = "full"
+    coverage_mode: ArtifactInputMode = "recognize"
 
     start_page: int = Field(ge=1)
     end_page: int = Field(ge=1)
@@ -510,6 +543,7 @@ class MaterialProgressItem(BaseModel):
     conversation_id: str | None
     material_id: str
     material_name: str
+    artifact_id: str | None = None
     kind: Literal["generate", "ocr"]
     start_page: int
     end_page: int
@@ -518,9 +552,11 @@ class MaterialProgressItem(BaseModel):
     stage_label: str
     batch_current: int = 0
     batch_total: int = 0
+    quiz_done_count: int = 0
     ocr_done: int = 0
     ocr_total: int = 0
     ocr_failed_pages: list[int] = Field(default_factory=list)
+    skeleton_preview: list[SkeletonPreviewChapter] = Field(default_factory=list)
     updated_at: datetime
 
 

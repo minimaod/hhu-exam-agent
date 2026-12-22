@@ -429,6 +429,10 @@ function AppShell() {
       }
       if (key !== "papers" && key !== "admin" && !user) {
         setGuestTarget(key);
+        const scroller = document.querySelector(".stage-scroll");
+        if (scroller && typeof scroller.scrollTo === "function") {
+          scroller.scrollTo({ top: 0, behavior: "smooth" });
+        }
         return;
       }
       setGuestTarget(null);
@@ -818,7 +822,7 @@ function AppShell() {
         {!user && (
           <button type="button" className="rail-create" aria-describedby="guest-access-note" onClick={() => handleNav("conversations")}>
             <span aria-hidden="true">＋ </span>开启 AI 复习
-            <span className="guest-free-badge" aria-hidden="true">免费体验</span>
+            <span className="guest-required" aria-hidden="true">需登录</span>
           </button>
         )}
         {!user && <span id="guest-access-note" className="sr-only">此功能需要登录或免费注册</span>}
@@ -833,8 +837,7 @@ function AppShell() {
             >
               <NavIcon name={key} />
               <span>{label}</span>
-              {!user && key === "conversations" && <span className="guest-free-badge" aria-hidden="true">免费体验</span>}
-              {!user && key !== "papers" && key !== "conversations" && <span className="guest-required" aria-hidden="true">需登录</span>}
+              {!user && key !== "papers" && <span className="guest-required" aria-hidden="true">需登录</span>}
               {counts[key] !== undefined && <span className="rail-count" aria-hidden="true">{counts[key]}</span>}
             </button>
           ))}

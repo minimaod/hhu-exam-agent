@@ -5,6 +5,7 @@ type Turnstile = {
   render: (element: HTMLElement, options: {
     sitekey: string;
     action: string;
+    theme?: "light" | "dark" | "auto";
     callback: (token: string) => void;
     "expired-callback": () => void;
     "error-callback": () => void;
@@ -94,6 +95,7 @@ export default function EmailCodeControl({ options, purpose, email, code, onCode
       const id = api.render(host.current, {
         sitekey: options.siteKey,
         action: `email-${purpose}`,
+        theme: "light",
         size: purpose === "bind" ? "compact" : "flexible",
         callback: (value) => { if (alive) { setToken(value); setWidgetError(null); } },
         "expired-callback": clear,
@@ -160,7 +162,15 @@ export default function EmailCodeControl({ options, purpose, email, code, onCode
 
   return (
     <div className="space-y-2">
-      <div ref={host} aria-label="人机校验" />
+      <div
+        className="min-h-[68px] rounded-lg border border-slate-200/80 bg-white/95 p-1"
+        data-testid="turnstile-container"
+      >
+        <div ref={host} aria-label="人机校验" />
+        {!token && !widgetError && (
+          <p className="mt-1 px-1 text-xs text-slate-500">请先完成上方人机校验，通过后即可发送验证码。</p>
+        )}
+      </div>
       {widgetError && (
         <div className="text-sm text-rose-700" role="status">
           {widgetError}{" "}
@@ -182,8 +192,8 @@ export default function EmailCodeControl({ options, purpose, email, code, onCode
           required
         />
       </label>
-      <button type="button" className="quiet-button" onClick={() => void sendCode()} disabled={disabled || busy || !token || remaining > 0}>
-        {busy ? "正在发送…" : remaining > 0 ? `${remaining} 秒后可重发` : "发送验证码"}
+      <button type="button" className="quiet-button min-h-10" onClick={() => void sendCode()} disabled={disabled || busy || !token || remaining > 0}>
+        {busy ? "正在发送…" : remaining > 0 ? `${remaining} 秒后可重发` : !token ? "完成校验后发送验证码" : "发送验证码"}
       </button>
       {message && <p className="text-sm text-slate-700" role="status">{message}</p>}
       {error && <p className="text-sm text-rose-700" role="alert">{error}</p>}

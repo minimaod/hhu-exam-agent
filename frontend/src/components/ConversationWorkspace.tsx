@@ -347,6 +347,7 @@ export default function ConversationWorkspace({
   const [stoppingMaterialRequestId, setStoppingMaterialRequestId] = useState<string | null>(null);
   const [optimisticProgressByConv, setOptimisticProgressByConv] = useState<Record<string, MaterialProgressItem[]>>({});
   const progressPollStopRef = useRef<Map<string, () => void>>(new Map());
+  const progressPollOptionsRef = useRef<Map<string, { reloadOnEmpty: boolean; seenActive: boolean }>>(new Map());
   const optimisticTasksRef = useRef<Map<string, Set<string>>>(new Map());
   const chatAbortByConvRef = useRef<Map<string, AbortController>>(new Map());
   const chatMaterialActiveByConvRef = useRef<Map<string, string>>(new Map());
@@ -362,6 +363,31 @@ export default function ConversationWorkspace({
     initial?: ReviewPosition;
     openSequence: number;
     requestIds: string[];
+  } | null>(null);
+  const readerModalRef = useRef(readerModal);
+  readerModalRef.current = readerModal;
+  const artifactRefreshSeqRef = useRef(0);
+  const refreshOpenArtifact = useCallback((artifactId: string) => {
+    const seq = ++artifactRefreshSeqRef.current;
+    void getArtifact(artifactId)
+      .then((fresh) => {
+        if (seq !== artifactRefreshSeqRef.current) return;
+        setReaderModal((cur) =>
+          cur && cur.artifact.id === fresh.id ? { ...cur, artifact: fresh } : cur,
+        );
+      })
+      .catch(() => {});
+  }, []);
+  const [coverageRecovery, setCoverageRecovery] = useState<{
+    materialId: string;
+    outputs: OutputKind[];
+    startPage?: number;
+    endPage?: number;
+    courseHint?: string;
+    missingPages: number[];
+    canGeneratePartial: boolean;
+    overBudget: boolean;
+    message: string;
   } | null>(null);
   const readerLoadSequence = useRef(0);
   const [updatedArtifacts, setUpdatedArtifacts] = useState<Record<string, ArtifactDetailView>>({});
@@ -2351,7 +2377,22 @@ export default function ConversationWorkspace({
         }));
         let uploaded: Awaited<ReturnType<typeof uploadConversationMaterial>>;
         try {
-          uploaded = await uploadConversationMaterial(targetConvId, file);
+          uploaded = await uploadConversationMaterial(targetConvId, file, (percent) => {
+            setPdfUploadsByConv((prev) => {
+              const cur = prev[targetConvId];
+              if (!cur || cur.phase !== "uploading") return prev;
+              return {
+                ...prev,
+                [targetConvId]: {
+                  ...cur,
+                  message:
+                    percent >= 100
+                      ? `已传完《${file.name}》，正在快速解析页数…`
+                      : `正在上传《${file.name}》（${percent}%）…`,
+                },
+              };
+            });
+          });
         } catch (error) {
           setPdfUploadsByConv((prev) => ({
             ...prev,
@@ -2592,12 +2633,39 @@ export default function ConversationWorkspace({
           }
           return { ...prev, [conversationId]: items };
         });
+        const openModal = readerModalRef.current;
+        if (openModal) {
+          const matched = items.find(
+            (it) =>
+              it.artifact_id === openModal.artifact.id &&
+              (it.quiz_done_count ?? 0) > openModal.artifact.questions.length,
+          );
+          if (matched?.artifact_id) {
+            refreshOpenArtifact(matched.artifact_id);
+          }
+        }
         return { ok: true, active: items.length > 0 || requestId !== null };
       } catch {
         return { ok: false };
       }
     },
-    [],
+    [refreshOpenArtifact],
+  );
+
+  const completeProgressPolling = useCallback(
+    (conversationId: string) => {
+      const stateOpts = progressPollOptionsRef.current.get(conversationId);
+      stopProgressPolling(conversationId);
+      progressPollOptionsRef.current.delete(conversationId);
+      if (stateOpts?.reloadOnEmpty && stateOpts.seenActive && currentIdRef.current === conversationId) {
+        void loadDetail(conversationId);
+        const openModal = readerModalRef.current;
+        if (openModal) {
+          refreshOpenArtifact(openModal.artifact.id);
+        }
+      }
+    },
+    [loadDetail, refreshOpenArtifact, stopProgressPolling],
   );
 
   const finishProgressTask = useCallback(
@@ -2610,21 +2678,30 @@ export default function ConversationWorkspace({
       void syncConversationProgress(conversationId).then((res) => {
         const stillLocal = optimisticTasksRef.current.get(conversationId)?.size ?? 0;
         if (stillLocal === 0 && res.ok && !res.active) {
-          stopProgressPolling(conversationId);
+          completeProgressPolling(conversationId);
         }
       });
     },
-    [removeOptimisticProgress, stopProgressPolling, syncConversationProgress],
+    [completeProgressPolling, removeOptimisticProgress, syncConversationProgress],
   );
 
   const startProgressPolling = useCallback(
     (conversationId: string, options?: { reloadOnEmpty?: boolean; initialActive?: boolean }) => {
+      const existingOpts = progressPollOptionsRef.current.get(conversationId);
       if (progressPollStopRef.current.has(conversationId)) {
+        if (existingOpts) {
+          if (options?.reloadOnEmpty) existingOpts.reloadOnEmpty = true;
+          if (options?.initialActive) existingOpts.seenActive = true;
+        }
         return;
       }
       let cancelled = false;
       let timerId: number | null = null;
-      let seenActive = Boolean(options?.initialActive);
+      const stateOpts = {
+        reloadOnEmpty: Boolean(options?.reloadOnEmpty),
+        seenActive: Boolean(options?.initialActive),
+      };
+      progressPollOptionsRef.current.set(conversationId, stateOpts);
       let nextDelay = MATERIAL_PROGRESS_POLL_MS;
 
       const tick = async () => {
@@ -2634,12 +2711,9 @@ export default function ConversationWorkspace({
         if (res.ok) {
           nextDelay = MATERIAL_PROGRESS_POLL_MS;
           if (res.active) {
-            seenActive = true;
+            stateOpts.seenActive = true;
           } else if (!optimisticTasksRef.current.has(conversationId)) {
-            stopProgressPolling(conversationId);
-            if (options?.reloadOnEmpty && seenActive && currentIdRef.current === conversationId) {
-              void loadDetail(conversationId);
-            }
+            completeProgressPolling(conversationId);
             return;
           }
         } else {
@@ -2821,6 +2895,7 @@ export default function ConversationWorkspace({
 
       setGeneratingMaterialByConv((prev) => ({ ...prev, [targetConvId]: key }));
       setErrorNotice(null);
+      setCoverageRecovery(null);
       setNotice(null);
       addOptimisticProgress(targetConvId, {
         task_id: optimisticId,
@@ -2832,20 +2907,20 @@ export default function ConversationWorkspace({
         end_page: effectiveEnd,
         outputs,
         stage: "checking_text",
-        stage_label: "检查文字",
+        stage_label: "检查文字与识图准备",
         ocr_done: 0,
         ocr_total: 0,
         ocr_failed_pages: [],
         updated_at: new Date().toISOString(),
       });
-      startProgressPolling(targetConvId);
+      startProgressPolling(targetConvId, { reloadOnEmpty: true });
       try {
         const res = await generateConversationMaterialArtifact(targetConvId, materialId, {
           outputs,
           startPage,
           endPage,
           courseHint,
-          coverageMode,
+          coverageMode: coverageMode ?? "recognize",
         });
         let refreshedDetail = false;
         if (currentIdRef.current === targetConvId) {
@@ -2865,6 +2940,13 @@ export default function ConversationWorkspace({
             ? { ...current, artifact: res.artifact }
             : current,
         );
+        if (res.artifact.quiz_partial_ready && res.artifact.quiz_status === "generating") {
+          startProgressPolling(targetConvId, { reloadOnEmpty: true, initialActive: true });
+          setNotice(
+            `第 1 批共 ${res.artifact.questions.length} 道测试题已就绪，现在即可打开作答，其余题目正在后台继续补齐。`,
+          );
+          return;
+        }
         const failedPart =
           res.artifact.notes_status === "failed"
             ? "章节笔记"
@@ -2880,7 +2962,21 @@ export default function ConversationWorkspace({
         }
       } catch (error) {
         if (currentIdRef.current === targetConvId) {
-          setErrorNotice(toMessage(error));
+          if (error instanceof MaterialsApiError && error.code === "MATERIAL_COVERAGE_REQUIRED") {
+            setCoverageRecovery({
+              materialId,
+              outputs,
+              startPage,
+              endPage,
+              courseHint,
+              missingPages: error.missingPages ?? [],
+              canGeneratePartial: Boolean(error.canGeneratePartial),
+              overBudget: Boolean(error.overBudget),
+              message: error.message,
+            });
+          } else {
+            setErrorNotice(toMessage(error));
+          }
           await loadDetail(targetConvId);
         }
         void refreshUsage();
@@ -2990,7 +3086,7 @@ export default function ConversationWorkspace({
         ocr_failed_pages: [],
         updated_at: new Date().toISOString(),
       });
-      startProgressPolling(targetConvId);
+      startProgressPolling(targetConvId, { reloadOnEmpty: true });
       try {
         const res = await generateConversationMaterialArtifact(targetConvId, artifact.material_id, {
           outputs: [output],
@@ -3849,18 +3945,61 @@ export default function ConversationWorkspace({
                             ? `第 ${item.start_page} 页`
                             : `第 ${item.start_page}–${item.end_page} 页`;
                         const failedPages = item.ocr_failed_pages ?? [];
+                        const stepIdx =
+                          item.stage === "checking_text" || item.stage === "ocr"
+                            ? 1
+                            : item.stage === "skeleton" || item.stage === "graph"
+                              ? 2
+                              : 3;
+                        const quizDone = item.quiz_done_count ?? 0;
+                        const previewChapters = item.skeleton_preview ?? [];
                         return (
                           <div
                             key={item.task_id}
                             data-testid="material-progress-banner"
                             role="status"
-                            className="workspace-notice"
+                            className="workspace-notice flex-col items-stretch gap-2"
                           >
-                            <div className="min-w-0 space-y-0.5 text-xs">
-                              <p className="font-medium text-slate-800">
-                                {item.material_name} · {pageLabel}
-                                {outputNames.length > 0 ? ` · ${outputNames.join("、")}` : ""}
-                              </p>
+                            <div className="min-w-0 space-y-1 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="font-medium text-slate-800">
+                                  {item.material_name} · {pageLabel}
+                                  {outputNames.length > 0 ? ` · ${outputNames.join("、")}` : ""}
+                                </p>
+                                {item.artifact_id && quizDone > 0 && (
+                                  <button
+                                    type="button"
+                                    className="min-h-8 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+                                    onClick={() =>
+                                      void handleOpenArtifact(
+                                        item.artifact_id!,
+                                        item.material_name,
+                                        item.end_page,
+                                        { view: "quiz" },
+                                      )
+                                    }
+                                  >
+                                    先做已出 {quizDone} 题
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                <span className={stepIdx >= 1 ? "font-semibold text-emerald-800" : "text-slate-400"}>
+                                  1. 模型识图{item.ocr_total > 0 ? ` (${item.ocr_done}/${item.ocr_total})` : ""}
+                                </span>
+                                <span className="text-slate-300">→</span>
+                                <span className={stepIdx >= 2 ? "font-semibold text-emerald-800" : "text-slate-400"}>
+                                  2. 考点骨架
+                                </span>
+                                <span className="text-slate-300">→</span>
+                                <span className={stepIdx >= 3 ? "font-semibold text-emerald-800" : "text-slate-400"}>
+                                  3. 分批出题与审校
+                                  {(item.batch_total ?? 0) > 1 && (item.batch_current ?? 0) > 0
+                                    ? ` (${item.batch_current}/${item.batch_total} 批)`
+                                    : ""}
+                                  {quizDone > 0 ? ` · 已出 ${quizDone} 题` : ""}
+                                </span>
+                              </div>
                               <p className="text-slate-600">
                                 当前阶段：{item.stage_label}
                                 {(item.batch_total ?? 0) > 1 &&
@@ -3876,10 +4015,92 @@ export default function ConversationWorkspace({
                                     }）`
                                   : ""}
                               </p>
+                              <p className="text-[11px] text-slate-500">
+                                {item.outputs.includes("quiz")
+                                  ? "前 4 题审校完即可先开做，切去看试卷库或回微信也不会中断进度。"
+                                  : "可先切去看试卷库或回微信，生成完成后会自动留在当前会话里。"}
+                              </p>
+                              {previewChapters.length > 0 && (
+                                <details className="mt-1 rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1.5" open>
+                                  <summary className="cursor-pointer font-medium text-slate-700">
+                                    本资料核心考点预览（{previewChapters.reduce((sum, ch) => sum + ch.points.length, 0)} 个）
+                                  </summary>
+                                  <ul className="mt-1 space-y-1 text-[11px] text-slate-600">
+                                    {previewChapters.slice(0, 4).map((ch, idx) => (
+                                      <li key={`${ch.chapter}-${idx}`}>
+                                        <strong className="text-slate-700">{ch.chapter}：</strong>
+                                        {ch.points.slice(0, 5).join(" · ")}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </details>
+                              )}
                             </div>
                           </div>
                         );
                       })}
+                      {coverageRecovery && (
+                        <div
+                          role="alert"
+                          data-testid="material-coverage-recovery"
+                          className="workspace-notice flex-col items-start gap-2 border-amber-300 bg-amber-50 text-amber-900"
+                        >
+                          <p className="text-xs font-medium">{coverageRecovery.message}</p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {!coverageRecovery.overBudget && (
+                              <button
+                                type="button"
+                                className="quiet-button min-h-9 text-xs"
+                                onClick={() => {
+                                  const rec = coverageRecovery;
+                                  setCoverageRecovery(null);
+                                  void handleGenerateMaterial(
+                                    rec.materialId,
+                                    rec.outputs,
+                                    rec.startPage,
+                                    rec.endPage,
+                                    rec.courseHint,
+                                    currentId ?? undefined,
+                                    "recognize",
+                                  );
+                                }}
+                              >
+                                {coverageRecovery.missingPages.length > 0
+                                  ? `重试这 ${coverageRecovery.missingPages.length} 页`
+                                  : "重试识图并生成"}
+                              </button>
+                            )}
+                            {coverageRecovery.canGeneratePartial && (
+                              <button
+                                type="button"
+                                className="quiet-button min-h-9 text-xs"
+                                onClick={() => {
+                                  const rec = coverageRecovery;
+                                  setCoverageRecovery(null);
+                                  void handleGenerateMaterial(
+                                    rec.materialId,
+                                    rec.outputs,
+                                    rec.startPage,
+                                    rec.endPage,
+                                    rec.courseHint,
+                                    currentId ?? undefined,
+                                    "partial",
+                                  );
+                                }}
+                              >
+                                先用已有文字继续
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="quiet-button min-h-9 text-xs"
+                              onClick={() => setCoverageRecovery(null)}
+                            >
+                              关闭
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       {activeMaterialTurnId && activeMaterialProgress.length === 0 && (
                         <p className="workspace-notice" role="status">正在整理资料复习成果…</p>
                       )}

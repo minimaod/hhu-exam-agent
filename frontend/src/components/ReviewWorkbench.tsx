@@ -320,16 +320,14 @@ export default function ReviewWorkbench({
   useEffect(() => {
     const pane = scroller.current;
     const side = pane?.querySelector(".review-side-pane");
-    if (!original || askTarget || !isCompact() || !pane || !side) return;
-    pane.scrollTop += side.getBoundingClientRect().top - pane.getBoundingClientRect().top;
-  }, [original, askTarget]);
+    if (!original || askTarget || !isCompact() || !side) return;
+    side.scrollTop = 0;
+  }, [original, askTarget, page]);
   const closeOriginal = () => {
     setOriginal(false);
-    if (isCompact()) setJump({ ...position });
   };
   const closeAsk = () => {
     setAskTarget(undefined);
-    if (!original && isCompact()) setJump({ ...position });
   };
   const available = outputAvailable(artifact, position.view);
   const summary = position.kcId ? blocks.find((block) => block.kcId === position.kcId)?.quickHtml : undefined;
@@ -338,7 +336,9 @@ export default function ReviewWorkbench({
   const linkWarnings = (artifact.coverage_warnings ?? []).filter((warning) =>
     warning.startsWith("知识点索引：") || warning.startsWith(position.view === "graph" ? "图谱覆盖：" : "笔记锚点："));
   const toggleDirectory = () => {
-    saveReviewPreference(accountKey + ".review-directory", collapsed ? "expanded" : "collapsed");
+    if (!isCompact()) {
+      saveReviewPreference(accountKey + ".review-directory", collapsed ? "expanded" : "collapsed");
+    }
     setCollapsed(!collapsed);
   };
   return (
@@ -355,10 +355,7 @@ export default function ReviewWorkbench({
         </nav>
         <div className="review-toolbar">
           <button type="button" className="review-button review-mobile-directory"
-            aria-expanded={!collapsed} aria-label={collapsed ? "展开目录" : "收起目录"} onClick={() => {
-              toggleDirectory();
-              if (scroller.current && collapsed) scroller.current.scrollTop = 0;
-            }}>目录</button>
+            aria-expanded={!collapsed} aria-label={collapsed ? "展开目录" : "收起目录"} onClick={toggleDirectory}>目录</button>
           <button type="button" className="review-button" aria-pressed={quick} disabled={position.view !== "notes" || !available}
             onClick={() => setQuick(!quick)}>速览</button>
           <button type="button" className="review-button" aria-pressed={original && !askTarget} onClick={() => {
@@ -369,7 +366,9 @@ export default function ReviewWorkbench({
           {renderAsk && <button type="button" className="review-primary" disabled={!available && !askTarget} aria-pressed={Boolean(askTarget)}
             onClick={() => askTarget ? closeAsk() : ask(position.kcId)}>问 AI</button>}
         </div>
-        <progress aria-label={`阅读进度 ${readCount}/${noteIds.length}`} max={noteIds.length || 1} value={readCount} />
+        {noteIds.length > 0 && (
+          <progress aria-label={`阅读进度 ${readCount}/${noteIds.length}`} max={noteIds.length} value={readCount} />
+        )}
       </header>
       <div ref={scroller} className="review-workbench-scroll" onScroll={() => syncNotePosition(true)}>
         <div className="review-workbench-grid" data-collapsed={collapsed} data-side={hasSidePane}>
@@ -385,7 +384,10 @@ export default function ReviewWorkbench({
                       aria-current={id === position.kcId ? "location" : undefined}
                       title={`${point.label} · ${reviewStatusLabels[statuses[id]]}`}
                       disabled={!point.note_anchor && !point.graph_node_id && !point.question_ids.length}
-                      onClick={() => focusDirectory(id)}>
+                      onClick={() => {
+                        focusDirectory(id);
+                        if (isCompact()) setCollapsed(true);
+                      }}>
                       <span className="review-dot" aria-label={reviewStatusLabels[statuses[id]]} />
                       <span>{point.label}</span>
                     </button>
@@ -427,13 +429,25 @@ export default function ReviewWorkbench({
             )}
             {available && position.view === "quiz" && (
               <div className="review-article">
-                <h2>章节测试 · {artifact.questions.length} 题</h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2>章节测试 · {artifact.questions.length} 题</h2>
+                  {artifact.quiz_status === "generating" && artifact.quiz_partial_ready && (
+                    <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800">
+                      已出 {artifact.questions.length} 题 · 正在后台生成下一批…
+                    </span>
+                  )}
+                </div>
                 {quizError && <p className="review-quiz-error" role="alert">{quizError}</p>}
                 {points.map(([id]) => {
                   const questions = questionsByKc.get(id);
                   return questions?.length ? quizGroup(id, questions) : null;
                 })}
                 {unlinked.length > 0 && quizGroup(undefined, unlinked)}
+                {artifact.quiz_status === "generating" && artifact.quiz_partial_ready && (
+                  <p className="mt-4 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-center text-xs text-slate-600">
+                    其余批次测试题正在后台持续生成并审校，完成后会自动追加到此处，不影响当前作答。
+                  </p>
+                )}
               </div>
             )}
           </main>

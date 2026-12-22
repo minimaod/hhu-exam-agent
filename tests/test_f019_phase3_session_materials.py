@@ -335,10 +335,10 @@ def test_session_upload_zero_model_call_and_scanned_pdf_boundary(
         assert preview.status_code == 200
         assert preview.headers["content-type"] == "application/pdf"
 
-        # 试图对扫描件按需生成会被拦截
+        # 显式 coverage_mode=full 对扫描件按需生成会被拦截
         gen_scan = c_a.post(
             f"/api/conversations/{cid}/materials/{scan_mid}/generate",
-            json={"outputs": ["notes"]},
+            json={"outputs": ["notes"], "coverage_mode": "full"},
             headers=headers,
         )
         assert gen_scan.status_code == 409
@@ -906,7 +906,7 @@ def test_scan_ocr_partial_retry_isolation_and_generation_snapshot(
         assert alice.post(ocr_url, json={"pages": [1] * 9}, headers=headers).status_code == 422
         assert used() == 0
 
-        blocked = alice.post(generate_url, json=graph_payload, headers=headers)
+        blocked = alice.post(generate_url, json={**graph_payload, "coverage_mode": "full"}, headers=headers)
         assert blocked.status_code == 409
         assert blocked.json()["detail"]["missing_pages"] == [1, 2]
         assert used() == 0
@@ -1268,29 +1268,30 @@ def test_full_coverage_required_from_chat_and_api_until_recognition_finishes(
         card = next(pa for pa in alice.get(f"/api/conversations/{cid}").json()["pending_actions"]
                     if pa["turn_request_id"] == events[-1]["request_id"])
         endpoint = f"/api/conversations/{cid}/pending-actions/{card['id']}/confirm"
-        blocked = alice.post(endpoint, headers=headers, json={"idempotency_key": "coverage", "overrides": {}})
+        blocked = alice.post(endpoint, headers=headers, json={"idempotency_key": "coverage", "overrides": {"coverage_mode": "full"}})
         assert blocked.status_code == 409, blocked.text
         issue = blocked.json()["detail"]
         assert issue["code"] == "MATERIAL_COVERAGE_REQUIRED"
         assert issue["missing_pages"] == list(range(1, 10))
-        assert "识别并生成" in issue["message"]
+        assert "重试" in issue["message"]
         assert card["defaults"]["outputs"] == ["graph"] and "artifact_id" not in outcome["details"]
 
         normal = f"/api/materials/pdfs/{mid}/artifacts"
         session = f"/api/conversations/{cid}/materials/{mid}/generate"
         body = {"start_page": 1, "end_page": 10, "outputs": ["graph"]}
-        assert alice.post(normal, json=body, headers=headers).status_code == 409
-        assert alice.post(session, json=body, headers=headers).status_code == 409
+        full_body = {**body, "coverage_mode": "full"}
+        assert alice.post(normal, json=full_body, headers=headers).status_code == 409
+        assert alice.post(session, json=full_body, headers=headers).status_code == 409
         assert ocr_calls == [] and generation == []
 
-        requested = {**body, "coverage_mode": "recognize"}
-        blocked = alice.post(session, json=requested, headers=headers)
+        # R014 默认 coverage_mode="recognize"，不传 coverage_mode 即自动识别缺页
+        blocked = alice.post(session, json=body, headers=headers)
         assert blocked.status_code == 409, blocked.text
         assert blocked.json()["detail"]["missing_pages"] == [2]
         assert ocr_calls == list(range(1, 10)), ocr_calls
         assert generation == []
 
-        complete = alice.post(session, json=requested, headers=headers)
+        complete = alice.post(session, json=body, headers=headers)
         assert complete.status_code == 200, complete.text
         art = complete.json()["artifact"]
         assert art["graph_status"] == "ready"

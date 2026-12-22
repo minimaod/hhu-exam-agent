@@ -555,8 +555,9 @@ class ReviewLoopMixin:
                     conversation_id=prepared.conversation_id, artifact_id=art.id
                 ):
                     raise GuideNotFoundError("测试题目不属于当前会话或尚未就绪。")
-                if art.quiz_status != "ready":
+                if art.quiz_status != "ready" and not art.quiz_partial_ready:
                     raise GuideNotFoundError("章节测试尚未生成完成。")
+                mat_repo.get_quiz_question_row(art.id, prepared.input.material_question_id)
                 q_item = next(
                     (q for q in art.questions if q.id == prepared.input.material_question_id),
                     None,

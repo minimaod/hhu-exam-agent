@@ -39,6 +39,7 @@ from app.materials.models import (
     ReadabilityReport,
     ReviewGuideView,
     VerifiedCitation,
+    extract_skeleton_preview,
 )
 from app.materials.coverage import describe_outputs
 from app.materials.workbench import NOTE_WARNING, build_kc_index, ensure_note_anchors, graph_nodes
@@ -113,6 +114,7 @@ class ArtifactAcquireResult:
     existing_questions: list[dict[str, object]]
     existing_coverage_warnings: list[str]
     existing_notes_checkpoint: dict[str, object] | None = None
+    existing_quiz_checkpoint: dict[str, object] | None = None
     output_sources: dict[OutputKind, ArtifactOutputSource] = field(default_factory=dict)
     generation_outputs: tuple[OutputKind, ...] | None = None
     generation_course_hint: str | None = None
@@ -167,6 +169,36 @@ def _read_notes_checkpoint(raw: object) -> dict[str, object] | None:
     return None
 
 
+def _read_quiz_checkpoint(raw: object) -> dict[str, object] | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(str(raw))
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("quiz_checkpoint"), dict):
+        return dict(data["quiz_checkpoint"])
+    return None
+
+
+def _approved_quiz_question_ids(quiz_checkpoint: dict[str, object] | None) -> set[str]:
+    if not isinstance(quiz_checkpoint, dict):
+        return set()
+    batches = quiz_checkpoint.get("completed_batches")
+    if not isinstance(batches, list):
+        return set()
+    ids: set[str] = set()
+    for batch in batches:
+        if not isinstance(batch, dict):
+            continue
+        qids = batch.get("question_ids")
+        if isinstance(qids, list):
+            for qid in qids:
+                if isinstance(qid, str) and qid:
+                    ids.add(qid)
+    return ids
+
+
 def _read_artifact_billing(raw: object) -> dict[str, tuple[str, int | None]]:
     data = json.loads(str(raw)) if raw else None
     if not isinstance(data, dict):
@@ -185,15 +217,23 @@ def _write_artifact_coverage(
     coverage: ArtifactCoverage | None,
     *,
     notes_checkpoint: dict[str, object] | None = None,
+    quiz_checkpoint: dict[str, object] | None = None,
     output_billing: dict[str, tuple[str, int | None]] | None = None,
 ) -> str:
-    if coverage is None and notes_checkpoint is None and not output_billing:
+    if (
+        coverage is None
+        and notes_checkpoint is None
+        and quiz_checkpoint is None
+        and not output_billing
+    ):
         return json.dumps(warnings, ensure_ascii=False)
     data: dict[str, object] = {"warnings": warnings}
     if coverage is not None:
         data["input"] = coverage.model_dump()
     if notes_checkpoint is not None:
         data["notes_checkpoint"] = notes_checkpoint
+    if quiz_checkpoint is not None:
+        data["quiz_checkpoint"] = quiz_checkpoint
     if output_billing:
         data["output_billing"] = output_billing
     return json.dumps(data, ensure_ascii=False)
@@ -638,6 +678,7 @@ class MaterialRepository:
                 """,
                 (_write_artifact_coverage(
                     warnings, coverage, notes_checkpoint=_read_notes_checkpoint(raw),
+                    quiz_checkpoint=_read_quiz_checkpoint(raw),
                     output_billing=output_billing,
                 ), artifact_id),
             )
@@ -1247,6 +1288,21 @@ class MaterialRepository:
             if "requested_outputs_json" in keys
             else list(_VALID_OUTPUTS)
         )
+        quiz_status_val = str(r["quiz_status"]) if "quiz_status" in keys else "none"
+        raw_cov = r["coverage_warnings_json"]
+        quiz_ckpt = _read_quiz_checkpoint(raw_cov)
+        approved_ids = _approved_quiz_question_ids(quiz_ckpt)
+        raw_q_count = int(r["question_count"])
+        if quiz_ckpt is not None:
+            visible_q_count = min(raw_q_count, len(approved_ids))
+        else:
+            visible_q_count = raw_q_count if quiz_status_val == "ready" else 0
+        quiz_partial_ready = quiz_status_val in ("generating", "failed") and visible_q_count > 0
+        skeleton_obj = (
+            json.loads(str(r["skeleton_json"]))
+            if "skeleton_json" in keys and r["skeleton_json"]
+            else None
+        )
         return ArtifactSummary(
             id=str(r["id"]),
             material_id=str(r["material_id"]),
@@ -1255,7 +1311,7 @@ class MaterialRepository:
             end_page=int(r["end_page"]),
             rule_version=str(r["rule_version"]),
             matches_current_input=matches_current_input,
-            coverage=_read_artifact_coverage(r["coverage_warnings_json"])[1],
+            coverage=_read_artifact_coverage(raw_cov)[1],
             course_hint=str(r["course_hint"]),
             title=str(r["title"]),
             is_sample=bool(r["is_sample"]),
@@ -1265,14 +1321,16 @@ class MaterialRepository:
             notes_status=str(r["notes_status"]) if "notes_status" in keys else "none",  # type: ignore[arg-type]
             notes_error_code=str(r["notes_error_code"]) if "notes_error_code" in keys and r["notes_error_code"] else None,
             notes_error_message=str(r["notes_error_message"]) if "notes_error_message" in keys and r["notes_error_message"] else None,
-            quiz_status=str(r["quiz_status"]) if "quiz_status" in keys else "none",  # type: ignore[arg-type]
+            quiz_status=quiz_status_val,  # type: ignore[arg-type]
+            quiz_partial_ready=quiz_partial_ready,
             quiz_error_code=str(r["quiz_error_code"]) if "quiz_error_code" in keys and r["quiz_error_code"] else None,
             quiz_error_message=str(r["quiz_error_message"]) if "quiz_error_message" in keys and r["quiz_error_message"] else None,
             graph_status=str(r["graph_status"]) if "graph_status" in keys else "none",  # type: ignore[arg-type]
             graph_error_code=str(r["graph_error_code"]) if "graph_error_code" in keys and r["graph_error_code"] else None,
             graph_error_message=str(r["graph_error_message"]) if "graph_error_message" in keys and r["graph_error_message"] else None,
             conversation_id=str(r["conversation_id"]) if r["conversation_id"] else None,
-            question_count=int(r["question_count"]),
+            question_count=visible_q_count,
+            skeleton_preview=extract_skeleton_preview(skeleton_obj),
             error_code=str(r["error_code"]) if r["error_code"] else None,
             error_message=str(r["error_message"]) if r["error_message"] else None,
             created_at=_parse_time(str(r["created_at"])),
@@ -1331,11 +1389,22 @@ class MaterialRepository:
             matches_current = True
             if pages_by_no and all(pno in pages_by_no for pno in range(sp, ep + 1)):
                 raw_rv = str(ar["rule_version"] or "")
-                cur_rv, _, _ = bind_inputs(
-                    EXAMPASS_RULE_VERSION,
-                    [pages_by_no[pno] for pno in range(sp, ep + 1)],
-                )
-                matches_current = raw_rv == cur_rv
+                range_pages = [pages_by_no[pno] for pno in range(sp, ep + 1)]
+                cur_rv, _, _ = bind_inputs(EXAMPASS_RULE_VERSION, range_pages)
+                if raw_rv == cur_rv:
+                    matches_current = True
+                else:
+                    # 保留原文未变的 R013 (exampass-v4) 已完成成果的只读打开入口，避免老用户重复扣额
+                    has_ready_output = any(
+                        str(ar[col]) == "ready"
+                        for col in ("notes_status", "quiz_status", "graph_status")
+                        if col in ar.keys()
+                    )
+                    if has_ready_output:
+                        legacy_rv, _, _ = bind_inputs("exampass-v4", range_pages)
+                        matches_current = raw_rv == legacy_rv
+                    else:
+                        matches_current = False
             summaries.append(
                 self._row_to_artifact_summary(
                     ar, matches_current_input=matches_current
@@ -1593,6 +1662,14 @@ class MaterialRepository:
                 (artifact_id, self._owner_id),
             ).fetchall()
 
+            quiz_ckpt = _read_quiz_checkpoint(art["coverage_warnings_json"])
+            approved_qids = _approved_quiz_question_ids(quiz_ckpt)
+            quiz_is_ready = str(art["quiz_status"]) == "ready"
+            if quiz_ckpt is not None:
+                q_rows = [qr for qr in q_rows if str(qr["id"]) in approved_qids]
+            elif not quiz_is_ready:
+                q_rows = []
+
             att_rows = conn.execute(
                 """
                 SELECT * FROM material_quiz_attempts
@@ -1719,6 +1796,7 @@ class MaterialRepository:
                 notes_error_code=str(art["notes_error_code"]) if art["notes_error_code"] else None,
                 notes_error_message=str(art["notes_error_message"]) if art["notes_error_message"] else None,
                 quiz_status=str(art["quiz_status"]),  # type: ignore[arg-type]
+                quiz_partial_ready=(str(art["quiz_status"]) in ("generating", "failed") and len(questions) > 0),
                 quiz_error_code=str(art["quiz_error_code"]) if art["quiz_error_code"] else None,
                 quiz_error_message=str(art["quiz_error_message"]) if art["quiz_error_message"] else None,
                 graph_status=str(art["graph_status"]),  # type: ignore[arg-type]
@@ -1727,6 +1805,7 @@ class MaterialRepository:
                 reused=reused,
                 conversation_id=str(art["conversation_id"]) if art["conversation_id"] else None,
                 skeleton=skeleton,
+                skeleton_preview=extract_skeleton_preview(skeleton),
                 notes_html=notes_html,
                 graph_tree=tree,
                 coverage_warnings=list(dict.fromkeys([*warnings, *graph_warnings])),
@@ -1744,7 +1823,8 @@ class MaterialRepository:
         with self._read() as conn:
             row = conn.execute(
                 """
-                SELECT q.*, a.status AS artifact_status, a.quiz_status AS quiz_status
+                SELECT q.*, a.status AS artifact_status, a.quiz_status AS quiz_status,
+                       a.coverage_warnings_json AS coverage_warnings_json
                 FROM material_quiz_questions q
                 JOIN material_artifacts a ON a.id = q.artifact_id
                 JOIN personal_materials m ON m.id = a.material_id
@@ -1754,8 +1834,13 @@ class MaterialRepository:
             ).fetchone()
             if row is None:
                 raise GuideNotFoundError("测试题目不存在。")
-            if str(row["quiz_status"]) != "ready":
-                raise MaterialConflictError("复习资料尚未生成完成，请稍候完成后再作答或查看解析。")
+            quiz_ckpt = _read_quiz_checkpoint(row["coverage_warnings_json"])
+            approved_ids = _approved_quiz_question_ids(quiz_ckpt)
+            if quiz_ckpt is not None:
+                if str(row["id"]) not in approved_ids:
+                    raise MaterialConflictError("测试题仍在审校中，请稍候完成后再作答或查看解析。")
+            elif str(row["quiz_status"]) != "ready":
+                raise MaterialConflictError("测试题仍在审校中，请稍候完成后再作答或查看解析。")
             return dict(row)
 
     def get_quiz_attempt_updated_at(self, question_id: str) -> str | None:
@@ -2321,6 +2406,9 @@ class MaterialRepository:
                 existing_notes_checkpoint = _read_notes_checkpoint(
                     existing["coverage_warnings_json"]
                 )
+                existing_quiz_checkpoint = _read_quiz_checkpoint(
+                    existing["coverage_warnings_json"]
+                )
                 output_billing = _read_artifact_billing(existing["coverage_warnings_json"])
                 legacy_source = existing["billing_source"]
                 for output, status in cur_status.items():
@@ -2338,6 +2426,7 @@ class MaterialRepository:
                 ).fetchall()
                 existing_questions: list[dict[str, object]] = [
                     {
+                        "id": str(r["id"]),
                         "sort_order": int(r["sort_order"]),
                         "kc_id": str(r["kc_id"]),
                         "q_type": str(r["q_type"]),
@@ -2378,7 +2467,11 @@ class MaterialRepository:
                     if "notes" in target_outputs and next_notes_status != "ready":
                         next_step = "notes"
                     elif "quiz" in target_outputs and next_quiz_status != "ready":
-                        next_step = "review" if existing_questions else "quiz"
+                        next_step = (
+                            "quiz"
+                            if existing_quiz_checkpoint is not None
+                            else ("review" if existing_questions else "quiz")
+                        )
                     else:
                         next_step = "graph"
 
@@ -2456,6 +2549,7 @@ class MaterialRepository:
                     existing_questions=existing_questions,
                     existing_coverage_warnings=existing_warnings,
                     existing_notes_checkpoint=existing_notes_checkpoint,
+                    existing_quiz_checkpoint=existing_quiz_checkpoint,
                     output_sources={key: src for key, src in ready_sources.items() if src.artifact_id != art_id},
                     generation_outputs=target_outputs,
                     generation_course_hint=target_hint or None,
@@ -2663,6 +2757,7 @@ class MaterialRepository:
                 (
                     _write_artifact_coverage(
                         warnings, coverage, notes_checkpoint=checkpoint,
+                        quiz_checkpoint=_read_quiz_checkpoint(row["coverage_warnings_json"]),
                         output_billing=_read_artifact_billing(row["coverage_warnings_json"]),
                     ),
                     now,
@@ -2728,6 +2823,7 @@ class MaterialRepository:
                 (
                     _write_artifact_coverage(
                         warnings, coverage, notes_checkpoint=checkpoint,
+                        quiz_checkpoint=_read_quiz_checkpoint(row["coverage_warnings_json"]),
                         output_billing=_read_artifact_billing(row["coverage_warnings_json"]),
                     ),
                     now,
@@ -2770,12 +2866,176 @@ class MaterialRepository:
                     notes_html, next_step,
                     _write_artifact_coverage(
                         warnings, coverage,
+                        quiz_checkpoint=_read_quiz_checkpoint(row["coverage_warnings_json"]),
                         output_billing=_read_artifact_billing(row["coverage_warnings_json"]),
                     ),
                     now, artifact_id,
                 ),
             )
             return True
+
+    def init_artifact_quiz_plan(
+        self,
+        *,
+        artifact_id: str,
+        generation_token: str,
+        planned_kc_ids: list[str],
+        total_batches: int,
+    ) -> dict[str, object] | None:
+        """在写事务内初始化或读回固定的分批出题计划，确保续跑不漏题、不重号。"""
+        now = _now()
+        with self._write() as conn:
+            if not self._is_active_artifact_token(
+                conn, artifact_id=artifact_id, generation_token=generation_token
+            ):
+                return None
+            row = conn.execute(
+                "SELECT coverage_warnings_json FROM material_artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            assert row is not None
+            raw = row["coverage_warnings_json"]
+            warnings, coverage = _read_artifact_coverage(raw)
+            existing = _read_quiz_checkpoint(raw)
+            if (
+                existing is not None
+                and isinstance(existing.get("planned_kc_ids"), list)
+                and existing.get("planned_kc_ids")
+            ):
+                return existing
+            checkpoint: dict[str, object] = {
+                "version": 1,
+                "planned_kc_ids": list(planned_kc_ids),
+                "total_batches": int(total_batches),
+                "completed_batches": [],
+            }
+            conn.execute(
+                """
+                UPDATE material_artifacts
+                SET coverage_warnings_json = ?, current_step = 'quiz', updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    _write_artifact_coverage(
+                        warnings,
+                        coverage,
+                        notes_checkpoint=_read_notes_checkpoint(raw),
+                        quiz_checkpoint=checkpoint,
+                        output_billing=_read_artifact_billing(raw),
+                    ),
+                    now,
+                    artifact_id,
+                ),
+            )
+            return checkpoint
+
+    def append_artifact_quiz_batch(
+        self,
+        *,
+        artifact_id: str,
+        generation_token: str,
+        batch_index: int,
+        kc_ids: list[str],
+        questions: list[dict[str, object]],
+        batch_warnings: list[str] | None = None,
+    ) -> tuple[bool, int]:
+        """单事务原子写入已通过批内审校的题目批次，绝不删除已有题目或作答记录。"""
+        now = _now()
+        with self._write() as conn:
+            if not self._is_active_artifact_token(
+                conn, artifact_id=artifact_id, generation_token=generation_token
+            ):
+                return False, 0
+            row = conn.execute(
+                "SELECT coverage_warnings_json FROM material_artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            assert row is not None
+            raw = row["coverage_warnings_json"]
+            warnings, coverage = _read_artifact_coverage(raw)
+            checkpoint = _read_quiz_checkpoint(raw) or {
+                "version": 1,
+                "planned_kc_ids": [],
+                "total_batches": 1,
+                "completed_batches": [],
+            }
+            completed = list(checkpoint.get("completed_batches") or [])
+            for item in completed:
+                if isinstance(item, dict) and int(item.get("batch_index", -1)) == batch_index:
+                    approved_count = len(_approved_quiz_question_ids(checkpoint))
+                    return True, approved_count
+
+            max_order_row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM material_quiz_questions WHERE artifact_id = ?",
+                (artifact_id,),
+            ).fetchone()
+            next_order = int(max_order_row["max_order"]) + 1 if max_order_row is not None else 1
+
+            inserted_ids: list[str] = []
+            for q in questions:
+                qid = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO material_quiz_questions (
+                        id, artifact_id, owner_id, sort_order, kc_id, q_type, stem,
+                        options_json, answer_json, explanation, pitfall, cognitive,
+                        difficulty, points, source_pages_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        qid,
+                        artifact_id,
+                        self._owner_id,
+                        next_order,
+                        str(q.get("kc_id") or ""),
+                        str(q["q_type"]),
+                        str(q["stem"]),
+                        json.dumps(q["options"], ensure_ascii=False) if q.get("options") is not None else None,
+                        json.dumps(q["answer"], ensure_ascii=False),
+                        str(q.get("explanation") or ""),
+                        str(q.get("pitfall") or ""),
+                        str(q.get("cognitive") or ""),
+                        str(q.get("difficulty") or ""),
+                        float(q.get("points") or 5),
+                        json.dumps(q.get("source_pages") or [], ensure_ascii=False),
+                        now,
+                    ),
+                )
+                inserted_ids.append(qid)
+                next_order += 1
+
+            completed.append(
+                {
+                    "batch_index": batch_index,
+                    "kc_ids": list(kc_ids),
+                    "question_ids": inserted_ids,
+                }
+            )
+            checkpoint["completed_batches"] = completed
+            if batch_warnings:
+                for w in batch_warnings:
+                    if w and w not in warnings:
+                        warnings.append(w)
+
+            conn.execute(
+                """
+                UPDATE material_artifacts
+                SET coverage_warnings_json = ?, current_step = 'quiz', updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    _write_artifact_coverage(
+                        warnings,
+                        coverage,
+                        notes_checkpoint=_read_notes_checkpoint(raw),
+                        quiz_checkpoint=checkpoint,
+                        output_billing=_read_artifact_billing(raw),
+                    ),
+                    now,
+                    artifact_id,
+                ),
+            )
+            return True, len(_approved_quiz_question_ids(checkpoint))
 
     def save_artifact_step_quiz(
         self,
@@ -2907,6 +3167,17 @@ class MaterialRepository:
                 (artifact_id,),
             ).fetchone()
             assert cur_row is not None
+            if "quiz" in mark_outputs_ready and questions_override is None:
+                existing_quiz_ckpt = _read_quiz_checkpoint(cur_row["coverage_warnings_json"])
+                if existing_quiz_ckpt is not None:
+                    expected_batches = int(existing_quiz_ckpt.get("total_batches") or 0)
+                    done_batches = {
+                        int(b["batch_index"])
+                        for b in (existing_quiz_ckpt.get("completed_batches") or [])
+                        if isinstance(b, dict) and "batch_index" in b
+                    }
+                    if expected_batches > 0 and len(done_batches) < expected_batches:
+                        return False
             previous_warnings, coverage = _read_artifact_coverage(cur_row["coverage_warnings_json"])
             coverage_warnings = list(dict.fromkeys([
                 *coverage_warnings,
@@ -2955,6 +3226,7 @@ class MaterialRepository:
                             _read_notes_checkpoint(cur_row["coverage_warnings_json"])
                             if notes_st != "ready" else None
                         ),
+                        quiz_checkpoint=_read_quiz_checkpoint(cur_row["coverage_warnings_json"]),
                         output_billing={
                             output: billing
                             for output, billing in _read_artifact_billing(
@@ -3051,16 +3323,24 @@ class MaterialRepository:
             summary = f"已检查 {len(rows)}/{page_count} 页，其中 {readable} 页可读取文字。"
             available = ["notes", "quiz", "graph"] if sufficient else []
         elif not sufficient:
-            summary = f"全书 {page_count} 页可用正文不足，可预览原件或识别扫描页。"
+            if readable > 0 and scanned:
+                summary = (
+                    f"共 {page_count} 页，其中 {readable} 页已有少量文字（{total_chars} 字），"
+                    f"{len(scanned)} 页为扫描页，直接点击生成将自动模型识图。"
+                )
+            elif scanned:
+                summary = f"共 {page_count} 页，其中 {len(scanned)} 页为扫描页，直接点击生成将自动模型识图。"
+            else:
+                summary = f"共 {page_count} 页，当前可用正文不足，可预览原件或重试识图。"
             available: list[OutputKind] = []
         elif scanned:
             summary = (
                 f"共 {page_count} 页，其中 {readable} 页可读取文字；"
-                f"第 {', '.join(str(p) for p in scanned[:6])}{' 等' if len(scanned) > 6 else ''} 页疑似扫描页。"
+                f"第 {', '.join(str(p) for p in scanned[:6])}{' 等' if len(scanned) > 6 else ''} 页待模型识图。"
             )
             available = ["notes", "quiz", "graph"]
         elif ocr_pages or excluded:
-            summary = f"共 {page_count} 页，{len(ocr_pages)} 页由 OCR 转写，{excluded} 页无需复习。"
+            summary = f"共 {page_count} 页，{len(ocr_pages)} 页已完成模型识图，{excluded} 页无需复习。"
             if formula_warn:
                 summary += "公式及图示请对照原页。"
             available = ["notes", "quiz", "graph"]

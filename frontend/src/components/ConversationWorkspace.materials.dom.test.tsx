@@ -242,7 +242,7 @@ test("会话内上传 PDF -> 部分生成失败重试 -> 章节测试留在当�
     if (url.endsWith(`/api/conversations/${cid}/materials/${mid}/generate`) && method === "POST") {
       const body = JSON.parse(String(init?.body ?? "{}")) as { outputs: string[] };
       generationBodies.push(body);
-      if (body.outputs.includes("quiz") && generationBodies.length === 3) {
+      if (body.outputs.includes("quiz") && generationBodies.length >= 2) {
         currentArtifact = makeArtifactDetail({ notesStatus: "ready", quizStatus: "ready" });
         currentArtifact.questions.push({
           ...currentArtifact.questions[0],
@@ -346,28 +346,27 @@ test("会话内上传 PDF -> 部分生成失败重试 -> 章节测试留在当�
   fireEvent.change(pdfInput, { target: { files: [file] } });
 
   await screen.findByText("静电场讲义.pdf");
-  expect(screen.queryByRole("button", { name: "生成章节笔记" })).toBeNull();
-  fireEvent.click(await screen.findByRole("button", { name: "检查文字识别" }));
-  await screen.findByRole("button", { name: "生成章节笔记" });
-  expect(checkedRanges).toEqual([{ start_page: 1, end_page: 36 }]);
+  // R014：无需先点“检查文字识别”，上传后直接提供生成按钮
+  const genNotesBtn = await screen.findByRole("button", { name: "生成章节笔记" });
   expect(generationBodies).toHaveLength(0);
 
-  fireEvent.click(screen.getByRole("button", { name: "生成章节笔记" }));
+  fireEvent.click(genNotesBtn);
   const resultCard = await screen.findByRole("region", { name: "复习成果" });
   expect(within(resultCard).getByRole("button", { name: "打开复习工作台" })).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "高斯定理核心结论" })).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
 
-  // 历史轮次的范围与当前成果不同，重试应读取原成果。随后从资料卡重试。
+  // 历史轮次的范围与当前成果不同，重试应读取原成果。
   fireEvent.click(await screen.findByRole("button", { name: "重试章节测试" }));
   await waitFor(() => expect(generationBodies).toHaveLength(2));
-  fireEvent.click((await screen.findAllByRole("button", { name: /章节测试失败 · 重试/ }))[0]);
-  await waitFor(() => expect(generationBodies).toHaveLength(3));
-  expect(generationBodies.slice(1)).toEqual([
-    { outputs: ["quiz"], start_page: 1, end_page: 36, course_hint: "大学物理" },
-    { outputs: ["quiz"], start_page: 1, end_page: 36, course_hint: "大学物理" },
-  ]);
-  fireEvent.click(await screen.findByRole("button", { name: "打开章节测试" }));
+  expect(generationBodies[1]).toEqual({
+    outputs: ["quiz"],
+    coverage_mode: "recognize",
+    start_page: 1,
+    end_page: 36,
+    course_hint: "大学物理",
+  });
+  fireEvent.click(await screen.findByRole("button", { name: /打开章节测试/ }));
   const quiz = await screen.findByRole("dialog", { name: "复习工作台" });
   const group = quiz.querySelector("[data-review-question-group]") as HTMLElement;
   await within(group).findByText(/闭合高斯面内净电荷为零时/);
@@ -586,18 +585,11 @@ test("扫描 PDF 由用户触发识别，可对照原页并按需生成", async 
   const tools = await screen.findByText("资料工具");
   expect(tools.closest("details")?.open).toBe(false);
   fireEvent.click(tools);
-  const startOcr = await screen.findByRole("button", { name: "识别扫描页" });
-  expect(screen.getByText(/共 2 页待识别/)).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "生成知识图谱" })).toBeNull();
+  // R014：扫描 PDF 直接提供生成按钮（自动触发模型识图），不再强制先点独立“识别扫描页”
+  const generateGraph = await screen.findByRole("button", { name: "生成知识图谱" });
+  expect(screen.getByText(/所选范围含 2 页扫描页，点击生成时将自动模型识图/)).toBeTruthy();
   expect(submittedPages).toEqual([]);
 
-  fireEvent.click(startOcr);
-  const generateGraph = await screen.findByRole("button", { name: "生成知识图谱" });
-  expect(submittedPages).toEqual([[1, 2]]);
-  fireEvent.change(screen.getByLabelText("识别文字页码"), { target: { value: "2" } });
-  fireEvent.click(screen.getByRole("button", { name: "查看识别文字" }));
-  await screen.findByText("第二页概率题正文");
-  expect(screen.getByRole("link", { name: "对照原页" }).getAttribute("href")).toBe(`/api/materials/pdfs/${mid}/file#page=2`);
   fireEvent.click(generateGraph);
   await waitFor(() => expect(fetchMock.mock.calls.some(([url]) =>
     String(url).endsWith(`/api/conversations/${cid}/materials/${mid}/generate`)
@@ -897,4 +889,144 @@ test("资料进度请求限流后退避，生成完成后结束轮询", async ()
     unmount?.();
     vi.useRealTimers();
   }
+});
+
+test("R014：工作台分批补题时终态先返回、迟到的旧批次不倒退覆盖终态", async () => {
+  const partialArt = {
+    ...makeArtifactDetail({ notesStatus: "none", quizStatus: "none", graphStatus: "none" }),
+    status: "generating" as const,
+    quiz_status: "generating" as const,
+    quiz_partial_ready: true,
+    questions: [makeArtifactDetail({ quizStatus: "ready" }).questions[0]],
+  };
+  const finalArt = {
+    ...makeArtifactDetail({ notesStatus: "none", quizStatus: "ready", graphStatus: "none" }),
+    quiz_partial_ready: false,
+    questions: [
+      makeArtifactDetail({ quizStatus: "ready" }).questions[0],
+      {
+        ...makeArtifactDetail({ quizStatus: "ready" }).questions[0],
+        id: "77777777-7777-4777-8777-777777777777",
+        sort_order: 2,
+        stem: "第二批补齐的终态测试题",
+      },
+    ],
+  };
+
+  let progressStep = 0;
+  let artifactGetCount = 0;
+  let resolveStaleBatch!: (res: Response) => void;
+  let resolveFinalBatch!: (res: Response) => void;
+
+  const item = makeMaterialItem({
+    artifactSummary: {
+      id: aid,
+      material_id: mid,
+      start_page: 1,
+      end_page: 36,
+      rule_version: "exampass-v5",
+      course_hint: "大学物理",
+      title: "静电场与高斯定理",
+      is_sample: false,
+      status: "generating",
+      current_step: "quiz",
+      requested_outputs: ["quiz"],
+      notes_status: "none",
+      notes_error_code: null,
+      notes_error_message: null,
+      quiz_status: "generating",
+      quiz_partial_ready: true,
+      quiz_error_code: null,
+      quiz_error_message: null,
+      graph_status: "none",
+      graph_error_code: null,
+      graph_error_message: null,
+      question_count: 1,
+      conversation_id: cid,
+      error_code: null,
+      error_message: null,
+      created_at: date,
+      updated_at: date,
+    },
+  });
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.endsWith("/api/usage")) return Response.json(makeUsage());
+    if (url.endsWith("/api/papers")) return Response.json({ items: [] });
+    if (url.endsWith("/api/conversations")) {
+      return Response.json({
+        items: [{ id: cid, title: "分批防乱序会话", created_at: date, updated_at: date }],
+        total: 1,
+      });
+    }
+    if (url.endsWith(`/api/conversations/${cid}`)) {
+      return Response.json(makeDetail([item]));
+    }
+    if (url.endsWith(`/api/conversations/${cid}/materials/progress`)) {
+      progressStep += 1;
+      if (progressStep === 1) {
+        return Response.json({
+          conversation_id: cid,
+          items: [{
+            task_id: "t-batch",
+            conversation_id: cid,
+            material_id: mid,
+            material_name: "静电场讲义.pdf",
+            artifact_id: aid,
+            kind: "generate",
+            start_page: 1,
+            end_page: 36,
+            outputs: ["quiz"],
+            stage: "quiz",
+            stage_label: "已出 2 题，继续生成下一批",
+            batch_current: 2,
+            batch_total: 2,
+            quiz_done_count: 2,
+            ocr_done: 0,
+            ocr_total: 0,
+            ocr_failed_pages: [],
+            updated_at: date,
+          }],
+          chat_turn_request_id: "t-batch",
+        });
+      }
+      return Response.json({ conversation_id: cid, items: [], chat_turn_request_id: null });
+    }
+    if (url.endsWith(`/api/materials/artifacts/${aid}`)) {
+      artifactGetCount += 1;
+      if (artifactGetCount === 1) return Response.json(partialArt);
+      if (artifactGetCount === 2) {
+        return await new Promise<Response>((resolve) => {
+          resolveStaleBatch = resolve;
+        });
+      }
+      return await new Promise<Response>((resolve) => {
+        resolveFinalBatch = resolve;
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<ConversationWorkspace downloads={{}} onDownload={vi.fn()} onOpenRecord={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: /分批防乱序会话/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /先做已出 1 题/ }));
+  await screen.findByText(/章节测试 · 1 题/);
+
+  // 等待批次刷新（第 2 次 getArtifact）与收尾刷新（第 3 次 getArtifact）先后发出
+  await waitFor(() => expect(artifactGetCount).toBeGreaterThanOrEqual(3), { timeout: 5000 });
+
+  // 终态（第 3 次）先返回：显示 2 题，后台生成徽章消失
+  await act(async () => {
+    resolveFinalBatch(Response.json(finalArt));
+  });
+  await screen.findByText(/章节测试 · 2 题/);
+
+  // 较早的批次请求（第 2 次）迟到返回：绝不能把工作台倒退回 1 题
+  await act(async () => {
+    resolveStaleBatch(Response.json(partialArt));
+  });
+  expect(screen.getByText(/章节测试 · 2 题/)).toBeTruthy();
+  expect(screen.queryByText(/正在后台生成下一批/)).toBeNull();
 });

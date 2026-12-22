@@ -63,6 +63,7 @@ from app.materials.models import (
     GraphNoteView,
     MaterialDetailResponse,
     MaterialLibraryItem,
+    extract_skeleton_preview,
     MaterialListResponse,
     MaterialPageView,
     MaterialProgressItem,
@@ -109,6 +110,24 @@ from app.quota.gate import UsageGate
 from app.quota.transport import bind_actor
 
 
+_MAX_AUTO_OCR_PAGES_PER_TASK = 20
+
+_STAGE_DISPLAY_NAMES: dict[str, str] = {
+    "checking_text": "检查资料文字",
+    "ocr": "识别扫描页",
+    "skeleton": "整理知识点",
+    "notes": "生成章节笔记",
+    "quiz": "生成章节测试",
+    "review": "审校测试题",
+    "graph": "生成知识图谱",
+}
+
+
+def _friendly_stage_prefix(step: str) -> str:
+    label = _STAGE_DISPLAY_NAMES.get(step)
+    return f"{label}时：" if label else ""
+
+
 class MaterialService:
     # 进程内正在执行模型生成的 guide_id 集合，用于删除冲突保护
     _active_generations: set[str] = set()
@@ -134,14 +153,17 @@ class MaterialService:
         cls,
         task_id: str,
         *,
+        artifact_id: str | None = None,
         stage: str | None = None,
         stage_label: str | None = None,
         batch_current: int | None = None,
         batch_total: int | None = None,
+        quiz_done_count: int | None = None,
         ocr_done: int | None = None,
         ocr_total: int | None = None,
         ocr_failed_pages: list[int] | None = None,
         outputs: list[OutputKind] | None = None,
+        skeleton_preview: list[Any] | None = None,
     ) -> None:
         with cls._progress_lock:
             entry = cls._progress_tasks.get(task_id)
@@ -152,14 +174,17 @@ class MaterialService:
                 owner_id,
                 item.model_copy(
                     update={
+                        **({"artifact_id": artifact_id} if artifact_id is not None else {}),
                         **({"stage": stage} if stage is not None else {}),
                         **({"stage_label": stage_label} if stage_label is not None else {}),
                         **({"batch_current": batch_current} if batch_current is not None else {}),
                         **({"batch_total": batch_total} if batch_total is not None else {}),
+                        **({"quiz_done_count": quiz_done_count} if quiz_done_count is not None else {}),
                         **({"ocr_done": ocr_done} if ocr_done is not None else {}),
                         **({"ocr_total": ocr_total} if ocr_total is not None else {}),
                         **({"ocr_failed_pages": list(ocr_failed_pages)} if ocr_failed_pages is not None else {}),
                         **({"outputs": outputs} if outputs is not None else {}),
+                        **({"skeleton_preview": list(skeleton_preview)} if skeleton_preview is not None else {}),
                         "updated_at": datetime.now(timezone.utc),
                     }
                 ),
@@ -429,6 +454,7 @@ class MaterialService:
         *,
         conversation_id: str | None = None,
         frozen_context: tuple[str, int, Any | None] | None = None,
+        on_page_done: Callable[[int, int], None] | None = None,
     ) -> MaterialOcrResponse:
         mat = self._repo.get_material(material_id)
         if not page_numbers or len(page_numbers) > MAX_OCR_PAGES_PER_REQUEST:
@@ -546,6 +572,8 @@ class MaterialService:
                                         ocr_done=idx,
                                         ocr_failed_pages=[f.page_no for f in failures],
                                     )
+                                if on_page_done is not None:
+                                    on_page_done(idx, len(missing))
                                 continue
                             except MaterialInvalidError as exc:
                                 self._repo.save_parsed_pages(mat.id, [FailedOcrPage(**asdict(original[page_no]))])
@@ -556,6 +584,8 @@ class MaterialService:
                                         ocr_done=idx,
                                         ocr_failed_pages=[f.page_no for f in failures],
                                     )
+                                if on_page_done is not None:
+                                    on_page_done(idx, len(missing))
                                 continue
                             self._repo.save_parsed_pages(mat.id, [page])
                             (excluded if isinstance(page, ExcludedOcrPage) else recognized).append(page_no)
@@ -565,6 +595,8 @@ class MaterialService:
                                     ocr_done=idx,
                                     ocr_failed_pages=[f.page_no for f in failures],
                                 )
+                            if on_page_done is not None:
+                                on_page_done(idx, len(missing))
             return MaterialOcrResponse(
                 recognized_pages=recognized,
                 excluded_pages=excluded,
@@ -1019,7 +1051,7 @@ class MaterialService:
         conversation_id: str | None = None,
     ) -> StudyFromArtifactQuestionResponse:
         art = self._repo.get_artifact_detail(artifact_id)
-        if art.quiz_status != "ready":
+        if art.quiz_status != "ready" and not art.quiz_partial_ready:
             raise MaterialConflictError("章节测试尚未生成完成，请稍候完成后再操作。")
         target_conv_id = conversation_id or art.conversation_id
         if not target_conv_id:
@@ -1028,6 +1060,7 @@ class MaterialService:
             conversation_id=conversation_id, artifact_id=artifact_id
         ):
             raise GuideNotFoundError("该复习产物未关联到当前学习会话。")
+        self._repo.get_quiz_question_row(artifact_id, question_id)
         if not any(q.id == question_id for q in art.questions):
             raise GuideNotFoundError("测试题目不存在。")
         if mode == "evaluate":
@@ -1172,14 +1205,16 @@ class MaterialService:
         outputs: list[OutputKind] | tuple[OutputKind, ...] | None = None,
         conversation_id: str | None = None,
         progress_callback: Callable[[str, str], None] | None = None,
-        coverage_mode: ArtifactInputMode = "full",
+        coverage_mode: ArtifactInputMode = "recognize",
+        task_id: str | None = None,
+        on_quiz_partial_ready: Callable[[ArtifactDetailView], None] | None = None,
     ) -> ArtifactDetailView:
         target_outputs = _normalize_outputs(outputs)
         mat = self._repo.get_material(material_id)
         self._validate_page_range(
             page_count=mat.page_count, start_page=start_page, end_page=end_page
         )
-        task_id = f"gen:{uuid.uuid4()}"
+        task_id = task_id or f"gen:{uuid.uuid4()}"
 
         def _report(stage: str, stage_label: str) -> None:
             self._update_progress(task_id, stage=stage, stage_label=stage_label)
@@ -1222,20 +1257,47 @@ class MaterialService:
             rule_version, coverage, pages = bind_inputs(EXAMPASS_RULE_VERSION, pages)
             if coverage.missing_pages and coverage_mode == "recognize":
                 missing = coverage.missing_pages
+                if len(missing) > _MAX_AUTO_OCR_PAGES_PER_TASK:
+                    readability_over = build_readability_report(mat.id, start_page, end_page, pages)
+                    raise MaterialCoverageRequiredError(
+                        missing,
+                        can_generate_partial=readability_over.sufficient,
+                        over_budget=True,
+                        message=(
+                            f"所选范围包含 {len(missing)} 页扫描页，单次自动识图最多 {_MAX_AUTO_OCR_PAGES_PER_TASK} 页，"
+                            "请缩小页码范围，或先用已有文字继续生成。"
+                        ),
+                    )
                 failures: list[int] = []
-                _report("ocr", "补齐所选页")
+                _report("ocr", "识别扫描页")
                 self._update_progress(task_id, ocr_done=0, ocr_total=len(missing))
                 ocr_ctx = _ensure_frozen_ctx()
                 for offset in range(0, len(missing), MAX_OCR_PAGES_PER_REQUEST):
                     batch = missing[offset : offset + MAX_OCR_PAGES_PER_REQUEST]
+
+                    def _on_ocr_page(page_idx_in_batch: int, _batch_len: int, _off: int = offset) -> None:
+                        done_so_far = _off + page_idx_in_batch
+                        self._update_progress(
+                            task_id,
+                            stage="ocr",
+                            stage_label=f"识别扫描页（已完成 {done_so_far}/{len(missing)} 页）",
+                            ocr_done=done_so_far,
+                            ocr_total=len(missing),
+                            ocr_failed_pages=failures,
+                        )
+                        if progress_callback is not None:
+                            progress_callback("ocr", f"识别扫描页（已完成 {done_so_far}/{len(missing)} 页）")
+
                     result = await self.recognize_pages(
-                        mat.id, batch, frozen_context=ocr_ctx
+                        mat.id,
+                        batch,
+                        frozen_context=ocr_ctx,
+                        on_page_done=_on_ocr_page,
                     )
                     failures.extend(failure.page_no for failure in result.failures)
-                    if conversation_id:
-                        self._update_progress(
-                            task_id, ocr_done=offset + len(batch), ocr_failed_pages=failures
-                        )
+                    self._update_progress(
+                        task_id, ocr_done=offset + len(batch), ocr_failed_pages=failures
+                    )
                 refreshed = await self._ensure_pages_parsed(
                     mat.id, mat.stored_name, start_page, end_page
                 )
@@ -1291,13 +1353,22 @@ class MaterialService:
 
             target_outputs = acquire.generation_outputs or target_outputs
             course_hint = acquire.generation_course_hint or course_hint
-            self._update_progress(task_id, outputs=list(target_outputs))
+            self._update_progress(
+                task_id,
+                artifact_id=acquire.artifact_id,
+                outputs=list(target_outputs),
+                skeleton_preview=extract_skeleton_preview(acquire.existing_skeleton),
+            )
             token = acquire.generation_token
             self._active_generations.add(acquire.artifact_id)
             current_step = acquire.current_step
             notes_saved_count = 0
             notes_total_batches = 0
             notes_active_batch = 0
+            quiz_saved_count = 0
+            quiz_total_batches = 0
+            quiz_active_batch = 0
+            partial_notified = False
             need_notes = "notes" in target_outputs and acquire.notes_status != "ready"
             need_quiz = "quiz" in target_outputs and acquire.quiz_status != "ready"
             need_graph = "graph" in target_outputs and acquire.graph_status != "ready"
@@ -1378,6 +1449,11 @@ class MaterialService:
                             next_step=next_step,
                         ):
                             raise MaterialConflictError("资料状态已变更，请刷新后重试。")
+                        self._update_progress(
+                            task_id,
+                            artifact_id=acquire.artifact_id,
+                            skeleton_preview=extract_skeleton_preview(skeleton),
+                        )
                     elif need_graph and graph_tree is None:
                         _report("graph", "生成知识图谱")
                         graph_tree = skeleton_to_graph_tree(skeleton)
@@ -1517,42 +1593,229 @@ class MaterialService:
 
                     if need_quiz:
                         assert generator is not None
-                        if not questions:
-                            current_step = "quiz"
-                            _report("quiz", "生成章节测试")
+                        supports_batched_quiz = (
+                            hasattr(generator, "plan_quiz_batches")
+                            and hasattr(generator, "generate_quiz_batch_items")
+                            and (acquire.existing_quiz_checkpoint is not None or not questions)
+                        )
+                        if supports_batched_quiz:
+                            knowledge_points, batches = generator.plan_quiz_batches(
+                                start_page=start_page,
+                                end_page=end_page,
+                                skeleton=skeleton,
+                            )
+                            planned_kc_ids = [
+                                str(point["id"])
+                                for batch in batches
+                                for point in batch
+                            ]
+                            quiz_total_batches = len(batches)
+                            ckpt = self._repo.init_artifact_quiz_plan(
+                                artifact_id=acquire.artifact_id,
+                                generation_token=token,
+                                planned_kc_ids=planned_kc_ids,
+                                total_batches=quiz_total_batches,
+                            )
+                            if ckpt is None:
+                                raise MaterialConflictError("资料状态已变更，请刷新后重试。")
+                            saved_planned_ids = [
+                                str(kc_id)
+                                for kc_id in (ckpt.get("planned_kc_ids") or [])
+                                if isinstance(kc_id, str) and kc_id in knowledge_points
+                            ]
+                            if saved_planned_ids:
+                                batch_size = max(1, len(batches[0])) if batches else 4
+                                saved_points = [knowledge_points[kc_id] for kc_id in saved_planned_ids]
+                                batches = [
+                                    saved_points[i : i + batch_size]
+                                    for i in range(0, len(saved_points), batch_size)
+                                ]
+                                quiz_total_batches = len(batches)
+                            completed_indices = {
+                                int(item["batch_index"])
+                                for item in (ckpt.get("completed_batches") or [])
+                                if isinstance(item, dict) and "batch_index" in item
+                            }
+                            approved_ids = {
+                                str(qid)
+                                for item in (ckpt.get("completed_batches") or [])
+                                if isinstance(item, dict)
+                                for qid in (item.get("question_ids") or [])
+                                if isinstance(qid, str)
+                            }
+                            quiz_saved_count = len(approved_ids)
+                            prior_stems = [
+                                str(q.get("stem") or "")
+                                for q in questions
+                                if str(q.get("id") or "") in approved_ids
+                            ]
+                            covered_kc_ids: set[str] = {
+                                str(q.get("kc_id") or "")
+                                for q in questions
+                                if str(q.get("id") or "") in approved_ids and q.get("kc_id")
+                            }
+                            review_sig = inspect.signature(generator.review_and_refine)
+                            accepts_skip_warn = "skip_uncovered_warning" in review_sig.parameters
+
+                            for batch_idx, batch in enumerate(batches):
+                                batch_no = batch_idx + 1
+                                if batch_idx in completed_indices:
+                                    continue
+                                quiz_active_batch = batch_no
+                                current_step = "quiz"
+                                stage_label = (
+                                    f"生成第 {batch_no}/{quiz_total_batches} 批测试题"
+                                    if quiz_total_batches > 1
+                                    else "生成章节测试"
+                                )
+                                self._update_progress(
+                                    task_id,
+                                    stage="quiz",
+                                    stage_label=stage_label,
+                                    batch_current=batch_no,
+                                    batch_total=quiz_total_batches,
+                                    quiz_done_count=quiz_saved_count,
+                                )
+                                if progress_callback is not None:
+                                    progress_callback("quiz", stage_label)
+                                if self._usage_gate is not None:
+                                    self._usage_gate.ensure_available(
+                                        self._repo.owner_id, billing_source=billing_source
+                                    )
+                                batch_items, supplied_pages = await generator.generate_quiz_batch_items(
+                                    display_name=mat.display_name,
+                                    start_page=start_page,
+                                    end_page=end_page,
+                                    batch=batch,
+                                    batch_no=batch_no,
+                                    total_batches=quiz_total_batches,
+                                    knowledge_points=knowledge_points,
+                                    pages=pages,
+                                    course_hint=course_hint,
+                                    prior_stems=prior_stems,
+                                )
+                                current_step = "review"
+                                review_label = (
+                                    f"审校第 {batch_no}/{quiz_total_batches} 批测试题"
+                                    if quiz_total_batches > 1
+                                    else "审校测试题"
+                                )
+                                self._update_progress(
+                                    task_id,
+                                    stage="review",
+                                    stage_label=review_label,
+                                    batch_current=batch_no,
+                                    batch_total=quiz_total_batches,
+                                    quiz_done_count=quiz_saved_count,
+                                )
+                                if progress_callback is not None:
+                                    progress_callback("review", review_label)
+                                if self._usage_gate is not None:
+                                    self._usage_gate.ensure_available(
+                                        self._repo.owner_id, billing_source=billing_source
+                                    )
+                                review_kwargs: dict[str, object] = {}
+                                if accepts_skip_warn:
+                                    review_kwargs["skip_uncovered_warning"] = True
+                                batch_warnings, reviewed_batch = await generator.review_and_refine(
+                                    display_name=mat.display_name,
+                                    start_page=start_page,
+                                    end_page=end_page,
+                                    skeleton=skeleton,
+                                    questions=batch_items,
+                                    pages=supplied_pages or pages,
+                                    **review_kwargs,  # type: ignore[arg-type]
+                                )
+                                ok, total_saved = self._repo.append_artifact_quiz_batch(
+                                    artifact_id=acquire.artifact_id,
+                                    generation_token=token,
+                                    batch_index=batch_idx,
+                                    kc_ids=[str(p["id"]) for p in batch],
+                                    questions=reviewed_batch,
+                                    batch_warnings=batch_warnings,
+                                )
+                                if not ok:
+                                    raise MaterialConflictError("资料状态已变更，请刷新后重试。")
+                                quiz_saved_count = total_saved
+                                for item in reviewed_batch:
+                                    prior_stems.append(str(item.get("stem") or ""))
+                                    if item.get("kc_id"):
+                                        covered_kc_ids.add(str(item["kc_id"]))
+                                for w in batch_warnings:
+                                    if w and w not in review_warnings:
+                                        review_warnings.append(w)
+                                self._update_progress(
+                                    task_id,
+                                    stage="quiz",
+                                    stage_label=(
+                                        f"已出 {quiz_saved_count} 题，继续生成下一批"
+                                        if batch_no < quiz_total_batches
+                                        else f"已完成全部 {quiz_saved_count} 题"
+                                    ),
+                                    batch_current=batch_no,
+                                    batch_total=quiz_total_batches,
+                                    quiz_done_count=quiz_saved_count,
+                                )
+                                if (
+                                    not partial_notified
+                                    and on_quiz_partial_ready is not None
+                                    and batch_no < quiz_total_batches
+                                    and quiz_saved_count > 0
+                                ):
+                                    partial_notified = True
+                                    try:
+                                        on_quiz_partial_ready(result_view(reused=False))
+                                    except Exception:
+                                        pass
+                            all_ids = {
+                                str(kc["id"])
+                                for ch in skeleton.get("chapters", [])
+                                for kc in ch.get("kcs", [])
+                                if kc.get("id")
+                            }
+                            uncovered = all_ids - covered_kc_ids
+                            if uncovered:
+                                review_warnings.append(
+                                    f"章节测试尚未覆盖 {len(uncovered)} 个知识点，可结合资料原页复习。"
+                                )
+                            patched_questions = None
+                        else:
+                            if not questions:
+                                current_step = "quiz"
+                                _report("quiz", "生成章节测试")
+                                if self._usage_gate is not None:
+                                    self._usage_gate.ensure_available(
+                                        self._repo.owner_id, billing_source=billing_source
+                                    )
+                                questions = await generator.generate_questions(
+                                    display_name=mat.display_name,
+                                    start_page=start_page,
+                                    end_page=end_page,
+                                    skeleton=skeleton,
+                                    pages=pages,
+                                    course_hint=course_hint,
+                                )
+                                if not self._repo.save_artifact_step_quiz(
+                                    artifact_id=acquire.artifact_id,
+                                    generation_token=token,
+                                    questions=questions,
+                                ):
+                                    raise MaterialConflictError("资料状态已变更，请刷新后重试。")
+
+                            current_step = "review"
+                            _report("review", "审校测试题")
                             if self._usage_gate is not None:
                                 self._usage_gate.ensure_available(
                                     self._repo.owner_id, billing_source=billing_source
                                 )
-                            questions = await generator.generate_questions(
+                            review_warnings, patched_questions = await generator.review_and_refine(
                                 display_name=mat.display_name,
                                 start_page=start_page,
                                 end_page=end_page,
                                 skeleton=skeleton,
-                                pages=pages,
-                                course_hint=course_hint,
-                            )
-                            if not self._repo.save_artifact_step_quiz(
-                                artifact_id=acquire.artifact_id,
-                                generation_token=token,
                                 questions=questions,
-                            ):
-                                raise MaterialConflictError("资料状态已变更，请刷新后重试。")
-
-                        current_step = "review"
-                        _report("review", "审校")
-                        if self._usage_gate is not None:
-                            self._usage_gate.ensure_available(
-                                self._repo.owner_id, billing_source=billing_source
+                                pages=pages,
                             )
-                        review_warnings, patched_questions = await generator.review_and_refine(
-                            display_name=mat.display_name,
-                            start_page=start_page,
-                            end_page=end_page,
-                            skeleton=skeleton,
-                            questions=questions,
-                            pages=pages,
-                        )
 
                 all_warnings: list[str] = list(acquire.existing_coverage_warnings)
                 if readability.affected_pages:
@@ -1588,14 +1851,18 @@ class MaterialService:
                 batch_hint = (
                     f"（第 {notes_active_batch}/{notes_total_batches} 批，已保存 {notes_saved_count} 批，可点击重试继续）"
                     if notes_total_batches > 1 and notes_active_batch > 0
-                    else ""
+                    else (
+                        f"（已保存 {quiz_saved_count} 道测试题，可先作答或点击重试继续生成）"
+                        if quiz_saved_count > 0
+                        else ""
+                    )
                 )
                 self._repo.fail_artifact_generation(
                     artifact_id=acquire.artifact_id,
                     generation_token=token,
                     failed_step=current_step,
                     error_code=exc.code,
-                    error_message=f"[{current_step}] {exc.message}{batch_hint}",
+                    error_message=f"{_friendly_stage_prefix(current_step)}{exc.message}{batch_hint}",
                 )
                 if billing_source == "personal" and self._is_fatal_personal_error(exc):
                     raise PersonalApiError(
@@ -1607,28 +1874,36 @@ class MaterialService:
                 batch_hint = (
                     f"已完成 {notes_saved_count}/{notes_total_batches} 批，"
                     if notes_total_batches > 1 and notes_saved_count > 0
-                    else ""
+                    else (
+                        f"已保存 {quiz_saved_count} 道测试题，"
+                        if quiz_saved_count > 0
+                        else ""
+                    )
                 )
                 self._repo.fail_artifact_generation(
                     artifact_id=acquire.artifact_id,
                     generation_token=token,
                     failed_step=current_step,
                     error_code="CANCELLED",
-                    error_message=f"[{current_step}] 生成任务已取消，{batch_hint}可点击重试从当前步骤继续。",
+                    error_message=f"{_friendly_stage_prefix(current_step)}生成任务已停止，{batch_hint}可点击重试从当前进度继续。",
                 )
                 raise
             except Exception as exc:
                 batch_hint = (
                     f"（第 {notes_active_batch}/{notes_total_batches} 批，已保存 {notes_saved_count} 批）"
                     if notes_total_batches > 1 and notes_active_batch > 0
-                    else ""
+                    else (
+                        f"（已保存 {quiz_saved_count} 道测试题）"
+                        if quiz_saved_count > 0
+                        else ""
+                    )
                 )
                 self._repo.fail_artifact_generation(
                     artifact_id=acquire.artifact_id,
                     generation_token=token,
                     failed_step=current_step,
                     error_code="GENERATE_FAILED",
-                    error_message=f"[{current_step}] {exc}{batch_hint}",
+                    error_message=f"{_friendly_stage_prefix(current_step)}{exc}{batch_hint}",
                 )
                 raise
             finally:

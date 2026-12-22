@@ -153,13 +153,46 @@ describe("F017 Fix-005 前端定向回归", () => {
       />,
     );
 
-    const btn = screen.getByRole("button", { name: "检查文字识别" });
+    // R014：新资料无需强制先点“检查文字识别”，直接点击生成即自动识图
+    const onGenerate = vi.fn();
+    render(
+      <ConversationMaterialPanel
+        items={[
+          {
+            material: {
+              id: "mat-scan-2",
+              display_name: "线性代数扫描讲义2.pdf",
+              size_bytes: 10240,
+              page_count: 4,
+              file_sha256: "sha-scan-2",
+              dedicated_conversation_id: null,
+              is_exam: false,
+              created_at: "2026-11-20T00:00:00Z",
+              updated_at: "2026-11-20T00:00:00Z",
+            },
+            readability: null,
+            attached_at: "2026-11-20T00:00:00Z",
+            artifacts: [],
+          },
+        ]}
+        generatingKey={null}
+        recognizingId={null}
+        checkingReadabilityId={null}
+        onRecognize={vi.fn()}
+        onCheckReadability={onCheck}
+        quotaBlocked={false}
+        onGenerate={onGenerate}
+        onOpenArtifact={vi.fn()}
+        onDetach={vi.fn()}
+      />,
+    );
+    const btn = screen.getAllByRole("button", { name: "生成章节测试" })[1];
     fireEvent.click(btn);
-    expect(onCheck).toHaveBeenCalledWith("mat-scan-1", 1, 4);
+    expect(onGenerate).toHaveBeenCalledWith("mat-scan-2", ["quiz"], 1, 4, undefined, "recognize");
   });
 
-  test("60 页 PDF 前 40 页都是扫描件，仍可切到第 41–60 页检查文字", () => {
-    const onCheck = vi.fn();
+  test("60 页 PDF 前 40 页都是扫描件，仍可切到第 41–60 页直接生成", () => {
+    const onGenerate = vi.fn();
     const checkedFirst40 = Array.from({ length: 40 }, (_, i) => i + 1);
     render(
       <ConversationMaterialPanel
@@ -197,26 +230,22 @@ describe("F017 Fix-005 前端定向回归", () => {
         recognizingId={null}
         checkingReadabilityId={null}
         onRecognize={vi.fn()}
-        onCheckReadability={onCheck}
+        onCheckReadability={vi.fn()}
         quotaBlocked={false}
-        onGenerate={vi.fn()}
+        onGenerate={onGenerate}
         onOpenArtifact={vi.fn()}
         onDetach={vi.fn()}
       />,
     );
 
-    // 默认页段 1-40 已全部检查，按钮不出现
-    expect(screen.queryByRole("button", { name: "检查文字识别" })).toBeNull();
-
-    // 切换到第 41-60 页，按钮应立刻出现并可触发检查
     const startInput = screen.getByLabelText("高数教材60页.pdf 起始页") as HTMLInputElement;
     const endInput = screen.getByLabelText("高数教材60页.pdf 结束页") as HTMLInputElement;
     fireEvent.change(endInput, { target: { value: "60" } });
     fireEvent.change(startInput, { target: { value: "41" } });
 
-    const btn = screen.getByRole("button", { name: "检查文字识别" });
+    const btn = screen.getByRole("button", { name: "生成章节笔记" });
     fireEvent.click(btn);
-    expect(onCheck).toHaveBeenCalledWith("mat-60p", 41, 60);
+    expect(onGenerate).toHaveBeenCalledWith("mat-60p", ["notes"], 41, 60, undefined, "recognize");
   });
 });
 

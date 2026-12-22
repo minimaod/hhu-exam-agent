@@ -2601,10 +2601,13 @@ class ConversationRepository:
             if conversation is None:
                 raise ConversationNotFoundError("会话不存在。")
 
-            next_seq = connection.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_turns WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()[0]
+            existing_turn = connection.execute(
+                """
+                SELECT id FROM conversation_turns
+                WHERE conversation_id = ? AND request_id = ?
+                """,
+                (conversation_id, request_id),
+            ).fetchone()
 
             title = conversation["title"]
             if title == DEFAULT_TITLE and title_hint:
@@ -2614,24 +2617,38 @@ class ConversationRepository:
                 "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
                 (title, now, conversation_id),
             )
-            connection.execute(
-                """
-                INSERT INTO conversation_turns (
-                    conversation_id, request_id, seq, query, status,
-                    kind, input_json, output_json, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, 'completed', 'dynamic', ?, ?, ?, ?)
-                """,
-                (
-                    conversation_id,
-                    request_id,
-                    next_seq,
-                    query,
-                    canonical,
-                    output_json,
-                    now,
-                    now,
-                ),
-            )
+            if existing_turn is not None:
+                connection.execute(
+                    """
+                    UPDATE conversation_turns
+                    SET output_json = ?, status = 'completed', finished_at = ?
+                    WHERE conversation_id = ? AND request_id = ?
+                    """,
+                    (output_json, now, conversation_id, request_id),
+                )
+            else:
+                next_seq = connection.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_turns WHERE conversation_id = ?",
+                    (conversation_id,),
+                ).fetchone()[0]
+                connection.execute(
+                    """
+                    INSERT INTO conversation_turns (
+                        conversation_id, request_id, seq, query, status,
+                        kind, input_json, output_json, started_at, finished_at
+                    ) VALUES (?, ?, ?, ?, 'completed', 'dynamic', ?, ?, ?, ?)
+                    """,
+                    (
+                        conversation_id,
+                        request_id,
+                        next_seq,
+                        query,
+                        canonical,
+                        output_json,
+                        now,
+                        now,
+                    ),
+                )
         return request_id
 
     def _find_record_by_root(

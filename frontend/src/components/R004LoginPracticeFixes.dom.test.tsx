@@ -471,7 +471,7 @@ describe("R004 登录与做题体验返修", () => {
         onDetach={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "查看已有章节笔记" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开章节笔记" }));
     expect(onOpenArtifact).toHaveBeenCalledWith("art-ready-1", "大学物理讲义.pdf", 36, "notes");
     expect(onGenerate).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "章节测试生成中…" })).toBeTruthy();
@@ -631,7 +631,7 @@ describe("R004 登录与做题体验返修", () => {
 
     // 旧版笔记已过期，顶部仍显示“生成章节笔记”并触发生成，不误打开旧版
     fireEvent.click(screen.getByRole("button", { name: "生成章节笔记" }));
-    expect(onGenerate).toHaveBeenCalledWith("mat-ocr-1", ["notes"], 1, 10, undefined, undefined);
+    expect(onGenerate).toHaveBeenCalledWith("mat-ocr-1", ["notes"], 1, 10, undefined, "recognize");
     expect(onOpenArtifact).not.toHaveBeenCalled();
 
     // 新版测试正在生成时，顶部优先显示禁用态“章节测试生成中…”，不优先打开旧版

@@ -389,8 +389,8 @@ describe("F017 Fix-009：学习记忆公式、会话计数与 PDF 成果交互",
       },
     ];
 
-    // 所选范围有扫描页，先识别再生成章节笔记。
-    fireEvent.click(screen.getByRole("button", { name: "识别并生成章节笔记" }));
+    // R014：所选范围有扫描页时，直接点击“生成章节笔记”即自动模型识图并生成。
+    fireEvent.click(screen.getByRole("button", { name: "生成章节笔记" }));
     const banner = await screen.findByTestId("material-progress-banner");
     expect(within(banner).getByText(/静电场讲义\.pdf/)).toBeTruthy();
     expect(within(banner).getByText(/章节笔记/)).toBeTruthy();
@@ -759,11 +759,12 @@ describe("F017 Fix-009：学习记忆公式、会话计数与 PDF 成果交互",
     const itemA: ConversationMaterialItem = {
       material: {
         id: mid,
-        display_name: "扫描卷.pdf",
+        display_name: "扫描讲义.pdf",
         size_bytes: 1024,
         page_count: 2,
         file_sha256: "c".repeat(64),
         dedicated_conversation_id: null,
+        is_exam: false,
         created_at: date,
         updated_at: date,
       },
@@ -773,9 +774,13 @@ describe("F017 Fix-009：学习记忆公式、会话计数与 PDF 成果交互",
         readable_pages: 0,
         total_chars: 0,
         scanned_pages: [1, 2],
+        pages: [
+          { page_no: 1, status: "ocr_failed", needs_review: false },
+          { page_no: 2, status: "ocr_failed", needs_review: false },
+        ],
         formula_warning_pages: [],
         sufficient: false,
-        summary: "2 页待识别",
+        summary: "2 页识别失败",
         available_outputs: [],
       },
       artifacts: [],
@@ -827,7 +832,7 @@ describe("F017 Fix-009：学习记忆公式、会话计数与 PDF 成果交互",
     render(<ConversationWorkspace downloads={{}} onDownload={vi.fn()} onOpenRecord={vi.fn()} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /会话A/ }));
-    fireEvent.click(await screen.findByRole("button", { name: "识别扫描页" }));
+    fireEvent.click(await screen.findByRole("button", { name: "重试这 2 页" }));
 
     // 切换到 B，此时 B 的详情还在加载中
     switchedToB = true;

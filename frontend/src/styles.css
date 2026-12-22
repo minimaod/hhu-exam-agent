@@ -576,10 +576,14 @@ select.field-control::picker-icon { display: none; }
 .composer-shortcuts { flex: 1 0 140px; }
 .composer-actions { display: flex; align-items: center; gap: 7px; margin-left: auto; }
 
-.archive-filters { display: flex; align-items: end; gap: 8px; }
-.archive-search { flex: 1; min-width: 0; }
+.archive-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.archive-search { flex: 1 1 200px; min-width: 0; }
 .archive-type { width: 145px; }
 .archive-filters .primary-button { min-height: 38px; }
+@media (max-width: 520px) {
+  .archive-search { flex: 1 1 100%; }
+  .archive-type { flex: 1 1 120px; width: auto; }
+}
 .course-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
 .course-pills button {
   min-height: 31px;
@@ -884,12 +888,15 @@ select.field-control::picker-icon { display: none; }
 .cover-guest:hover { background: rgb(236 253 245 / 17%); }
 
 .auth-form-stage {
+  position: relative;
+  z-index: 2;
   display: grid;
   grid-template-rows: 1fr auto;
   justify-items: center;
   align-items: center;
   min-width: 0;
   overflow: visible;
+  background: var(--paper, #f7f4ee);
   padding: clamp(16px, 4vw, 54px) clamp(16px, 4vw, 54px) max(16px, env(safe-area-inset-bottom));
   opacity: 1;
   transition: opacity .28s .12s ease-out;
@@ -1956,8 +1963,16 @@ select.field-control::picker-icon { display: none; }
 
 .epa-quiz-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 10px;
+}
+.epa-quiz-actions button {
+  min-height: 38px;
+  white-space: nowrap;
+}
+.epa-verdict-badge {
+  white-space: nowrap;
 }
 
 .epa-solution-box {

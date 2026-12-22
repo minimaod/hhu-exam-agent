@@ -7,6 +7,7 @@
 不关心 HTTP。这样服务层可以重复使用，接口层也不必在每个函数里写 try/except。
 """
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -196,6 +197,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        bg_tasks_dict = getattr(app.state, "material_turn_tasks", None)
+        if isinstance(bg_tasks_dict, dict) and bg_tasks_dict:
+            pending_tasks = [t for t in list(bg_tasks_dict.values()) if not t.done()]
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            bg_tasks_dict.clear()
         from app.analytics.repository import ANALYTICS_WRITE_QUEUE
 
         ANALYTICS_WRITE_QUEUE.flush(timeout=2.0)

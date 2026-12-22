@@ -38,10 +38,21 @@ class MaterialCoverageRequiredError(MaterialConflictError):
 
     code = "MATERIAL_COVERAGE_REQUIRED"
 
-    def __init__(self, missing_pages: list[int], *, can_generate_partial: bool) -> None:
+    def __init__(
+        self,
+        missing_pages: list[int],
+        *,
+        can_generate_partial: bool,
+        message: str | None = None,
+        over_budget: bool = False,
+    ) -> None:
         self.missing_pages = missing_pages
         self.can_generate_partial = can_generate_partial
-        self.message = f"还有 {len(missing_pages)} 页待识别或重试。可在学习会话点「识别并生成」，补齐所选范围。"
+        self.over_budget = over_budget
+        self.message = (
+            message
+            or f"有 {len(missing_pages)} 页暂时没识别出来，可以重试这些页面，或先用已有文字继续生成。"
+        )
         super().__init__(self.message)
 
     def detail(self) -> dict[str, object]:
@@ -50,6 +61,7 @@ class MaterialCoverageRequiredError(MaterialConflictError):
             "message": self.message,
             "missing_pages": self.missing_pages,
             "can_generate_partial": self.can_generate_partial,
+            "over_budget": self.over_budget,
         }
 
 

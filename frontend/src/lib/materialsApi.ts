@@ -217,6 +217,11 @@ export type ArtifactCoverage = {
   partial: boolean;
 };
 
+export type SkeletonPreviewChapter = {
+  chapter: string;
+  points: string[];
+};
+
 export type ArtifactSummary = {
   coverage?: ArtifactCoverage | null;
   id: string;
@@ -236,6 +241,7 @@ export type ArtifactSummary = {
   notes_error_code?: string | null;
   notes_error_message?: string | null;
   quiz_status?: OutputStatus;
+  quiz_partial_ready?: boolean;
   quiz_error_code?: string | null;
   quiz_error_message?: string | null;
   graph_status?: OutputStatus;
@@ -243,6 +249,7 @@ export type ArtifactSummary = {
   graph_error_message?: string | null;
   conversation_id: string | null;
   question_count: number;
+  skeleton_preview?: SkeletonPreviewChapter[];
   error_code: string | null;
   error_message: string | null;
   created_at: string;
@@ -285,6 +292,7 @@ export type ArtifactDetailView = {
   notes_error_code?: string | null;
   notes_error_message?: string | null;
   quiz_status?: OutputStatus;
+  quiz_partial_ready?: boolean;
   quiz_error_code?: string | null;
   quiz_error_message?: string | null;
   graph_status?: OutputStatus;
@@ -293,6 +301,7 @@ export type ArtifactDetailView = {
   reused: boolean;
   conversation_id: string | null;
   skeleton: Record<string, unknown> | null;
+  skeleton_preview?: SkeletonPreviewChapter[];
   notes_html: string;
   graph_tree: GraphTreeData | null;
   coverage_warnings: string[];
@@ -377,10 +386,22 @@ export type StudyFromItemResponse = {
 
 export class MaterialsApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  missingPages?: number[];
+  canGeneratePartial?: boolean;
+  overBudget?: boolean;
+  constructor(
+    message: string,
+    status: number,
+    extra?: { code?: string; missingPages?: number[]; canGeneratePartial?: boolean; overBudget?: boolean },
+  ) {
     super(message);
     this.name = "MaterialsApiError";
     this.status = status;
+    this.code = extra?.code;
+    this.missingPages = extra?.missingPages;
+    this.canGeneratePartial = extra?.canGeneratePartial;
+    this.overBudget = extra?.overBudget;
   }
 }
 
@@ -389,7 +410,14 @@ async function expectJson<T>(response: Response, fallback: string): Promise<T> {
     if (response.status === 409) {
       const body = await response.clone().json().catch(() => null);
       if (body?.detail?.code === "MATERIAL_COVERAGE_REQUIRED" && typeof body.detail.message === "string") {
-        throw new MaterialsApiError(body.detail.message, response.status);
+        throw new MaterialsApiError(body.detail.message, response.status, {
+          code: "MATERIAL_COVERAGE_REQUIRED",
+          missingPages: Array.isArray(body.detail.missing_pages)
+            ? body.detail.missing_pages.filter((n: unknown): n is number => typeof n === "number")
+            : [],
+          canGeneratePartial: Boolean(body.detail.can_generate_partial),
+          overBudget: Boolean(body.detail.over_budget),
+        });
       }
     }
     const detail = (await readErrorDetail(response)) || fallback;
@@ -728,13 +756,49 @@ export async function listConversationMaterials(
 export async function uploadConversationMaterial(
   conversationId: string,
   file: File,
+  onUploadProgress?: (percent: number) => void,
 ): Promise<ConversationMaterialUploadResponse> {
   const form = new FormData();
   form.append("file", file);
-  const res = await apiFetch(
-    `/api/conversations/${encodeURIComponent(conversationId)}/materials/upload`,
-    { method: "POST", body: form },
-  );
+  const url = `/api/conversations/${encodeURIComponent(conversationId)}/materials/upload`;
+  const isTestEnv = typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent);
+  if (onUploadProgress && !isTestEnv && typeof XMLHttpRequest !== "undefined" && typeof window !== "undefined") {
+    return new Promise<ConversationMaterialUploadResponse>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+      if (xhr.upload) {
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && event.total > 0) {
+            onUploadProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
+          }
+        };
+      }
+      xhr.onerror = () => reject(new MaterialsApiError("上传学习资料失败，请检查网络后重试。", 0));
+      xhr.onload = () => {
+        try {
+          const parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+          if (xhr.status >= 200 && xhr.status < 300) {
+            onUploadProgress(100);
+            resolve(parsed as ConversationMaterialUploadResponse);
+            return;
+          }
+          const detail =
+            typeof parsed?.detail === "string"
+              ? parsed.detail
+              : typeof parsed?.detail?.message === "string"
+                ? parsed.detail.message
+                : "上传学习资料失败。";
+          reject(new MaterialsApiError(detail, xhr.status));
+        } catch {
+          reject(new MaterialsApiError("上传学习资料失败。", xhr.status));
+        }
+      };
+      xhr.send(form);
+    });
+  }
+  const res = await apiFetch(url, { method: "POST", body: form });
   return expectJson<ConversationMaterialUploadResponse>(res, "上传学习资料失败。");
 }
 
@@ -808,6 +872,7 @@ export type MaterialProgressItem = {
   conversation_id: string | null;
   material_id: string;
   material_name: string;
+  artifact_id?: string | null;
   kind: "generate" | "ocr";
   start_page: number;
   end_page: number;
@@ -816,9 +881,11 @@ export type MaterialProgressItem = {
   stage_label: string;
   batch_current?: number;
   batch_total?: number;
+  quiz_done_count?: number;
   ocr_done: number;
   ocr_total: number;
   ocr_failed_pages: number[];
+  skeleton_preview?: SkeletonPreviewChapter[];
   updated_at: string;
 };
 

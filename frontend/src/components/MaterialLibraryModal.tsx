@@ -64,12 +64,27 @@ export default function MaterialLibraryModal({
     };
   }, []);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   return (
     <div
       className="material-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-labelledby="material-library-heading"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div className="material-modal-card max-h-[88vh] w-[min(860px,95vw)] overflow-y-auto">
         <header className="material-modal-header">

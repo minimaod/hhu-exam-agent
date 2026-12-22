@@ -264,6 +264,7 @@ export default function ModelSettingsModal({
 
             <section className="rounded-lg bg-stone-50 px-3 py-2.5 text-xs leading-5 text-stone-600">
               <p>· 密钥由本站加密代存并调用 DeepSeek，调用费用由你的个人账户承担。</p>
+              <p>· 为防误触发异常扣费，个人 API 模式每日上限 300 次请求，密钥验证每日上限 10 次。</p>
               <p>
                 · 个人密钥异常或删除后请求会直接停止，<strong>不会自动切回平台体验额度</strong>。
               </p>

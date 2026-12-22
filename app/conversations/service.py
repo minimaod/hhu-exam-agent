@@ -458,6 +458,7 @@ class ConversationService(
         *,
         artifact: Any,
         outputs: list[str],
+        request_id: str | None = None,
     ) -> str:
         from app.conversations.models import ActionResultItem
         from app.materials.models import describe_artifact_input
@@ -469,18 +470,43 @@ class ConversationService(
             if artifact.start_page != artifact.end_page
             else f"第 {artifact.start_page} 页"
         )
+        quiz_partial_ready = bool(getattr(artifact, "quiz_partial_ready", False))
+        generating_in_background = bool(
+            artifact.quiz_status == "generating" and quiz_partial_ready
+        )
         ready_parts: list[str] = []
         failed_parts: list[str] = []
         if "notes" in outputs:
             (ready_parts if artifact.notes_status == "ready" else failed_parts).append("章节笔记")
         if "quiz" in outputs:
-            (ready_parts if artifact.quiz_status == "ready" else failed_parts).append("章节测试")
+            if artifact.quiz_status == "ready" or generating_in_background:
+                ready_parts.append("章节测试")
+            else:
+                failed_parts.append("章节测试")
         if "graph" in outputs:
             (ready_parts if artifact.graph_status == "ready" else failed_parts).append("知识图谱")
 
-        if failed_parts and not ready_parts:
+        output_sources = getattr(artifact, "output_sources", {})
+        quiz_source = output_sources.get("quiz")
+        quiz_question_count = quiz_source.question_count if quiz_source else len(artifact.questions)
+
+        if generating_in_background and not failed_parts:
+            status = "success"
+            msg = (
+                f"已先为你准备好《{artifact.title}》（{page_label}）第 1 批共 {quiz_question_count} 道测试题，"
+                "现在就能打开工作台开做，其余题目正在后台继续补齐。"
+            )
+        elif failed_parts and not ready_parts:
             status = "failed"
-            msg = f"《{artifact.title}》（{page_label}）生成{'、'.join(failed_parts)}未完成：{artifact.error_message or '请重试未完成部分。'}"
+            partial_hint = (
+                f"已保存 {quiz_question_count} 道测试题，可先打开作答或点击重试继续。"
+                if quiz_partial_ready and quiz_question_count > 0
+                else ""
+            )
+            msg = (
+                f"《{artifact.title}》（{page_label}）生成{'、'.join(failed_parts)}未完成："
+                f"{artifact.error_message or '请重试未完成部分。'}{partial_hint}"
+            )
         elif failed_parts:
             status = "failed"
             msg = (
@@ -492,24 +518,22 @@ class ConversationService(
             reuse_hint = "（已直接复用既有成果）" if artifact.reused else ""
             msg = f"已为你准备好《{artifact.title}》（{page_label}）的{'、'.join(ready_parts)}{reuse_hint}。"
 
-        output_sources = getattr(artifact, "output_sources", {})
-        quiz_source = output_sources.get("quiz")
-        quiz_question_count = quiz_source.question_count if quiz_source else len(artifact.questions)
         input_coverage = getattr(artifact, "coverage", None)
         output_coverage = getattr(artifact, "output_coverage", {})
         partial = bool(input_coverage and input_coverage.partial) or any(
             output_coverage[key].partial for key in outputs if key in output_coverage
         )
-        if ready_parts:
+        if ready_parts and not generating_in_background:
             msg += describe_artifact_input(
                 input_coverage,
                 quiz_question_count=quiz_question_count if "章节测试" in ready_parts else None,
             )
             msg += "可在复习工作台查看。"
 
+        turn_req_id = request_id or str(uuid.uuid4())
         return self._repository.append_completed_material_turn(
             conversation_id,
-            request_id=str(uuid.uuid4()),
+            request_id=turn_req_id,
             query=f"生成《{artifact.title}》（{page_label}）：{selected_str}",
             assistant_message=msg,
             composite_results=[
@@ -526,6 +550,8 @@ class ConversationService(
                         "outputs": list(outputs),
                         "notes_status": artifact.notes_status,
                         "quiz_status": artifact.quiz_status,
+                        "quiz_partial_ready": quiz_partial_ready,
+                        "generating_in_background": generating_in_background,
                         "graph_status": artifact.graph_status,
                         "question_count": quiz_question_count,
                         "output_sources": {key: src.model_dump(mode="json") for key, src in output_sources.items()},

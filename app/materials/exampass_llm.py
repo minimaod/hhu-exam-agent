@@ -39,7 +39,7 @@ from app.querying.errors import QueryError
 from app.quota.errors import QuotaError
 from app.tutoring.prompts import parse_json_object
 
-EXAMPASS_RULE_VERSION = "exampass-v4"
+EXAMPASS_RULE_VERSION = "exampass-v5"
 _SKELETON_BATCH_PAGES = 8
 _QUIZ_BATCH_SIZE = 4
 _QUIZ_MAX_KNOWLEDGE_POINTS = 24
@@ -765,16 +765,13 @@ class DeepSeekExamPassGenerator:
             raise QueryError("MODEL_INVALID", INVALID_MESSAGE) from exc
         return part
 
-    async def generate_questions(
+    def plan_quiz_batches(
         self,
         *,
-        display_name: str,
         start_page: int,
         end_page: int,
         skeleton: dict[str, Any],
-        pages: list[ParsedPage],
-        course_hint: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[dict[str, dict[str, Any]], list[list[dict[str, Any]]]]:
         knowledge_points: dict[str, dict[str, Any]] = {}
         chapter_points: list[list[dict[str, Any]]] = []
         for ch in skeleton.get("chapters", []) or []:
@@ -805,7 +802,6 @@ class DeepSeekExamPassGenerator:
 
         points = list(knowledge_points.values())
         if len(points) > _QUIZ_MAX_KNOWLEDGE_POINTS:
-            # Give every chapter a representative before filling the remaining slots.
             representatives = [group[0] for group in chapter_points]
             remaining = [point for group in chapter_points for point in group[1:]]
             remaining.sort(key=lambda point: not point["is_core"])
@@ -818,48 +814,73 @@ class DeepSeekExamPassGenerator:
             points[i : i + _QUIZ_BATCH_SIZE]
             for i in range(0, len(points), _QUIZ_BATCH_SIZE)
         ]
-        generated: list[GeneratedQuizQuestion] = []
-        for batch_no, batch in enumerate(batches, 1):
-            ids = {point["id"] for point in batch}
-            refs = {page for point in batch for page in point["source_pages"]}
-            supplied_pages = (
-                pages if any(not point["source_pages"] for point in batch)
-                else [p for p in pages if p.page_no in refs]
-            )
-            context = _format_material_context(
-                display_name=display_name,
-                start_page=start_page,
-                end_page=end_page,
-                pages=supplied_pages,
-                course_hint=course_hint,
-                per_page_limit=1600,
-            )
-            max_questions = min(_QUIZ_BATCH_SIZE, len(batch) + 1) if len(batches) == 1 else len(batch)
-            task_prompt = (
-                f"本批最多 {max_questions} 题，至少为以下每个知识点出一题：\n"
-                + json.dumps(batch, ensure_ascii=False)
-            )
-            for attempt in (1, 2):
-                try:
-                    generated.extend(await self._generate_quiz_batch(
-                        context=context,
-                        task_prompt=task_prompt,
-                        ids=ids,
-                        max_questions=max_questions,
-                        recovery=(attempt == 2),
-                    ))
-                    break
-                except _QuizOutputError as exc:
-                    _logger.warning(
-                        "exam quiz output rejected: batch=%d/%d attempt=%d reason=%s",
-                        batch_no, len(batches), attempt, exc.reason,
-                    )
-                    if attempt == 2:
-                        raise
+        return knowledge_points, batches
 
-        out: list[dict[str, Any]] = []
-        for idx, q in enumerate(generated):
-            out.append(
+    async def generate_quiz_batch_items(
+        self,
+        *,
+        display_name: str,
+        start_page: int,
+        end_page: int,
+        batch: list[dict[str, Any]],
+        batch_no: int,
+        total_batches: int,
+        knowledge_points: dict[str, dict[str, Any]],
+        pages: list[ParsedPage],
+        course_hint: str | None = None,
+        prior_stems: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[ParsedPage]]:
+        ids = {point["id"] for point in batch}
+        refs = {page for point in batch for page in point["source_pages"]}
+        supplied_pages = (
+            pages
+            if any(not point["source_pages"] for point in batch)
+            else [p for p in pages if p.page_no in refs]
+        )
+        context = _format_material_context(
+            display_name=display_name,
+            start_page=start_page,
+            end_page=end_page,
+            pages=supplied_pages,
+            course_hint=course_hint,
+            per_page_limit=1600,
+        )
+        max_questions = min(_QUIZ_BATCH_SIZE, len(batch) + 1) if total_batches == 1 else len(batch)
+        dedup_note = ""
+        if prior_stems:
+            snippets = [s.strip().replace("\n", " ")[:48] for s in prior_stems[-12:] if s.strip()]
+            if snippets:
+                dedup_note = (
+                    "\n\n前序批次已出过以下题干方向，请避免与它们重复：\n- "
+                    + "\n- ".join(snippets)
+                )
+        task_prompt = (
+            f"本批最多 {max_questions} 题，至少为以下每个知识点出一题：\n"
+            + json.dumps(batch, ensure_ascii=False)
+            + dedup_note
+        )
+        batch_generated: list[GeneratedQuizQuestion] = []
+        for attempt in (1, 2):
+            try:
+                batch_generated = await self._generate_quiz_batch(
+                    context=context,
+                    task_prompt=task_prompt,
+                    ids=ids,
+                    max_questions=max_questions,
+                    recovery=(attempt == 2),
+                )
+                break
+            except _QuizOutputError as exc:
+                _logger.warning(
+                    "exam quiz output rejected: batch=%d/%d attempt=%d reason=%s",
+                    batch_no, total_batches, attempt, exc.reason,
+                )
+                if attempt == 2:
+                    raise
+
+        items: list[dict[str, Any]] = []
+        for idx, q in enumerate(batch_generated):
+            items.append(
                 {
                     "sort_order": idx + 1,
                     "kc_id": q.kc_id,
@@ -875,6 +896,43 @@ class DeepSeekExamPassGenerator:
                     "source_pages": knowledge_points[q.kc_id]["source_pages"],
                 }
             )
+        return items, supplied_pages
+
+    async def generate_questions(
+        self,
+        *,
+        display_name: str,
+        start_page: int,
+        end_page: int,
+        skeleton: dict[str, Any],
+        pages: list[ParsedPage],
+        course_hint: str | None = None,
+        on_progress: Callable[[str, str, int, int, int], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        knowledge_points, batches = self.plan_quiz_batches(
+            start_page=start_page, end_page=end_page, skeleton=skeleton
+        )
+        out: list[dict[str, Any]] = []
+        prior_stems: list[str] = []
+        for batch_no, batch in enumerate(batches, 1):
+            if on_progress is not None:
+                on_progress("quiz", f"生成第 {batch_no}/{len(batches)} 批测试题", batch_no, len(batches), len(out))
+            items, _ = await self.generate_quiz_batch_items(
+                display_name=display_name,
+                start_page=start_page,
+                end_page=end_page,
+                batch=batch,
+                batch_no=batch_no,
+                total_batches=len(batches),
+                knowledge_points=knowledge_points,
+                pages=pages,
+                course_hint=course_hint,
+                prior_stems=prior_stems,
+            )
+            for item in items:
+                item["sort_order"] = len(out) + 1
+                out.append(item)
+                prior_stems.append(str(item.get("stem") or ""))
         return out
 
     async def _generate_quiz_batch(
@@ -923,6 +981,7 @@ class DeepSeekExamPassGenerator:
         skeleton: dict[str, Any],
         questions: list[dict[str, Any]],
         pages: list[ParsedPage],
+        skip_uncovered_warning: bool = False,
     ) -> tuple[list[str], list[dict[str, Any]]]:
         ctx = _format_material_context(
             display_name=display_name,
@@ -972,13 +1031,14 @@ class DeepSeekExamPassGenerator:
                 if patch.pitfall is not None:
                     patched[patch.index]["pitfall"] = patch.pitfall
         warnings = list(review.coverage_warnings)
-        all_ids = {
-            str(kc["id"])
-            for ch in skeleton.get("chapters", [])
-            for kc in ch.get("kcs", [])
-            if kc.get("id")
-        }
-        uncovered = all_ids - {str(q["kc_id"]) for q in patched}
-        if uncovered:
-            warnings.append(f"章节测试尚未覆盖 {len(uncovered)} 个知识点，可结合资料原页复习。")
+        if not skip_uncovered_warning:
+            all_ids = {
+                str(kc["id"])
+                for ch in skeleton.get("chapters", [])
+                for kc in ch.get("kcs", [])
+                if kc.get("id")
+            }
+            uncovered = all_ids - {str(q["kc_id"]) for q in patched}
+            if uncovered:
+                warnings.append(f"章节测试尚未覆盖 {len(uncovered)} 个知识点，可结合资料原页复习。")
         return warnings, patched

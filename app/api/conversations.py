@@ -734,7 +734,7 @@ def read_question_answer(
 class ConversationMaterialGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    coverage_mode: ArtifactInputMode = "full"
+    coverage_mode: ArtifactInputMode = "recognize"
 
     start_page: int | None = Field(default=None, ge=1)
     end_page: int | None = Field(default=None, ge=1)
@@ -947,63 +947,154 @@ async def generate_conversation_material_artifact(
     started_at = loop.time()
     last_progress_at = started_at
     timed_out = False
+    partial_ready_event = asyncio.Event()
+    partial_artifact_box: list[ArtifactDetailView] = []
+    outputs_list = list(body.outputs)
+    card_lock = asyncio.Lock()
+    terminal_written = False
+    card_persisted = False
+
+    async def _write_turn_card(art_obj: ArtifactDetailView, *, is_terminal: bool) -> None:
+        nonlocal terminal_written, card_persisted
+        async with card_lock:
+            if not is_terminal and terminal_written:
+                return
+            for attempt in range(3):
+                try:
+                    await run_in_threadpool(
+                        conv_svc.record_material_artifact_turn,
+                        str(conversation_id),
+                        artifact=art_obj,
+                        outputs=outputs_list,
+                        request_id=task_request_id,
+                    )
+                    card_persisted = True
+                    if is_terminal:
+                        terminal_written = True
+                    return
+                except Exception as exc:
+                    if attempt == 2:
+                        logger.warning("写入资料成果卡片失败（已重试 3 次）: %s", exc)
+                    else:
+                        await asyncio.sleep(0.15)
 
     def _on_progress(_stage: str, _label: str) -> None:
         nonlocal last_progress_at
         last_progress_at = loop.time()
 
-    worker = asyncio.create_task(
-        mat_svc.generate_or_get_artifact(
-            str(material_id),
-            start_page=start_page,
-            end_page=end_page,
-            course_hint=body.course_hint,
-            outputs=body.outputs,
-            conversation_id=str(conversation_id),
-            progress_callback=_on_progress,
-            coverage_mode=body.coverage_mode,
+    def _on_quiz_partial_ready(partial_art: ArtifactDetailView) -> None:
+        if not partial_artifact_box:
+            partial_artifact_box.append(partial_art)
+            partial_ready_event.set()
+
+    async def _run_generation_with_watchdog() -> ArtifactDetailView:
+        nonlocal timed_out
+        inner = asyncio.create_task(
+            mat_svc.generate_or_get_artifact(
+                str(material_id),
+                start_page=start_page,
+                end_page=end_page,
+                course_hint=body.course_hint,
+                outputs=body.outputs,
+                conversation_id=str(conversation_id),
+                progress_callback=_on_progress,
+                coverage_mode=body.coverage_mode,
+                task_id=task_request_id,
+                on_quiz_partial_ready=_on_quiz_partial_ready,
+            )
         )
-    )
-    tasks[task_key] = worker
-    try:
-        while not worker.done():
-            now = loop.time()
-            stage_rem = (last_progress_at + _MATERIAL_STAGE_TIMEOUT_SECONDS) - now
-            total_rem = (started_at + _MATERIAL_TOTAL_TIMEOUT_SECONDS) - now
-            remaining = min(stage_rem, total_rem)
-            if remaining <= 0:
-                timed_out = True
-                worker.cancel()
-                break
-            await asyncio.wait({worker}, timeout=min(0.2, remaining))
+        partial_card_written = False
         try:
-            artifact = await worker
-        except asyncio.CancelledError as exc:
-            if timed_out:
-                raise HTTPException(
-                    status_code=504, detail=_MATERIAL_TIMEOUT_MESSAGE
-                ) from exc
-            raise HTTPException(
-                status_code=409,
-                detail="资料生成任务已停止，已完成批次已保存，可点击重试继续。",
-            ) from exc
-    except MaterialCoverageRequiredError as exc:
-        raise HTTPException(status_code=409, detail=exc.detail()) from exc
-    finally:
-        with anyio.CancelScope(shield=True):
-            if not worker.done():
-                worker.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await worker
+            while not inner.done():
+                if partial_ready_event.is_set() and not partial_card_written and partial_artifact_box:
+                    partial_card_written = True
+                    await _write_turn_card(partial_artifact_box[0], is_terminal=False)
+                now = loop.time()
+                stage_rem = (last_progress_at + _MATERIAL_STAGE_TIMEOUT_SECONDS) - now
+                total_rem = (started_at + _MATERIAL_TOTAL_TIMEOUT_SECONDS) - now
+                remaining = min(stage_rem, total_rem)
+                if remaining <= 0:
+                    timed_out = True
+                    inner.cancel()
+                    break
+                await asyncio.wait({inner}, timeout=min(0.25, remaining))
+            artifact_result = await inner
+            if artifact_result.status != "generating":
+                await _write_turn_card(artifact_result, is_terminal=True)
+            return artifact_result
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                if not inner.done():
+                    inner.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await inner
+                if partial_artifact_box:
+                    with suppress(Exception):
+                        latest_art = await run_in_threadpool(
+                            mat_svc.get_artifact, partial_artifact_box[0].id
+                        )
+                        await _write_turn_card(latest_art, is_terminal=True)
+            raise
+        except Exception:
+            if partial_artifact_box:
+                with suppress(Exception):
+                    latest_art = await run_in_threadpool(
+                        mat_svc.get_artifact, partial_artifact_box[0].id
+                    )
+                    await _write_turn_card(latest_art, is_terminal=True)
+            raise
+        finally:
             tasks.pop(task_key, None)
 
-    req_id: str | None = None
-    if artifact.status != "generating":
-        req_id = conv_svc.record_material_artifact_turn(
-            str(conversation_id),
-            artifact=artifact,
-            outputs=list(body.outputs),
+    bg_task = asyncio.create_task(_run_generation_with_watchdog())
+    tasks[task_key] = bg_task
+
+    def _consume_bg_exception(done_task: asyncio.Task[Any]) -> None:
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None and not isinstance(exc, MaterialCoverageRequiredError):
+            logger.warning("后台资料生成任务异常结束: %s", exc)
+
+    bg_task.add_done_callback(_consume_bg_exception)
+
+    partial_waiter = asyncio.create_task(partial_ready_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {bg_task, partial_waiter},
+            return_when=asyncio.FIRST_COMPLETED,
         )
+    finally:
+        if not partial_waiter.done():
+            partial_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await partial_waiter
+
+    if bg_task not in done and partial_artifact_box:
+        partial_art = partial_artifact_box[0]
+        await _write_turn_card(partial_art, is_terminal=False)
+        return ConversationMaterialGenerateResponse(
+            artifact=partial_art,
+            turn_request_id=task_request_id if card_persisted else None,
+        )
+
+    try:
+        artifact = await bg_task
+    except asyncio.CancelledError as exc:
+        if timed_out:
+            raise HTTPException(
+                status_code=504, detail=_MATERIAL_TIMEOUT_MESSAGE
+            ) from exc
+        raise HTTPException(
+            status_code=409,
+            detail="资料生成任务已停止，已完成批次已保存，可点击重试继续。",
+        ) from exc
+    except MaterialCoverageRequiredError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail()) from exc
+
+    req_id: str | None = (
+        task_request_id if (artifact.status != "generating" and card_persisted) else None
+    )
     return ConversationMaterialGenerateResponse(
         artifact=artifact,
         turn_request_id=req_id,
@@ -1032,10 +1123,19 @@ async def get_conversation_material_progress(
     await run_in_threadpool(conv_svc._require_owned_conversation, str(conversation_id))
     material_service = _material_service(request, user)
     items = material_service.list_conversation_progress(str(conversation_id))
+    active_tasks = _material_turn_tasks(request)
+    item_task_ids = {item.task_id for item in items}
     chat_turn_request_id = next(
         (
             request_id
-            for owner_id, conv_id, request_id in _material_turn_tasks(request)
+            for owner_id, conv_id, request_id in active_tasks
+            if owner_id == user.id and conv_id == str(conversation_id) and request_id in item_task_ids
+        ),
+        None,
+    ) or next(
+        (
+            request_id
+            for owner_id, conv_id, request_id in active_tasks
             if owner_id == user.id and conv_id == str(conversation_id)
         ),
         None,
@@ -1217,12 +1317,12 @@ async def confirm_pending_action(
                     course_hint=params.get("course_hint"),
                     outputs=list(params.get("outputs") or ["notes"]),
                     conversation_id=str(conversation_id),
-                    coverage_mode=params.get("coverage_mode", "full"),
+                    coverage_mode=params.get("coverage_mode", "recognize"),
                 )
             except MaterialCoverageRequiredError as exc:
                 raise HTTPException(status_code=409, detail=exc.detail()) from exc
             if artifact.status == "generating":
-                raise PendingActionError(409, "MATERIAL_IN_PROGRESS", "资料正在生成，请稍后重试以查看成果。")
+                raise PendingActionError(409, "MATERIAL_IN_PROGRESS", "该资料正在后台生成中，无需重复操作，也不会重复扣除额度，请稍候查看进度。")
             outputs = list(params.get("outputs") or ["notes"])
             receipt_turn = service.record_material_artifact_turn(str(conversation_id), artifact=artifact, outputs=outputs)
             ready = all(getattr(artifact, f"{kind}_status", None) == "ready" for kind in outputs)

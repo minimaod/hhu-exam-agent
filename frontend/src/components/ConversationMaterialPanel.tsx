@@ -161,74 +161,45 @@ export default function ConversationMaterialPanel({
           const pendingPages = selectedPages.filter((page) =>
             statusByPage.get(page)?.status === "pending_ocr" || (!statusByPage.has(page) && scannedSet.has(page)),
           );
-          const needsRecognition = pendingPages.length > 0 || failedPages.length > 0;
-          const checkedSet = new Set(ov?.checked_pages ?? ov?.pages?.map((page) => page.page_no));
-          const hasUncheckedInRange = (!ov || ov.checked_pages || ov.pages) &&
-            selectedPages.some((page) => !checkedSet.has(page));
-          const requiresCheck = hasUncheckedInRange && Boolean(onCheckReadability);
           const allScanned = selectedPages.length > 0 && selectedPages.every((page) =>
             scannedSet.has(page) || statusByPage.get(page)?.status === "excluded",
           );
 
           const materialTools = (
             <>
-              {hasUncheckedInRange && onCheckReadability && (
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600">
-                  <span>第 {range.start}–{range.end} 页尚未检查完。检查后可选择补识别或使用当前可用页生成。</span>
-                  <button
-                    type="button"
-                    className="quiet-button"
-                    disabled={!rangeValid || checkingReadabilityId !== null || busyThisMaterial}
-                    onClick={() => onCheckReadability(mat.id, range.start, range.end)}
-                  >
-                    {checkingReadability ? "检查中…" : "检查文字识别"}
-                  </button>
-                </div>
-              )}
-              {!requiresCheck && pendingPages.length > 0 && (
-                <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
-                  <p>共 {pendingPages.length} 页待识别，识别完成后即可生成复习内容。</p>
-                  <button
-                    type="button"
-                    className="quiet-button mt-1"
-                    disabled={recognizingId !== null || busyThisMaterial || quotaBlocked}
-                    onClick={() => onRecognize(mat.id, pendingPages)}
-                  >
-                    {recognizing ? "识别扫描页中…" : "识别扫描页"}
-                  </button>
-                  {onCheckReadability && (
+              {failedPages.length > 0 && (
+                <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900">
+                  <p>有 {failedPages.length} 页（第 {failedPages.join("、")} 页）暂时没识别出来，可重试识图或先用已有文字继续。</p>
+                  <div className="mt-1.5 flex flex-wrap gap-2">
                     <button
                       type="button"
-                      className="quiet-button mt-1 ml-2"
-                      disabled={checkingReadabilityId !== null || busyThisMaterial}
-                      onClick={() => onCheckReadability(mat.id, range.start, range.end)}
+                      className="quiet-button min-h-9"
+                      disabled={recognizingId !== null || busyThisMaterial || quotaBlocked}
+                      onClick={() => onRecognize(mat.id, failedPages)}
                     >
-                      {checkingReadability ? "检查中…" : "重新检查文字"}
+                      {recognizing ? "识图中…" : `重试这 ${failedPages.length} 页`}
                     </button>
-                  )}
-                </div>
-              )}
-              {!requiresCheck && failedPages.length > 0 && (
-                <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
-                  <p>第 {failedPages.join("、")} 页识别失败，可重新识别这些页面。</p>
-                  <button
-                    type="button"
-                    className="quiet-button mt-1"
-                    disabled={recognizingId !== null || busyThisMaterial || quotaBlocked}
-                    onClick={() => onRecognize(mat.id, failedPages)}
-                  >
-                    只重试失败页
-                  </button>
+                    {!allScanned && (
+                      <button
+                        type="button"
+                        className="quiet-button min-h-9"
+                        disabled={!rangeValid || busyThisMaterial || quotaBlocked}
+                        onClick={() => onGenerate(mat.id, ["quiz"], range.start, range.end, undefined, "partial")}
+                      >
+                        用已有文字出题
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
               {ov?.pages && rangeValid && (
                 <details className="mt-2 text-xs text-slate-600">
-                  <summary className="cursor-pointer">查看所选页的识别情况</summary>
+                  <summary className="cursor-pointer">查看所选页的识图情况</summary>
                   <ul className="mt-1 max-h-52 space-y-1 overflow-y-auto">
                     {selectedPages.map((page) => {
                       const state = statusByPage.get(page);
                       const label = state?.status === "usable" && state.source === "ocr"
-                        ? "OCR 可用" : PAGE_STATUS_TEXT[state?.status ?? "unchecked"];
+                        ? "模型识图可用" : PAGE_STATUS_TEXT[state?.status ?? "unchecked"];
                       return (
                         <li key={page}>
                           <a className="underline" href={materialPreviewUrl(mat.id, page)} target="_blank" rel="noreferrer">第 {page} 页</a>
@@ -237,6 +208,16 @@ export default function ConversationMaterialPanel({
                       );
                     })}
                   </ul>
+                  {onCheckReadability && (
+                    <button
+                      type="button"
+                      className="quiet-button mt-2 min-h-9"
+                      disabled={!rangeValid || checkingReadabilityId !== null || busyThisMaterial}
+                      onClick={() => onCheckReadability(mat.id, range.start, range.end)}
+                    >
+                      {checkingReadability ? "检查中…" : "重新检查页面文字"}
+                    </button>
+                  )}
                 </details>
               )}
               {Boolean(ov?.ocr_pages?.length) && (
@@ -247,6 +228,7 @@ export default function ConversationMaterialPanel({
                   页码
                   <input
                     type="number"
+                    inputMode="numeric"
                     min={1}
                     max={mat.page_count}
                     aria-label={`${mat.display_name} 起始页`}
@@ -258,11 +240,12 @@ export default function ConversationMaterialPanel({
                         [mat.id]: { start: val, end: Math.max(val, range.end) },
                       }));
                     }}
-                    className="w-14 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                    className="min-h-9 w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
                   />
                   <span>–</span>
                   <input
                     type="number"
+                    inputMode="numeric"
                     min={1}
                     max={mat.page_count}
                     aria-label={`${mat.display_name} 结束页`}
@@ -274,27 +257,46 @@ export default function ConversationMaterialPanel({
                         [mat.id]: { start: Math.min(range.start, val), end: val },
                       }));
                     }}
-                    className="w-14 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                    className="min-h-9 w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
                   />
                 </label>
 
-                {!requiresCheck && (!allScanned || needsRecognition) && OUTPUT_OPTIONS.map((opt) => {
+                {OUTPUT_OPTIONS.map((opt) => {
                   const isGenerating = generatingKey === `${mat.id}:${opt.id}`;
-                  const rangeArtifacts = needsRecognition
-                    ? [] : compatibleArtifactRange(entry.artifacts, range.start, range.end);
+                  const rangeArtifacts = compatibleArtifactRange(entry.artifacts, range.start, range.end);
                   const statusOf = (art: ArtifactSummary): OutputStatus => {
                     if (opt.id === "notes") return art.notes_status ?? (art.status === "ready" ? "ready" : "none");
                     if (opt.id === "quiz") return art.quiz_status ?? (art.status === "ready" ? "ready" : "none");
                     return art.graph_status ?? (art.status === "ready" ? "ready" : "none");
                   };
-                  // 优先显示正在生成的新版任务，避免新版生成中仍优先打开旧版成果
+                  const partialQuizArtifact = opt.id === "quiz"
+                    ? rangeArtifacts.find((art) => art.quiz_partial_ready && art.question_count > 0)
+                    : undefined;
+                  if (partialQuizArtifact) {
+                    const stillRunning = statusOf(partialQuizArtifact) === "generating";
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="quiet-button min-h-9 min-w-[7.5rem] border-emerald-200 bg-emerald-50 text-xs font-medium text-emerald-800"
+                        disabled={!rangeValid}
+                        onClick={() =>
+                          onOpenArtifact(partialQuizArtifact.id, mat.display_name, mat.page_count, "quiz")
+                        }
+                      >
+                        {stillRunning
+                          ? `先做已出 ${partialQuizArtifact.question_count} 题（补齐中…）`
+                          : `打开章节测试（${partialQuizArtifact.question_count} 题）`}
+                      </button>
+                    );
+                  }
                   const runningArtifact = rangeArtifacts.find((art) => statusOf(art) === "generating");
                   if (runningArtifact) {
                     return (
                       <button
                         key={opt.id}
                         type="button"
-                        className="quiet-button text-xs"
+                        className="quiet-button min-h-9 min-w-[7rem] text-xs"
                         disabled
                       >
                         {opt.label}生成中…
@@ -307,13 +309,15 @@ export default function ConversationMaterialPanel({
                       <button
                         key={opt.id}
                         type="button"
-                        className="quiet-button text-xs"
+                        className="quiet-button min-h-9 min-w-[7rem] border-emerald-200 bg-emerald-50 text-xs font-medium text-emerald-800"
                         disabled={!rangeValid}
                         onClick={() =>
                           onOpenArtifact(readyArtifact.id, mat.display_name, mat.page_count, opt.id)
                         }
                       >
-                        查看已有{opt.label}
+                        {opt.id === "quiz" && readyArtifact.question_count > 0
+                          ? `打开章节测试（${readyArtifact.question_count} 题）`
+                          : `打开${opt.label}`}
                       </button>
                     );
                   }
@@ -321,105 +325,99 @@ export default function ConversationMaterialPanel({
                     <button
                       key={opt.id}
                       type="button"
-                      className="quiet-button text-xs"
+                      className="quiet-button min-h-9 min-w-[7rem] text-xs"
                       disabled={!rangeValid || busyThisMaterial || quotaBlocked}
                       onClick={() =>
-                        onGenerate(mat.id, [opt.id], range.start, range.end, undefined, needsRecognition ? "recognize" : undefined)
+                        onGenerate(mat.id, [opt.id], range.start, range.end, undefined, "recognize")
                       }
                     >
-                      {isGenerating ? "处理中…" : (needsRecognition ? "识别并生成" : "生成") + opt.label}
+                      {isGenerating ? "处理中…" : `生成${opt.label}`}
                     </button>
                   );
                 })}
-                {!requiresCheck && needsRecognition && !allScanned && (
-                  <details className="w-full text-xs text-slate-600">
-                    <summary className="cursor-pointer">仅用当前可用页生成部分成果</summary>
-                    <div className="mt-1 flex flex-wrap gap-2">
-                      {OUTPUT_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          className="quiet-button"
-                          disabled={!rangeValid || busyThisMaterial || quotaBlocked}
-                          onClick={() => onGenerate(mat.id, [opt.id], range.start, range.end, undefined, "partial")}
-                        >
-                          生成部分{opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </details>
-                )}
                 {!rangeValid && (
                   <p className="w-full text-xs text-amber-800">请选择最多 {MAX_RANGE_PAGES} 页。</p>
                 )}
+                {pendingPages.length > 0 && (
+                  <p className="w-full text-xs text-slate-500">
+                    所选范围含 {pendingPages.length} 页扫描页，点击生成时将自动模型识图。
+                  </p>
+                )}
               </div>
-              {entry.artifacts.length > 0 && (
+              {entry.artifacts.some((art) => art.start_page !== range.start || art.end_page !== range.end) && (
                 <div className="mt-2.5 space-y-2 border-t border-slate-200/80 pt-2">
-                  {entry.artifacts.map((art: ArtifactSummary) => {
-                    const notesSt = art.notes_status ?? (art.status === "ready" ? "ready" : "none");
-                    const quizSt = art.quiz_status ?? (art.status === "ready" ? "ready" : "none");
-                    const graphSt = art.graph_status ?? (art.status === "ready" ? "ready" : "none");
-                    const parts: ReadonlyArray<{ id: OutputKind; label: string; st: OutputStatus }> = [
-                      { id: "notes", label: "章节笔记", st: notesSt },
-                      { id: "quiz", label: art.question_count > 0 ? `章节测试（${art.question_count}题）` : "章节测试", st: quizSt },
-                      { id: "graph", label: "知识图谱", st: graphSt },
-                    ];
-                    const visibleParts = parts.filter((p) => p.st !== "none");
-                    if (visibleParts.length === 0) return null;
+                  {entry.artifacts
+                    .filter((art) => art.start_page !== range.start || art.end_page !== range.end)
+                    .map((art: ArtifactSummary) => {
+                      const notesSt = art.notes_status ?? (art.status === "ready" ? "ready" : "none");
+                      const quizSt = art.quiz_status ?? (art.status === "ready" ? "ready" : "none");
+                      const graphSt = art.graph_status ?? (art.status === "ready" ? "ready" : "none");
+                      const parts: ReadonlyArray<{ id: OutputKind; label: string; st: OutputStatus; partial?: boolean }> = [
+                        { id: "notes", label: "章节笔记", st: notesSt },
+                        {
+                          id: "quiz",
+                          label: art.question_count > 0 ? `章节测试（${art.question_count} 题）` : "章节测试",
+                          st: quizSt,
+                          partial: art.quiz_partial_ready,
+                        },
+                        { id: "graph", label: "知识图谱", st: graphSt },
+                      ];
+                      const visibleParts = parts.filter((p) => p.st !== "none");
+                      if (visibleParts.length === 0) return null;
 
-                    return (
-                      <div
-                        key={art.id}
-                        data-artifact-card={art.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
-                      >
-                        <span className="font-medium text-slate-700">
-                          所选第 {art.start_page}–{art.end_page} 页成果{art.coverage?.missing_pages.length ? " · 资料有缺页" : ""}
-                        </span>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {visibleParts.map((part) => {
-                            if (part.st === "ready") {
+                      return (
+                        <div
+                          key={art.id}
+                          data-artifact-card={art.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+                        >
+                          <span className="font-medium text-slate-700">
+                            第 {art.start_page}–{art.end_page} 页成果
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {visibleParts.map((part) => {
+                              if (part.st === "ready" || part.partial) {
+                                return (
+                                  <button
+                                    key={part.id}
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenArtifact(art.id, mat.display_name, mat.page_count, part.id)
+                                    }
+                                    className="min-h-9 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-800 hover:bg-emerald-100"
+                                  >
+                                    打开{part.label}
+                                  </button>
+                                );
+                              }
+                              if (part.st === "failed") {
+                                return (
+                                  <button
+                                    key={part.id}
+                                    type="button"
+                                    disabled={busyThisMaterial || quotaBlocked}
+                                    onClick={() =>
+                                      onGenerate(mat.id, [part.id], art.start_page, art.end_page, art.course_hint, "recognize")
+                                    }
+                                    className="min-h-9 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                                  >
+                                    {part.label}失败 · 重试
+                                  </button>
+                                );
+                              }
                               return (
-                                <button
+                                <span
                                   key={part.id}
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenArtifact(art.id, mat.display_name, mat.page_count, part.id)
-                                  }
-                                  className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-800 hover:bg-emerald-100"
+                                  className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-amber-800"
                                 >
-                                  {part.id === "quiz" ? "打开章节测试" : "打开" + part.label}
-                                </button>
+                                  {part.label} · {statusText(part.st)}
+                                </span>
                               );
-                            }
-                            if (part.st === "failed") {
-                              return (
-                                <button
-                                  key={part.id}
-                                  type="button"
-                                  disabled={busyThisMaterial || quotaBlocked}
-                                  onClick={() =>
-                                    onGenerate(mat.id, [part.id], art.start_page, art.end_page, art.course_hint)
-                                  }
-                                  className="rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50"
-                                >
-                                  {part.label}失败 · 重试
-                                </button>
-                              );
-                            }
-                            return (
-                              <span
-                                key={part.id}
-                                className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800"
-                              >
-                                {part.label} · {statusText(part.st)}
-                              </span>
-                            );
-                          })}
+                            })}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
                 </div>
               )}
             </>

@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import type { GraphTreeData, GraphTreeNode } from "../lib/materialsApi";
 import type { ReviewKnowledgePoint, reviewStatusLabels } from "../lib/reviewWorkbench";
 
@@ -221,6 +221,9 @@ export function ReviewGraph({
 }) {
   const markerId = useId();
   const [mode, setMode] = useState<GraphMode>("module");
+  const [scale, setScale] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const dragRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number } | null>(null);
 
   const graph = useMemo(
     () => Object.entries(index).filter(([, point]) => point.graph_node_id),
@@ -283,8 +286,8 @@ export function ReviewGraph({
           <h2>知识图谱</h2>
           <p className="review-muted">
             {mode === "module"
-              ? "按模块顺序浏览。单击知识点查看直接前置与后续，双击直达笔记。"
-              : "完整依赖图按先后层次与相邻位置排布。单击查看关联，双击直达笔记。"}
+              ? "按模块顺序浏览。点击知识点查看前置与后续，可在详情卡中直达笔记或做题。"
+              : "完整依赖图按先后层次排布。支持拖拽平移与缩放，点击节点查看详情。"}
           </p>
         </div>
         <div
@@ -431,11 +434,69 @@ export function ReviewGraph({
           ))}
         </div>
       ) : (
-        <div className="review-graph-scroll" data-graph-mode="full">
+        <div className="review-graph-full-wrap" data-graph-mode="full">
+          <div className="review-graph-zoom-bar" role="group" aria-label="图谱缩放控制">
+            <button
+              type="button"
+              className="review-button"
+              aria-label="缩小图谱"
+              onClick={() => setScale((s) => Math.max(0.55, Number((s - 0.15).toFixed(2))))}
+            >
+              −
+            </button>
+            <span className="review-muted">{Math.round(scale * 100)}%</span>
+            <button
+              type="button"
+              className="review-button"
+              aria-label="放大图谱"
+              onClick={() => setScale((s) => Math.min(1.8, Number((s + 0.15).toFixed(2))))}
+            >
+              ＋
+            </button>
+            <button
+              type="button"
+              className="review-button"
+              onClick={() => { setScale(1); setPan({ x: 0, y: 0 }); }}
+            >
+              重置视角
+            </button>
+          </div>
           <div
-            className="review-graph-canvas"
-            style={{ height: fullLayout.height, minWidth: fullLayout.minWidth }}
+            className="review-graph-scroll"
+            style={{ touchAction: "none", cursor: "grab" }}
+            onPointerDown={(event) => {
+              if ((event.target as HTMLElement).closest("button")) return;
+              dragRef.current = {
+                active: true,
+                startX: event.clientX,
+                startY: event.clientY,
+                origX: pan.x,
+                origY: pan.y,
+              };
+              event.currentTarget.setPointerCapture?.(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (!dragRef.current?.active) return;
+              const dx = event.clientX - dragRef.current.startX;
+              const dy = event.clientY - dragRef.current.startY;
+              setPan({ x: dragRef.current.origX + dx, y: dragRef.current.origY + dy });
+            }}
+            onPointerUp={() => {
+              if (dragRef.current) dragRef.current.active = false;
+            }}
+            onPointerCancel={() => {
+              if (dragRef.current) dragRef.current.active = false;
+            }}
           >
+            <div
+              className="review-graph-canvas"
+              style={{
+                height: fullLayout.height,
+                minWidth: fullLayout.minWidth,
+                transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
+                transformOrigin: "top left",
+              }}
+            >
             <svg
               viewBox={`0 0 100 ${fullLayout.height}`}
               preserveAspectRatio="none"
@@ -522,6 +583,7 @@ export function ReviewGraph({
                 </button>
               );
             })}
+          </div>
           </div>
         </div>
       )}
