@@ -124,8 +124,10 @@ export default function ReviewWorkbench({
   const [annotationEdits, setAnnotationEdits] = useState<Record<string, string>>({});
   const dialogRef = useRef<HTMLDialogElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
   const directoryRef = useRef<HTMLElement>(null);
   const [directoryTop, setDirectoryTop] = useState(0);
+  const [mobileHeaderBottom, setMobileHeaderBottom] = useState(96);
   const skipSpy = useRef(false);
   const [jump, setJump] = useState<ReviewPosition | null>(position);
   const totalPages = Math.max(pageCount, artifact.end_page);
@@ -175,10 +177,18 @@ export default function ReviewWorkbench({
     const pane = scroller.current;
     const directory = directoryRef.current;
     if (!pane || !directory || typeof ResizeObserver === "undefined") return;
-    const update = () => setDirectoryTop(Math.min(0, pane.clientHeight - directory.offsetHeight));
+    const update = () => {
+      setDirectoryTop(Math.min(0, pane.clientHeight - directory.offsetHeight));
+      const hdr = headerRef.current;
+      if (hdr) {
+        const bottom = Math.ceil(hdr.getBoundingClientRect().bottom);
+        if (bottom > 0) setMobileHeaderBottom(bottom);
+      }
+    };
     const observer = new ResizeObserver(update);
     observer.observe(directory);
     observer.observe(pane);
+    if (headerRef.current) observer.observe(headerRef.current);
     update();
     return () => observer.disconnect();
   }, []);
@@ -344,7 +354,7 @@ export default function ReviewWorkbench({
   return (
     <dialog className="review-workbench" ref={dialogRef} aria-label="复习工作台"
       onCancel={(event) => { event.preventDefault(); if (askTarget) closeAsk(); else onClose(); }}>
-      <header className="review-workbench-header">
+      <header ref={headerRef} className="review-workbench-header">
         <button type="button" className="review-button" onClick={onClose}>返回会话</button>
         <div className="review-workbench-title"><strong>{displayName}</strong><span>第 {artifact.start_page}–{artifact.end_page} 页</span></div>
         <nav aria-label="复习成果切换" className="review-tabs">
@@ -372,7 +382,20 @@ export default function ReviewWorkbench({
       </header>
       <div ref={scroller} className="review-workbench-scroll" onScroll={() => syncNotePosition(true)}>
         <div className="review-workbench-grid" data-collapsed={collapsed} data-side={hasSidePane}>
-          <aside ref={directoryRef} className="review-directory" aria-label="知识点目录" style={{ top: directoryTop }}>
+          {!collapsed && isCompact() && (
+            <div
+              className="review-directory-backdrop"
+              style={{ top: mobileHeaderBottom }}
+              aria-hidden="true"
+              onClick={() => setCollapsed(true)}
+            />
+          )}
+          <aside
+            ref={directoryRef}
+            className="review-directory"
+            aria-label="知识点目录"
+            style={{ top: isCompact() ? mobileHeaderBottom : directoryTop }}
+          >
             <button type="button" className="review-button review-desktop-directory" aria-expanded={!collapsed}
               aria-label={collapsed ? "展开目录" : "收起目录"} onClick={toggleDirectory}>{collapsed ? "› 目录" : "‹ 目录"}</button>
             {!collapsed && <nav>

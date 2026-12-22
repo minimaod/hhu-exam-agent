@@ -44,6 +44,7 @@ type ConversationMaterialPanelProps = {
     endPage: number,
     courseHint?: string,
     coverageMode?: ArtifactInputMode,
+    resumeArtifactId?: string,
   ) => void;
   onOpenArtifact: (
     artifactId: string,
@@ -274,20 +275,42 @@ export default function ConversationMaterialPanel({
                     : undefined;
                   if (partialQuizArtifact) {
                     const stillRunning = statusOf(partialQuizArtifact) === "generating";
+                    const partialFailed = statusOf(partialQuizArtifact) === "failed";
                     return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        className="quiet-button min-h-9 min-w-[7.5rem] border-emerald-200 bg-emerald-50 text-xs font-medium text-emerald-800"
-                        disabled={!rangeValid}
-                        onClick={() =>
-                          onOpenArtifact(partialQuizArtifact.id, mat.display_name, mat.page_count, "quiz")
-                        }
-                      >
-                        {stillRunning
-                          ? `先做已出 ${partialQuizArtifact.question_count} 题（补齐中…）`
-                          : `打开章节测试（${partialQuizArtifact.question_count} 题）`}
-                      </button>
+                      <span key={opt.id} className="inline-flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          className="quiet-button min-h-9 min-w-[7.5rem] border-emerald-200 bg-emerald-50 text-xs font-medium text-emerald-800"
+                          disabled={!rangeValid}
+                          onClick={() =>
+                            onOpenArtifact(partialQuizArtifact.id, mat.display_name, mat.page_count, "quiz")
+                          }
+                        >
+                          {stillRunning
+                            ? `先做已出 ${partialQuizArtifact.question_count} 题（补齐中…）`
+                            : `打开已出 ${partialQuizArtifact.question_count} 题`}
+                        </button>
+                        {partialFailed && (
+                          <button
+                            type="button"
+                            className="quiet-button min-h-9 border-rose-200 bg-rose-50 text-xs font-medium text-rose-800"
+                            disabled={!rangeValid || busyThisMaterial || quotaBlocked}
+                            onClick={() =>
+                              onGenerate(
+                                mat.id,
+                                ["quiz"],
+                                range.start,
+                                range.end,
+                                partialQuizArtifact.course_hint,
+                                partialQuizArtifact.coverage?.partial ? "partial" : "recognize",
+                                partialQuizArtifact.id,
+                              )
+                            }
+                          >
+                            {isGenerating ? "重试中…" : "重试补齐剩余题目"}
+                          </button>
+                        )}
+                      </span>
                     );
                   }
                   const runningArtifact = rangeArtifacts.find((art) => statusOf(art) === "generating");
@@ -376,7 +399,7 @@ export default function ConversationMaterialPanel({
                           </span>
                           <div className="flex flex-wrap items-center gap-1.5">
                             {visibleParts.map((part) => {
-                              if (part.st === "ready" || part.partial) {
+                              if (part.st === "ready") {
                                 return (
                                   <button
                                     key={part.id}
@@ -390,6 +413,41 @@ export default function ConversationMaterialPanel({
                                   </button>
                                 );
                               }
+                              if (part.partial) {
+                                return (
+                                  <span key={part.id} className="inline-flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenArtifact(art.id, mat.display_name, mat.page_count, part.id)
+                                      }
+                                      className="min-h-9 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-800 hover:bg-emerald-100"
+                                    >
+                                      打开{part.label}
+                                    </button>
+                                    {part.st === "failed" && (
+                                      <button
+                                        type="button"
+                                        disabled={busyThisMaterial || quotaBlocked}
+                                        onClick={() =>
+                                          onGenerate(
+                                            mat.id,
+                                            [part.id],
+                                            art.start_page,
+                                            art.end_page,
+                                            art.course_hint,
+                                            art.coverage?.partial ? "partial" : "recognize",
+                                            art.id,
+                                          )
+                                        }
+                                        className="min-h-9 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                                      >
+                                        重试补齐
+                                      </button>
+                                    )}
+                                  </span>
+                                );
+                              }
                               if (part.st === "failed") {
                                 return (
                                   <button
@@ -397,7 +455,15 @@ export default function ConversationMaterialPanel({
                                     type="button"
                                     disabled={busyThisMaterial || quotaBlocked}
                                     onClick={() =>
-                                      onGenerate(mat.id, [part.id], art.start_page, art.end_page, art.course_hint, "recognize")
+                                      onGenerate(
+                                        mat.id,
+                                        [part.id],
+                                        art.start_page,
+                                        art.end_page,
+                                        art.course_hint,
+                                        art.coverage?.partial ? "partial" : "recognize",
+                                        art.id,
+                                      )
                                     }
                                     className="min-h-9 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50"
                                   >
@@ -437,7 +503,9 @@ export default function ConversationMaterialPanel({
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-600">
                     共 {mat.page_count} 页 · {formatFileSize(mat.size_bytes)}
-                    {!isExam && ov ? ` · ${ov.summary}` : ""}
+                    {!isExam && ov
+                      ? ` · ${ov.summary.replace(new RegExp(`^共\\s*${mat.page_count}\\s*页[，,、\\s]*`), "")}`
+                      : ""}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">

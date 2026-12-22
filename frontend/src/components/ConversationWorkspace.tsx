@@ -2659,6 +2659,7 @@ export default function ConversationWorkspace({
       progressPollOptionsRef.current.delete(conversationId);
       if (stateOpts?.reloadOnEmpty && stateOpts.seenActive && currentIdRef.current === conversationId) {
         void loadDetail(conversationId);
+        setNotice(null);
         const openModal = readerModalRef.current;
         if (openModal) {
           refreshOpenArtifact(openModal.artifact.id);
@@ -2877,6 +2878,7 @@ export default function ConversationWorkspace({
       courseHint?: string,
       explicitConvId?: string,
       coverageMode?: ArtifactInputMode,
+      resumeArtifactId?: string,
     ) => {
       const targetConvId = explicitConvId ?? currentIdRef.current;
       if (!targetConvId || generatingMaterialByConv[targetConvId] || recognizingMaterialByConv[targetConvId]) {
@@ -2921,6 +2923,7 @@ export default function ConversationWorkspace({
           endPage,
           courseHint,
           coverageMode: coverageMode ?? "recognize",
+          resumeArtifactId,
         });
         let refreshedDetail = false;
         if (currentIdRef.current === targetConvId) {
@@ -3093,6 +3096,8 @@ export default function ConversationWorkspace({
           startPage: artifact.start_page,
           endPage: artifact.end_page,
           courseHint: artifact.course_hint,
+          coverageMode: artifact.coverage?.partial ? "partial" : "recognize",
+          resumeArtifactId: artifact.id,
         });
         if (currentIdRef.current === targetConvId) {
           setReaderModal((current) =>
@@ -3101,11 +3106,31 @@ export default function ConversationWorkspace({
               : current,
           );
           await loadDetail(targetConvId);
+          if (res.artifact.quiz_partial_ready && res.artifact.quiz_status === "generating") {
+            startProgressPolling(targetConvId, { reloadOnEmpty: true, initialActive: true });
+            setNotice(
+              `第 1 批共 ${res.artifact.questions.length} 道测试题已就绪，现在即可作答，其余题目正在后台继续补齐。`,
+            );
+          }
         }
         void refreshUsage();
       } catch (error) {
         if (currentIdRef.current === targetConvId) {
-          setErrorNotice(toMessage(error));
+          if (error instanceof MaterialsApiError && error.code === "MATERIAL_COVERAGE_REQUIRED") {
+            setCoverageRecovery({
+              materialId: artifact.material_id,
+              outputs: [output],
+              startPage: artifact.start_page,
+              endPage: artifact.end_page,
+              courseHint: artifact.course_hint,
+              missingPages: error.missingPages ?? [],
+              canGeneratePartial: Boolean(error.canGeneratePartial),
+              overBudget: Boolean(error.overBudget),
+              message: error.message,
+            });
+          } else {
+            setErrorNotice(toMessage(error));
+          }
           await loadDetail(targetConvId);
         }
         void refreshUsage();
@@ -3496,8 +3521,10 @@ export default function ConversationWorkspace({
       const id = details?.artifact_id;
       if (result.action !== "generate_material_artifact" || !details || typeof id !== "string" || shownArtifacts.has(id)) continue;
       const summary = materialArtifactsById.get(id);
-      const hasReadyOutput = (["notes", "graph", "quiz"] as const).some((view) =>
-        (details[`${view}_status`] ?? summary?.[`${view}_status`]) === "ready");
+      const hasReadyOutput =
+        (["notes", "graph", "quiz"] as const).some((view) =>
+          (details[`${view}_status`] ?? summary?.[`${view}_status`]) === "ready") ||
+        Boolean(summary?.quiz_partial_ready || details.quiz_partial_ready);
       if (!hasReadyOutput && result.status !== "success") continue;
 
       shownArtifacts.add(id);
@@ -3720,8 +3747,8 @@ export default function ConversationWorkspace({
                         void handleCheckMaterialReadability(materialId, start, end)
                       }
                       quotaBlocked={quotaBlocksRequests(usage)}
-                      onGenerate={(id, outputs, start, end, hint, mode) =>
-                        void handleGenerateMaterial(id, outputs, start, end, hint, undefined, mode)
+                      onGenerate={(id, outputs, start, end, hint, mode, resumeArtifactId) =>
+                        void handleGenerateMaterial(id, outputs, start, end, hint, undefined, mode, resumeArtifactId)
                       }
                       onOpenArtifact={(artifactId, name, pageCount, initialTab) =>
                         void handleOpenArtifact(artifactId, name, pageCount, initialTab ? { view: initialTab } : undefined)
@@ -3970,14 +3997,15 @@ export default function ConversationWorkspace({
                                   <button
                                     type="button"
                                     className="min-h-8 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
-                                    onClick={() =>
+                                    onClick={() => {
+                                      const fullPageCount = resolveMaterialMeta(item.material_id).pageCount || item.end_page;
                                       void handleOpenArtifact(
                                         item.artifact_id!,
                                         item.material_name,
-                                        item.end_page,
+                                        fullPageCount,
                                         { view: "quiz" },
-                                      )
-                                    }
+                                      );
+                                    }}
                                   >
                                     先做已出 {quizDone} 题
                                   </button>
@@ -3985,7 +4013,9 @@ export default function ConversationWorkspace({
                               </div>
                               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                 <span className={stepIdx >= 1 ? "font-semibold text-emerald-800" : "text-slate-400"}>
-                                  1. 模型识图{item.ocr_total > 0 ? ` (${item.ocr_done}/${item.ocr_total})` : ""}
+                                  {item.stage === "ocr" || item.ocr_total > 0
+                                    ? `1. 模型识图${item.ocr_total > 0 ? ` (${item.ocr_done}/${item.ocr_total})` : ""}`
+                                    : "1. 解析正文"}
                                 </span>
                                 <span className="text-slate-300">→</span>
                                 <span className={stepIdx >= 2 ? "font-semibold text-emerald-800" : "text-slate-400"}>
@@ -3993,7 +4023,11 @@ export default function ConversationWorkspace({
                                 </span>
                                 <span className="text-slate-300">→</span>
                                 <span className={stepIdx >= 3 ? "font-semibold text-emerald-800" : "text-slate-400"}>
-                                  3. 分批出题与审校
+                                  {item.outputs.includes("quiz")
+                                    ? "3. 分批出题与审校"
+                                    : item.outputs.includes("notes")
+                                      ? "3. 整理笔记"
+                                      : "3. 构建图谱"}
                                   {(item.batch_total ?? 0) > 1 && (item.batch_current ?? 0) > 0
                                     ? ` (${item.batch_current}/${item.batch_total} 批)`
                                     : ""}
@@ -4021,11 +4055,11 @@ export default function ConversationWorkspace({
                                   : "可先切去看试卷库或回微信，生成完成后会自动留在当前会话里。"}
                               </p>
                               {previewChapters.length > 0 && (
-                                <details className="mt-1 rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1.5" open>
+                                <details className="mt-1 rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1.5">
                                   <summary className="cursor-pointer font-medium text-slate-700">
-                                    本资料核心考点预览（{previewChapters.reduce((sum, ch) => sum + ch.points.length, 0)} 个）
+                                    本资料核心考点预览（{previewChapters.reduce((sum, ch) => sum + ch.points.length, 0)} 个，点击展开）
                                   </summary>
-                                  <ul className="mt-1 space-y-1 text-[11px] text-slate-600">
+                                  <ul className="mt-1 max-h-36 space-y-1 overflow-y-auto text-[11px] text-slate-600">
                                     {previewChapters.slice(0, 4).map((ch, idx) => (
                                       <li key={`${ch.chapter}-${idx}`}>
                                         <strong className="text-slate-700">{ch.chapter}：</strong>

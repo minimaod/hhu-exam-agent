@@ -735,6 +735,7 @@ class ConversationMaterialGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     coverage_mode: ArtifactInputMode = "recognize"
+    resume_artifact_id: str | None = Field(default=None, max_length=80)
 
     start_page: int | None = Field(default=None, ge=1)
     end_page: int | None = Field(default=None, ge=1)
@@ -1001,6 +1002,7 @@ async def generate_conversation_material_artifact(
                 coverage_mode=body.coverage_mode,
                 task_id=task_request_id,
                 on_quiz_partial_ready=_on_quiz_partial_ready,
+                resume_artifact_id=body.resume_artifact_id,
             )
         )
         partial_card_written = False

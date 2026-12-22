@@ -158,12 +158,27 @@ export default function MaterialLibraryModal({
                     </div>
                   </div>
 
-                  {entry.artifacts.length > 0 && (
+                  {entry.artifacts.length > 0 && (() => {
+                    const rangeCounts = new Map<string, number>();
+                    for (const a of entry.artifacts) {
+                      const rk = `${a.start_page}-${a.end_page}`;
+                      rangeCounts.set(rk, (rangeCounts.get(rk) ?? 0) + 1);
+                    }
+                    return (
                     <div className="mt-2.5 flex flex-wrap gap-2">
-                      {entry.artifacts.map((art) => {
+                      {entry.artifacts.map((art, artIdx) => {
                         const targetMaterialId = art.material_id || mat.id;
                         const artAttached = attachedMaterialIds.has(targetMaterialId);
                         const openingThis = busyId === `art:${art.id}`;
+                        const rk = `${art.start_page}-${art.end_page}`;
+                        const hasDuplicateRange = (rangeCounts.get(rk) ?? 0) > 1;
+                        const tagParts: string[] = [];
+                        if (art.course_hint) tagParts.push(art.course_hint);
+                        if (art.question_count > 0) tagParts.push(`${art.question_count}题`);
+                        if (hasDuplicateRange) {
+                          tagParts.push(`版本${artIdx + 1}`);
+                        }
+                        const suffix = hasDuplicateRange ? ` · ${tagParts.join(" / ")}` : "";
                         return (
                           <button
                             key={art.id}
@@ -192,13 +207,14 @@ export default function MaterialLibraryModal({
                             {openingThis
                               ? "正在加入并打开…"
                               : artAttached
-                                ? `打开第 ${art.start_page}–${art.end_page} 页成果`
-                                : `加入会话并打开第 ${art.start_page}–${art.end_page} 页成果`}
+                                ? `打开第 ${art.start_page}–${art.end_page} 页成果${suffix}`
+                                : `加入会话并打开第 ${art.start_page}–${art.end_page} 页成果${suffix}`}
                           </button>
                         );
                       })}
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {entry.guides.length > 0 && (
                     <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-600">

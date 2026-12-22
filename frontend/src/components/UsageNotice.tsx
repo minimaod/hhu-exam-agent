@@ -72,7 +72,7 @@ export default function UsageNotice({
                 <button
                   type="button"
                   disabled={switching || (canDirectSwitch && Boolean(usage.active_turn))}
-                  className="underline decoration-stone-400 underline-offset-2 hover:text-stone-900 disabled:opacity-50"
+                  className="inline-flex min-h-9 min-w-9 items-center justify-center px-1.5 underline decoration-stone-400 underline-offset-2 hover:text-stone-900 disabled:opacity-50"
                   onClick={() => void handleQuickSwitch()}
                 >
                   {switching ? "切换中…" : "切换"}

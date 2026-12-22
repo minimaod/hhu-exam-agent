@@ -89,7 +89,7 @@ export default function ConversationList({
                     title={`删除会话：${conversation.title}`}
                     data-testid={`delete-conversation-${conversation.id}`}
                     onClick={() => onRequestDelete(conversation.id)}
-                    className="rounded-lg px-2 py-1 text-xs text-slate-400 hover:bg-rose-50 hover:text-rose-700 focus:text-rose-700"
+                    className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-lg px-2 py-1 text-xs text-slate-400 hover:bg-rose-50 hover:text-rose-700 focus:text-rose-700"
                   >
                     ×
                   </button>

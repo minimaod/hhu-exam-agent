@@ -1009,23 +1009,98 @@ class DeepSeekExamPassGenerator:
             + "\n\n"
             + ctx
         )
-        raw = await self._invoke(
-            tag="exampass_review",
-            system_prompt=_REVIEW_SYSTEM_PROMPT,
-            user_content=user_content,
-            json_mode=True,
-            max_tokens=2500,
-        )
-        try:
-            review = GeneratedReviewPayload.model_validate(parse_json_object(raw))
-        except (ValueError, ValidationError) as exc:
-            raise QueryError("MODEL_INVALID", INVALID_MESSAGE) from exc
+        def _normalize_and_validate_patch_answer(q: dict[str, Any], ans: Any) -> tuple[bool, Any]:
+            q_type = str(q.get("q_type") or "")
+            options = q.get("options") if isinstance(q.get("options"), list) else []
+            if q_type == "choice":
+                ok = isinstance(ans, int) and not isinstance(ans, bool) and 0 <= ans < len(options)
+                return ok, ans
+            if q_type == "multi":
+                ok = (
+                    isinstance(ans, list)
+                    and len(ans) > 0
+                    and all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(options) for i in ans)
+                )
+                return ok, ans
+            if q_type == "tf":
+                return (isinstance(ans, bool) or ans in (0, 1)), ans
+            if q_type == "fill":
+                stem = str(q.get("stem") or "")
+                blank_count = max(1, len(re.findall(r"(?:_{2,}|＿+)", stem)))
+                if isinstance(ans, list):
+                    if blank_count == 1 and ans and all(isinstance(v, str) for v in ans):
+                        # 单空题的扁平字符串列表表示同一空的多个可接受答案（如 ["汽化", "气化"]）
+                        cleaned = [v.strip() for v in ans if v.strip()]
+                        if not cleaned or len(cleaned) != len(ans):
+                            return False, ans
+                        return True, [cleaned]
+                    if len(ans) != blank_count:
+                        return False, ans
+                    normalized: list[list[str]] = []
+                    for slot in ans:
+                        if isinstance(slot, list):
+                            cleaned = [v.strip() for v in slot if isinstance(v, str) and v.strip()]
+                            if not cleaned:
+                                return False, ans
+                            normalized.append(cleaned)
+                        elif isinstance(slot, str) and slot.strip():
+                            normalized.append([slot.strip()])
+                        else:
+                            return False, ans
+                    return True, normalized
+                if blank_count == 1 and isinstance(ans, str) and ans.strip():
+                    return True, [[ans.strip()]]
+                return False, ans
+            return (ans is not None and str(ans).strip() != ""), ans
+
+        review: GeneratedReviewPayload | None = None
+        last_exc: Exception | None = None
+        for attempt in (1, 2):
+            req_content = (
+                user_content
+                if attempt == 1
+                else user_content
+                + "\n\n这是审校补发请求：请严格返回完整闭合的 JSON 对象，必须显式包含 `patches`（列表，无修改则返回 []）与 `coverage_warnings`（列表），且所有 `index` 与修改后的 `answer` 必须符合题型与选项范围。"
+            )
+            try:
+                raw = await self._invoke(
+                    tag="exampass_review",
+                    system_prompt=_REVIEW_SYSTEM_PROMPT,
+                    user_content=req_content,
+                    json_mode=True,
+                    max_tokens=2500,
+                )
+                parsed_obj = parse_json_object(raw)
+                if "patches" not in parsed_obj or not isinstance(parsed_obj.get("patches"), list):
+                    raise ValueError("missing explicit patches list")
+                candidate_review = GeneratedReviewPayload.model_validate(parsed_obj)
+                normalized_answers: dict[int, Any] = {}
+                for p in candidate_review.patches:
+                    if not (0 <= p.index < len(questions)):
+                        raise ValueError("patch index out of range")
+                    if p.answer is not None:
+                        ok, norm_ans = _normalize_and_validate_patch_answer(questions[p.index], p.answer)
+                        if not ok:
+                            raise ValueError("invalid patch answer for question type")
+                        normalized_answers[p.index] = norm_ans
+                review = candidate_review
+                break
+            except (QueryError, ValueError, ValidationError) as exc:
+                if isinstance(exc, QueryError) and exc.code not in {
+                    "MODEL_INVALID",
+                    "MODEL_RESPONSE_INVALID",
+                }:
+                    raise
+                last_exc = exc
+                _logger.warning("exam review output rejected: attempt=%d reason=%s", attempt, exc)
+        if review is None:
+            raise QueryError("MODEL_INVALID", INVALID_MESSAGE) from last_exc
 
         patched = [dict(q) for q in questions]
         for patch in review.patches:
             if 0 <= patch.index < len(patched):
                 if patch.answer is not None:
-                    patched[patch.index]["answer"] = patch.answer
+                    patched[patch.index]["answer"] = normalized_answers.get(patch.index, patch.answer)
                 if patch.explanation is not None:
                     patched[patch.index]["explanation"] = patch.explanation
                 if patch.pitfall is not None:

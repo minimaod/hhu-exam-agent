@@ -497,8 +497,11 @@ def fill_blank_answers(ans: Any, n_blanks: int) -> list[list[str]]:
         n_blanks = 1
     if not isinstance(ans, list):
         out = [[str(ans)]]
-    elif ans and isinstance(ans[0], list):
-        out = [[str(x) for x in grp] for grp in ans]
+    elif ans and any(isinstance(grp, list) for grp in ans):
+        out = [
+            [str(x) for x in grp] if isinstance(grp, list) else [str(grp)]
+            for grp in ans
+        ]
     elif n_blanks == 1:
         out = [[str(x) for x in ans]]
     elif len(ans) == n_blanks:

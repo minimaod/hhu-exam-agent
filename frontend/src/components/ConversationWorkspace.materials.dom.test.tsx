@@ -1030,3 +1030,54 @@ test("R014：工作台分批补题时终态先返回、迟到的旧批次不倒�
   expect(screen.getByText(/章节测试 · 2 题/)).toBeTruthy();
   expect(screen.queryByText(/正在后台生成下一批/)).toBeNull();
 });
+
+test("R014.1：XHR 上传必带 X-HHU-CSRF 与访客头，且 401 派发登录失效事件", async () => {
+  const { uploadConversationMaterial } = await import("../lib/materialsApi.ts");
+  const { CSRF_HEADER, UNAUTHORIZED_EVENT } = await import("../lib/apiFetch.ts");
+  const { VISITOR_ID_HEADER } = await import("../lib/analytics.ts");
+
+  const origFetch = globalThis.fetch;
+  const origXhr = globalThis.XMLHttpRequest;
+  const sentHeaders: Record<string, string> = {};
+  let unauthorizedCount = 0;
+  const onUnauth = () => {
+    unauthorizedCount += 1;
+  };
+  window.addEventListener(UNAUTHORIZED_EVENT, onUnauth);
+
+  class FakeXHR {
+    withCredentials = false;
+    status = 401;
+    responseText = JSON.stringify({ detail: "请先登录。" });
+    upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    open() {}
+    setRequestHeader(k: string, v: string) {
+      sentHeaders[k] = v;
+    }
+    send() {
+      this.upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 } as ProgressEvent);
+      this.onload?.();
+    }
+  }
+
+  try {
+    // 取消 fetch mock，确保真实走 XHR 分支
+    globalThis.fetch = (() => Promise.resolve(new Response())) as typeof fetch;
+    globalThis.XMLHttpRequest = FakeXHR as unknown as typeof XMLHttpRequest;
+    const progressValues: number[] = [];
+    const file = new File(["%PDF-1.4"], "fresh.pdf", { type: "application/pdf" });
+    await expect(
+      uploadConversationMaterial("conv-1", file, (p) => progressValues.push(p)),
+    ).rejects.toThrow("请先登录。");
+    expect(sentHeaders[CSRF_HEADER]).toBe("1");
+    expect(sentHeaders[VISITOR_ID_HEADER]).toBeTruthy();
+    expect(progressValues).toContain(50);
+    expect(unauthorizedCount).toBe(1);
+  } finally {
+    window.removeEventListener(UNAUTHORIZED_EVENT, onUnauth);
+    globalThis.fetch = origFetch;
+    globalThis.XMLHttpRequest = origXhr;
+  }
+});

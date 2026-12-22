@@ -2080,6 +2080,7 @@ class MaterialRepository:
         coverage: ArtifactCoverage | None = None,
         outputs: list[OutputKind] | tuple[OutputKind, ...] | None = None,
         conversation_id: str | None = None,
+        resume_artifact_id: str | None = None,
     ) -> ArtifactAcquireResult:
         now = _now()
         normalized_hint = (course_hint or "").strip()
@@ -2109,43 +2110,70 @@ class MaterialRepository:
                     conn, conversation_id=conversation_id, material_id=material_id, now=now
                 )
 
-            # 查找同账号、同内容(file_sha256)、同页段、同输入版本(rule_version)的已有有效成果。
-            # course_hint 兼容规则：任一方为空或两者相同才可复用；显式指定不同课程（如物理 vs 化学）不跨课复用。
-            candidate_rows = conn.execute(
-                """
-                SELECT a.id, a.material_id, a.status, a.current_step, a.conversation_id,
-                       a.course_hint, a.skeleton_json, a.notes_html, a.graph_tree_json,
-                       a.coverage_warnings_json, a.requested_outputs_json, a.billing_source, a.credential_version,
-                       a.notes_status, a.quiz_status, a.graph_status, a.updated_at
-                FROM material_artifacts a
-                JOIN personal_materials m ON m.id = a.material_id AND m.owner_id = a.owner_id
-                WHERE a.owner_id = ? AND a.file_sha256 = ? AND m.status = 'active'
-                  AND a.start_page = ? AND a.end_page = ? AND a.rule_version = ?
-                  AND (? = '' OR a.course_hint = '' OR a.course_hint = ?)
-                ORDER BY
-                    CASE WHEN a.material_id = ? AND a.course_hint = ? THEN 0
-                         WHEN a.material_id = ? THEN 1
-                         WHEN a.course_hint = ? THEN 2
-                         ELSE 3 END ASC,
-                    (CASE WHEN a.notes_status = 'ready' THEN 1 ELSE 0 END
-                     + CASE WHEN a.quiz_status = 'ready' THEN 1 ELSE 0 END
-                     + CASE WHEN a.graph_status = 'ready' THEN 1 ELSE 0 END) DESC,
-                    a.updated_at DESC
-                """,
-                (
-                    self._owner_id,
-                    file_sha256,
-                    start_page,
-                    end_page,
-                    rule_version,
-                    normalized_hint,
-                    normalized_hint,
-                    material_id,
-                    normalized_hint,
-                    material_id,
-                    normalized_hint,
-                ),
-            ).fetchall()
+            if resume_artifact_id:
+                resume_row = conn.execute(
+                    """
+                    SELECT a.id, a.material_id, a.start_page, a.end_page, a.rule_version,
+                           a.status, a.current_step, a.conversation_id,
+                           a.course_hint, a.skeleton_json, a.notes_html, a.graph_tree_json,
+                           a.coverage_warnings_json, a.requested_outputs_json, a.billing_source, a.credential_version,
+                           a.notes_status, a.quiz_status, a.graph_status, a.updated_at
+                    FROM material_artifacts a
+                    JOIN personal_materials m ON m.id = a.material_id AND m.owner_id = a.owner_id
+                    WHERE a.id = ? AND a.owner_id = ? AND m.status = 'active'
+                    """,
+                    (resume_artifact_id, self._owner_id),
+                ).fetchone()
+                if (
+                    resume_row is None
+                    or str(resume_row["material_id"]) != material_id
+                    or int(resume_row["start_page"]) != start_page
+                    or int(resume_row["end_page"]) != end_page
+                    or str(resume_row["rule_version"]) != rule_version
+                ):
+                    raise MaterialConflictError(
+                        "原成果已变更或不存在，无法继续补齐，请刷新后重新生成。"
+                    )
+                candidate_rows = [resume_row]
+                normalized_hint = str(resume_row["course_hint"] or "").strip()
+            else:
+                # 查找同账号、同内容(file_sha256)、同页段、同输入版本(rule_version)的已有有效成果。
+                # course_hint 兼容规则：任一方为空或两者相同才可复用；显式指定不同课程（如物理 vs 化学）不跨课复用。
+                candidate_rows = conn.execute(
+                    """
+                    SELECT a.id, a.material_id, a.status, a.current_step, a.conversation_id,
+                           a.course_hint, a.skeleton_json, a.notes_html, a.graph_tree_json,
+                           a.coverage_warnings_json, a.requested_outputs_json, a.billing_source, a.credential_version,
+                           a.notes_status, a.quiz_status, a.graph_status, a.updated_at
+                    FROM material_artifacts a
+                    JOIN personal_materials m ON m.id = a.material_id AND m.owner_id = a.owner_id
+                    WHERE a.owner_id = ? AND a.file_sha256 = ? AND m.status = 'active'
+                      AND a.start_page = ? AND a.end_page = ? AND a.rule_version = ?
+                      AND (? = '' OR a.course_hint = '' OR a.course_hint = ?)
+                    ORDER BY
+                        CASE WHEN a.material_id = ? AND a.course_hint = ? THEN 0
+                             WHEN a.material_id = ? THEN 1
+                             WHEN a.course_hint = ? THEN 2
+                             ELSE 3 END ASC,
+                        (CASE WHEN a.notes_status = 'ready' THEN 1 ELSE 0 END
+                         + CASE WHEN a.quiz_status = 'ready' THEN 1 ELSE 0 END
+                         + CASE WHEN a.graph_status = 'ready' THEN 1 ELSE 0 END) DESC,
+                        a.updated_at DESC
+                    """,
+                    (
+                        self._owner_id,
+                        file_sha256,
+                        start_page,
+                        end_page,
+                        rule_version,
+                        normalized_hint,
+                        normalized_hint,
+                        material_id,
+                        normalized_hint,
+                        material_id,
+                        normalized_hint,
+                    ),
+                ).fetchall()
 
             explicit_hints = {str(row["course_hint"]) for row in candidate_rows if row["course_hint"]}
             if not normalized_hint and len(explicit_hints) > 1:
@@ -2270,7 +2298,8 @@ class MaterialRepository:
                     (
                         ar
                         for ar in active_rows
-                        if int(ar["start_page"]) == start_page
+                        if (not resume_artifact_id or str(ar["id"]) == resume_artifact_id)
+                        and int(ar["start_page"]) == start_page
                         and int(ar["end_page"]) == end_page
                         and str(ar["rule_version"]) == rule_version
                         and _hint_compatible(ar["course_hint"])
@@ -2308,7 +2337,8 @@ class MaterialRepository:
                     )
                 matching_active = [
                     row for row in active_rows
-                    if int(row["start_page"]) == start_page
+                    if (not resume_artifact_id or str(row["id"]) == resume_artifact_id)
+                    and int(row["start_page"]) == start_page
                     and int(row["end_page"]) == end_page
                     and str(row["rule_version"]) == rule_version
                     and _hint_compatible(row["course_hint"])
@@ -2881,8 +2911,9 @@ class MaterialRepository:
         generation_token: str,
         planned_kc_ids: list[str],
         total_batches: int,
+        planned_batches: list[list[str]] | None = None,
     ) -> dict[str, object] | None:
-        """在写事务内初始化或读回固定的分批出题计划，确保续跑不漏题、不重号。"""
+        """在写事务内初始化或读回固定的分批出题计划，确保续跑不漏题、不重号，兼容旧版 checkpoint 自动还原。"""
         now = _now()
         with self._write() as conn:
             if not self._is_active_artifact_token(
@@ -2902,11 +2933,43 @@ class MaterialRepository:
                 and isinstance(existing.get("planned_kc_ids"), list)
                 and existing.get("planned_kc_ids")
             ):
+                if isinstance(existing.get("planned_batches"), list) and existing.get("planned_batches"):
+                    return existing
+                # 兼容 R014 早期未存 planned_batches 的旧任务：在事务内按旧版每批 4 个还原固定批次表
+                old_ids = [str(x) for x in existing["planned_kc_ids"] if isinstance(x, str) and x]
+                rebuilt = [old_ids[i : i + 4] for i in range(0, len(old_ids), 4)]
+                existing = dict(existing)
+                existing["planned_batches"] = rebuilt
+                existing["total_batches"] = len(rebuilt)
+                conn.execute(
+                    """
+                    UPDATE material_artifacts
+                    SET coverage_warnings_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        _write_artifact_coverage(
+                            warnings,
+                            coverage,
+                            notes_checkpoint=_read_notes_checkpoint(raw),
+                            quiz_checkpoint=existing,
+                            output_billing=_read_artifact_billing(raw),
+                        ),
+                        now,
+                        artifact_id,
+                    ),
+                )
                 return existing
+            fixed_batches = (
+                [list(b) for b in planned_batches]
+                if planned_batches
+                else [list(planned_kc_ids[i : i + 4]) for i in range(0, len(planned_kc_ids), 4)]
+            )
             checkpoint: dict[str, object] = {
                 "version": 1,
                 "planned_kc_ids": list(planned_kc_ids),
-                "total_batches": int(total_batches),
+                "planned_batches": fixed_batches,
+                "total_batches": len(fixed_batches) if fixed_batches else int(total_batches),
                 "completed_batches": [],
             }
             conn.execute(
@@ -2959,6 +3022,13 @@ class MaterialRepository:
                 "total_batches": 1,
                 "completed_batches": [],
             }
+            planned_batches = checkpoint.get("planned_batches")
+            if isinstance(planned_batches, list) and planned_batches:
+                if not (0 <= batch_index < len(planned_batches)):
+                    raise MaterialConflictError("出题批次编号与原计划不一致，请刷新后重试。")
+                expected_kcs = [str(x) for x in planned_batches[batch_index]]
+                if list(kc_ids) != expected_kcs:
+                    raise MaterialConflictError("出题批次知识点与原计划不一致，请刷新后重试。")
             completed = list(checkpoint.get("completed_batches") or [])
             for item in completed:
                 if isinstance(item, dict) and int(item.get("batch_index", -1)) == batch_index:
@@ -3170,14 +3240,20 @@ class MaterialRepository:
             if "quiz" in mark_outputs_ready and questions_override is None:
                 existing_quiz_ckpt = _read_quiz_checkpoint(cur_row["coverage_warnings_json"])
                 if existing_quiz_ckpt is not None:
-                    expected_batches = int(existing_quiz_ckpt.get("total_batches") or 0)
-                    done_batches = {
-                        int(b["batch_index"])
+                    planned_batches = existing_quiz_ckpt.get("planned_batches")
+                    done_by_idx = {
+                        int(b["batch_index"]): [str(x) for x in (b.get("kc_ids") or [])]
                         for b in (existing_quiz_ckpt.get("completed_batches") or [])
                         if isinstance(b, dict) and "batch_index" in b
                     }
-                    if expected_batches > 0 and len(done_batches) < expected_batches:
-                        return False
+                    if isinstance(planned_batches, list) and planned_batches:
+                        for idx, exp_kcs in enumerate(planned_batches):
+                            if done_by_idx.get(idx) != [str(x) for x in exp_kcs]:
+                                return False
+                    else:
+                        expected_batches = int(existing_quiz_ckpt.get("total_batches") or 0)
+                        if expected_batches > 0 and len(done_by_idx) < expected_batches:
+                            return False
             previous_warnings, coverage = _read_artifact_coverage(cur_row["coverage_warnings_json"])
             coverage_warnings = list(dict.fromkeys([
                 *coverage_warnings,

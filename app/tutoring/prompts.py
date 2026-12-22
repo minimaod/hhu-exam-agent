@@ -75,7 +75,94 @@ FOLLOWUP_SYSTEM_PROMPT = """\
 """
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+# 仅在单个 JSON 字符串字面量内部识别明确数学公式片段，避免跨字段或价格 "$5...$6" 误伤普通换行。
+_JSON_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+_PRICE_LIKE_PREFIX = re.compile(r'^\s*\d+(?:\.\d+)?(?:\s|[,.;:!?，。；：]|\\n|$)')
+_INLINE_MATH_OP = re.compile(r'[\\^_{}=+\-*/<>]')
+_PLAIN_NEWLINE_ESCAPE = re.compile(
+    r'(?<!\\)\\n(?!(?:abla|eq|e|u|otin|ot|atural|eg|i|less|gtr|leq|geq|mid|parallel|sim|cong|subseteq|orm)(?![A-Za-z]))'
+)
+_CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+_LATEX_COLLIDING_CMD = re.compile(
+    r'\\\\|\\([fbtr][A-Za-z]+|'
+    r'(?:nabla|neq|ne|nu|notin|not|natural|neg|ni|nless|ngtr|nleq|ngeq|nmid|nparallel|nsim|ncong|nsubseteq|norm)(?![A-Za-z]))'
+)
 _JSON_ESCAPE_FIX = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def _protect_latex_colliding_commands(text: str) -> str:
+    def _protect_body(body: str) -> str:
+        return _LATEX_COLLIDING_CMD.sub(
+            lambda m: r"\\" + m.group(1) if m.group(1) else m.group(0),
+            body,
+        )
+
+    def _is_inline_math(inner: str) -> bool:
+        if not inner or "\r" in inner or "\n" in inner:
+            return False
+        if _CJK_RE.search(inner) and r"\text" not in inner:
+            return False
+        if _PLAIN_NEWLINE_ESCAPE.search(inner):
+            return False
+        if _PRICE_LIKE_PREFIX.match(inner) and not _INLINE_MATH_OP.search(inner):
+            return False
+        return True
+
+    def _find_unescaped(s: str, token: str, start: int) -> int:
+        idx = start
+        while True:
+            pos = s.find(token, idx)
+            if pos < 0:
+                return -1
+            # 统计 token 之前连续反斜杠数量，偶数才表示未转义
+            bs = 0
+            k = pos - 1
+            while k >= 0 and s[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                return pos
+            idx = pos + len(token)
+
+    def _fix_string_literal(str_match: re.Match[str]) -> str:
+        s = str_match.group(0)
+        out: list[str] = []
+        i = 0
+        n = len(s)
+        while i < n:
+            if s[i : i + 2] == "$$" and (i == 0 or s[i - 1] != "\\"):
+                end = _find_unescaped(s, "$$", i + 2)
+                if end != -1:
+                    out.append(_protect_body(s[i : end + 2]))
+                    i = end + 2
+                    continue
+            elif s[i : i + 3] in (r"\\(", r"\\[") and (i == 0 or s[i - 1] != "\\"):
+                closer_re = r"\\\\?\)" if s[i + 2] == "(" else r"\\\\?\]"
+                m_close = re.search(closer_re, s[i + 3 :])
+                if m_close is not None:
+                    end = i + 3 + m_close.end()
+                    out.append(_protect_body(s[i:end]))
+                    i = end
+                    continue
+            elif s[i : i + 2] in (r"\(", r"\[") and (i == 0 or s[i - 1] != "\\"):
+                closer_re = r"\\\\?\)" if s[i + 1] == "(" else r"\\\\?\]"
+                m_close = re.search(closer_re, s[i + 2 :])
+                if m_close is not None:
+                    end = i + 2 + m_close.end()
+                    out.append(_protect_body(s[i:end]))
+                    i = end
+                    continue
+            elif s[i] == "$" and (i == 0 or s[i - 1] != "\\"):
+                end = _find_unescaped(s, "$", i + 1)
+                if end != -1 and _is_inline_math(s[i + 1 : end]):
+                    out.append(_protect_body(s[i : end + 1]))
+                    i = end + 1
+                    continue
+            out.append(s[i])
+            i += 1
+        return "".join(out)
+
+    return _JSON_STRING_LITERAL.sub(_fix_string_literal, text)
 
 
 def _escape_invalid_backslashes(text: str) -> str:
@@ -96,7 +183,7 @@ def parse_json_object(raw: str | None) -> dict:
     end = text.rfind("}")
     if start < 0 or end <= start:
         raise QueryError("MODEL_RESPONSE_INVALID", _INVALID_MESSAGE)
-    candidate = text[start : end + 1]
+    candidate = _protect_latex_colliding_commands(text[start : end + 1])
 
     try:
         payload = json.loads(candidate)

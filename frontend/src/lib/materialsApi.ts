@@ -1,5 +1,6 @@
 import type { ReviewKnowledgePoint } from "./reviewWorkbench";
-import { apiFetch } from "./apiFetch.ts";
+import { apiFetch, CSRF_HEADER, UNAUTHORIZED_EVENT } from "./apiFetch.ts";
+import { getVisitorId, VISITOR_ID_HEADER } from "./analytics.ts";
 import { readErrorDetail } from "./papersApi.ts";
 
 export type GuideCategory = "concept" | "formula" | "method" | "pitfall";
@@ -761,13 +762,15 @@ export async function uploadConversationMaterial(
   const form = new FormData();
   form.append("file", file);
   const url = `/api/conversations/${encodeURIComponent(conversationId)}/materials/upload`;
-  const isTestEnv = typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent);
-  if (onUploadProgress && !isTestEnv && typeof XMLHttpRequest !== "undefined" && typeof window !== "undefined") {
+  const fetchIsMocked = typeof fetch === "function" && "mock" in fetch;
+  if (onUploadProgress && !fetchIsMocked && typeof XMLHttpRequest !== "undefined" && typeof window !== "undefined") {
     return new Promise<ConversationMaterialUploadResponse>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", url, true);
       xhr.withCredentials = true;
       xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+      xhr.setRequestHeader(CSRF_HEADER, "1");
+      xhr.setRequestHeader(VISITOR_ID_HEADER, getVisitorId());
       if (xhr.upload) {
         xhr.upload.onprogress = (event) => {
           if (event.lengthComputable && event.total > 0) {
@@ -777,6 +780,9 @@ export async function uploadConversationMaterial(
       }
       xhr.onerror = () => reject(new MaterialsApiError("上传学习资料失败，请检查网络后重试。", 0));
       xhr.onload = () => {
+        if (xhr.status === 401) {
+          window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+        }
         try {
           const parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
           if (xhr.status >= 200 && xhr.status < 300) {
@@ -832,7 +838,8 @@ export async function generateConversationMaterialArtifact(
     startPage?: number;
     endPage?: number;
     courseHint?: string;
-    coverageMode?: ArtifactInputMode,
+    coverageMode?: ArtifactInputMode;
+    resumeArtifactId?: string;
   },
 ): Promise<ConversationMaterialGenerateResponse> {
   const res = await apiFetch(
@@ -843,6 +850,7 @@ export async function generateConversationMaterialArtifact(
       body: JSON.stringify({
         outputs: options.outputs,
         ...(options.coverageMode ? { coverage_mode: options.coverageMode } : {}),
+        ...(options.resumeArtifactId ? { resume_artifact_id: options.resumeArtifactId } : {}),
         ...(options.startPage ? { start_page: options.startPage } : {}),
         ...(options.endPage ? { end_page: options.endPage } : {}),
         ...(options.courseHint?.trim() ? { course_hint: options.courseHint.trim() } : {}),

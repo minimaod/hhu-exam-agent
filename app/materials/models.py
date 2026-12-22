@@ -396,6 +396,7 @@ class CreateArtifactRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     coverage_mode: ArtifactInputMode = "recognize"
+    resume_artifact_id: str | None = Field(default=None, max_length=80)
 
     start_page: int = Field(ge=1)
     end_page: int = Field(ge=1)

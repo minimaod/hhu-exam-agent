@@ -1208,12 +1208,22 @@ class MaterialService:
         coverage_mode: ArtifactInputMode = "recognize",
         task_id: str | None = None,
         on_quiz_partial_ready: Callable[[ArtifactDetailView], None] | None = None,
+        resume_artifact_id: str | None = None,
     ) -> ArtifactDetailView:
         target_outputs = _normalize_outputs(outputs)
         mat = self._repo.get_material(material_id)
         self._validate_page_range(
             page_count=mat.page_count, start_page=start_page, end_page=end_page
         )
+        resume_target: ArtifactDetailView | None = None
+        if resume_artifact_id:
+            resume_target = self._repo.get_artifact_detail(resume_artifact_id)
+            if (
+                resume_target.material_id != mat.id
+                or resume_target.start_page != start_page
+                or resume_target.end_page != end_page
+            ):
+                raise MaterialConflictError("目标成果与当前资料范围不匹配，请刷新后重试。")
         task_id = task_id or f"gen:{uuid.uuid4()}"
 
         def _report(stage: str, stage_label: str) -> None:
@@ -1303,6 +1313,10 @@ class MaterialService:
                 )
                 rule_version, coverage, pages = bind_inputs(EXAMPASS_RULE_VERSION, refreshed)
             readability = build_readability_report(mat.id, start_page, end_page, pages)
+            if resume_target is not None and resume_target.rule_version != rule_version:
+                raise MaterialConflictError(
+                    "所选页的识图内容或版本已更新，无法在原成果上续跑，请点击重新生成以基于最新内容出题。"
+                )
             if coverage.missing_pages and coverage_mode != "partial":
                 raise MaterialCoverageRequiredError(
                     coverage.missing_pages, can_generate_partial=readability.sufficient
@@ -1323,6 +1337,7 @@ class MaterialService:
                 default_title=mat.display_name.rsplit(".", 1)[0],
                 outputs=target_outputs,
                 conversation_id=conversation_id,
+                resume_artifact_id=resume_artifact_id,
             )
             requested_outputs = target_outputs
 
@@ -1609,27 +1624,31 @@ class MaterialService:
                                 for batch in batches
                                 for point in batch
                             ]
+                            planned_batches_ids = [
+                                [str(point["id"]) for point in batch]
+                                for batch in batches
+                            ]
                             quiz_total_batches = len(batches)
                             ckpt = self._repo.init_artifact_quiz_plan(
                                 artifact_id=acquire.artifact_id,
                                 generation_token=token,
                                 planned_kc_ids=planned_kc_ids,
                                 total_batches=quiz_total_batches,
+                                planned_batches=planned_batches_ids,
                             )
                             if ckpt is None:
                                 raise MaterialConflictError("资料状态已变更，请刷新后重试。")
-                            saved_planned_ids = [
-                                str(kc_id)
-                                for kc_id in (ckpt.get("planned_kc_ids") or [])
-                                if isinstance(kc_id, str) and kc_id in knowledge_points
-                            ]
-                            if saved_planned_ids:
-                                batch_size = max(1, len(batches[0])) if batches else 4
-                                saved_points = [knowledge_points[kc_id] for kc_id in saved_planned_ids]
-                                batches = [
-                                    saved_points[i : i + batch_size]
-                                    for i in range(0, len(saved_points), batch_size)
-                                ]
+                            saved_batches = ckpt.get("planned_batches")
+                            if isinstance(saved_batches, list) and saved_batches:
+                                rebuilt_batches: list[list[dict[str, Any]]] = []
+                                for b_kcs in saved_batches:
+                                    if not isinstance(b_kcs, list):
+                                        raise MaterialConflictError("出题批次计划异常，请重新生成。")
+                                    missing_kcs = [k for k in b_kcs if str(k) not in knowledge_points]
+                                    if missing_kcs:
+                                        raise MaterialConflictError("知识骨架与原出题计划不一致，请重新生成。")
+                                    rebuilt_batches.append([knowledge_points[str(k)] for k in b_kcs])
+                                batches = rebuilt_batches
                                 quiz_total_batches = len(batches)
                             completed_indices = {
                                 int(item["batch_index"])
