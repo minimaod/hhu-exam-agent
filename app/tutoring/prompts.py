@@ -75,10 +75,15 @@ FOLLOWUP_SYSTEM_PROMPT = """\
 """
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_JSON_ESCAPE_FIX = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def _escape_invalid_backslashes(text: str) -> str:
+    return _JSON_ESCAPE_FIX.sub(lambda m: m.group(0) if m.group(1) else r"\\", text)
 
 
 def parse_json_object(raw: str | None) -> dict:
-    """解析模型返回的 JSON 对象；允许去掉 Markdown 代码围栏。"""
+    """解析模型返回的 JSON 对象；允许去掉 Markdown 代码围栏，并容错 LaTeX 非法单反斜杠。"""
 
     if not raw or not raw.strip():
         raise QueryError("MODEL_RESPONSE_INVALID", _INVALID_MESSAGE)
@@ -96,7 +101,10 @@ def parse_json_object(raw: str | None) -> dict:
     try:
         payload = json.loads(candidate)
     except json.JSONDecodeError as exc:
-        raise QueryError("MODEL_RESPONSE_INVALID", _INVALID_MESSAGE) from exc
+        try:
+            payload = json.loads(_escape_invalid_backslashes(candidate))
+        except json.JSONDecodeError:
+            raise QueryError("MODEL_RESPONSE_INVALID", _INVALID_MESSAGE) from exc
     if not isinstance(payload, dict):
         raise QueryError("MODEL_RESPONSE_INVALID", _INVALID_MESSAGE)
     return payload

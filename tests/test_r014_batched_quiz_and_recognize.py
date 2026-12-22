@@ -316,3 +316,14 @@ def test_extract_skeleton_preview_compact_output() -> None:
     assert len(preview) == 1
     assert preview[0].chapter == "第一章 极限与连续"
     assert len(preview[0].points) == 8
+
+
+def test_parse_json_object_tolerates_latex_single_backslashes() -> None:
+    from app.tutoring.prompts import parse_json_object
+
+    raw = r'{"summary": "求 \int \sin x dx 与 \underline{极限}，已转义 \\frac{1}{2}，中文 \u4e2d\n换行"}'
+    parsed = parse_json_object(raw)
+    assert r"\int \sin x dx" in parsed["summary"]
+    assert r"\underline{极限}" in parsed["summary"]
+    assert r"\frac{1}{2}" in parsed["summary"]
+    assert "中文 中\n换行" in parsed["summary"]
