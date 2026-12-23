@@ -2171,8 +2171,9 @@ class MaterialService:
             raise MaterialStorageError("馆藏试卷已导入，但读取会话资料失败，请刷新页面查看。")
 
         title = item.material.display_name.rsplit(".", 1)[0]
+        quoted_title = title if ("《" in title and "》" in title) else f"《{title}》"
         notice = (
-            f"已为你导入馆藏试卷《{title}》（{paper_course}，共 {item.material.page_count} 页）。"
+            f"已为你导入馆藏试卷 {quoted_title}（{paper_course}，共 {item.material.page_count} 页）。"
             "正在按历年真题模式为你拆解核心考点，拆完可一键出同考点类似变式题速通。"
         )
         return ConversationMaterialUploadResponse(

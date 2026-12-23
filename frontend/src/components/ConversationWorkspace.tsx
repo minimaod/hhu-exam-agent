@@ -84,7 +84,7 @@ import {
   validateLocalImage,
   AttachmentsApiError,
 } from "../lib/attachmentsApi";
-import type { InAppBrowserKind, PaperItem } from "../lib/papersApi";
+import { fetchPapers, type InAppBrowserKind, type PaperItem } from "../lib/papersApi";
 import {
   classifySuggestion,
   type DownloadStates,
@@ -141,6 +141,7 @@ type ConversationWorkspaceProps = {
   inAppBrowser?: InAppBrowserKind;
   onDownload: (paper: PaperItem, cardKey?: string) => void;
   onCheckDownload?: (paper: PaperItem, cardKey?: string) => void;
+  onAnalyzePaper?: (paper: PaperItem) => void;
   onOpenRecord: (recordId: string) => void;
   /** 从学习记忆跳回某次会话；只切到该会话，不复制任何内容。 */
   openConversationId?: string | null;
@@ -289,6 +290,7 @@ export default function ConversationWorkspace({
   inAppBrowser = null,
   onDownload,
   onCheckDownload,
+  onAnalyzePaper,
   onOpenRecord,
   openConversationId = null,
   onConversationOpened,
@@ -2997,6 +2999,9 @@ export default function ConversationWorkspace({
               overBudget: Boolean(error.overBudget),
               message: error.message,
             });
+          } else if (error instanceof MaterialsApiError && error.status === 409) {
+            startProgressPolling(targetConvId, { reloadOnEmpty: true, initialActive: true });
+            setNotice("该资料正在后台处理中，进度将自动同步。");
           } else {
             setErrorNotice(toMessage(error));
           }
@@ -3509,6 +3514,7 @@ export default function ConversationWorkspace({
           intent.clientConversationId,
         );
       } catch (error) {
+        setNotice(null);
         setErrorNotice(toMessage(error));
       } finally {
         setImportingCatalog(false);
@@ -3528,6 +3534,30 @@ export default function ConversationWorkspace({
       setConfirmCatalogPaper(pendingCatalogPaper);
     }
   }, [active, handleImportCatalogPaper, onPendingCatalogPaperConsumed, pendingCatalogPaper]);
+
+  useEffect(() => {
+    if (!confirmCatalogPaper || confirmCatalogPaper.paperTitle) return;
+    const controller = new AbortController();
+    const targetPaperId = confirmCatalogPaper.paperId;
+    void fetchPapers({}, controller.signal)
+      .then((res) => {
+        const matched = res.items.find((item) => item.id === targetPaperId);
+        if (!matched?.title) return;
+        setConfirmCatalogPaper((prev) =>
+          prev && prev.paperId === targetPaperId && !prev.paperTitle
+            ? {
+                ...prev,
+                paperTitle: matched.title,
+                paperCourse: prev.paperCourse || matched.course,
+              }
+            : prev,
+        );
+      })
+      .catch(() => {
+        // 查询失败时退回泛化文案。
+      });
+    return () => controller.abort();
+  }, [confirmCatalogPaper]);
 
   const conversationMaterials =
     detailState.phase === "ready" ? (detailState.detail.materials ?? []) : [];
@@ -4021,6 +4051,7 @@ export default function ConversationWorkspace({
                             inAppBrowser={inAppBrowser}
                             onDownload={onDownload}
                             onCheckDownload={onCheckDownload}
+                            onAnalyzePaper={onAnalyzePaper}
                             onRetry={handleRetry}
                             onRegenerateReply={(item) => void handleRegenerateReply(item)}
                             regeneratingReply={regeneratingReplyId === turn.request_id}
@@ -4206,7 +4237,9 @@ export default function ConversationWorkspace({
                                 !item.stage_label.includes("批")
                                   ? `（第 ${item.batch_current}/${item.batch_total} 批）`
                                   : ""}
-                                {(item.kind === "ocr" || item.stage === "ocr") && item.ocr_total > 0
+                                {(item.kind === "ocr" || item.stage === "ocr") &&
+                                item.ocr_total > 0 &&
+                                !item.stage_label.includes("/")
                                   ? `（已处理 ${item.ocr_done}/${item.ocr_total} 页${
                                       failedPages.length > 0
                                         ? `，失败第 ${failedPages.join("、")} 页`

@@ -46,6 +46,7 @@ type ConversationTurnProps = {
   inAppBrowser?: InAppBrowserKind;
   onDownload: (paper: PaperItem, cardKey?: string) => void;
   onCheckDownload?: (paper: PaperItem, cardKey?: string) => void;
+  onAnalyzePaper?: (paper: PaperItem) => void;
   onRetry: (turn: StoredTurn) => void;
   /** 只重做正文：业务操作已经成功，不能重跑。 */
   onRegenerateReply?: (turn: StoredTurn) => void;
@@ -227,6 +228,7 @@ export default function ConversationTurn({
   inAppBrowser = null,
   onDownload,
   onCheckDownload,
+  onAnalyzePaper,
   onRetry,
   onRegenerateReply,
   regeneratingReply = false,
@@ -790,6 +792,7 @@ export default function ConversationTurn({
               showMessage={showResultMessage}
               onDownload={onDownload}
               onCheckDownload={onCheckDownload}
+              onAnalyzePaper={onAnalyzePaper}
             />
           )}
 

@@ -460,27 +460,28 @@ def _clamp_notes_slide_refs(
 
 
 def build_notes_batches(skeleton: dict[str, Any]) -> list[dict[str, Any]]:
-    """将知识骨架确定性拆分为每批最多 8 个知识组件的笔记生成批次。
-    真题速通模式（exam_paper）下将多个小型考点模块合并装箱（单批上限 8 个考点），
-    避免 10~15 页试卷被切成 6~7 个零散小批次导致耗时过长和额度消耗过高。
+    """将知识骨架确定性拆分为笔记生成批次。
+    真题速通模式（exam_paper）下将多个小型考点模块合并装箱（单批上限 5 个考点），
+    兼顾提速省额与单次输出 token 余量，避免长卷触及截断上限。
     """
     chapters = list(skeleton.get("chapters") or [])
     is_exam = skeleton.get("doc_kind") == "exam_paper"
+    exam_limit = 5
     batches: list[dict[str, Any]] = []
     if is_exam:
         cur_chapters: list[dict[str, Any]] = []
         cur_count = 0
         for ch in chapters:
             kcs = list(ch.get("kcs") or [])
-            if len(kcs) > 8:
+            if len(kcs) > exam_limit:
                 if cur_chapters:
                     batches.append({"title": skeleton.get("title"), "chapters": cur_chapters})
                     cur_chapters, cur_count = [], 0
-                for i in range(0, len(kcs), 8):
+                for i in range(0, len(kcs), exam_limit):
                     sub_ch = dict(ch)
-                    sub_ch["kcs"] = kcs[i : i + 8]
+                    sub_ch["kcs"] = kcs[i : i + exam_limit]
                     batches.append({"title": skeleton.get("title"), "chapters": [sub_ch]})
-            elif cur_count + len(kcs) > 8 and cur_chapters:
+            elif cur_count + len(kcs) > exam_limit and cur_chapters:
                 batches.append({"title": skeleton.get("title"), "chapters": cur_chapters})
                 cur_chapters = [ch]
                 cur_count = len(kcs)
@@ -859,6 +860,11 @@ class DeepSeekExamPassGenerator:
                         )
                     except _NotesTruncatedError:
                         sections = sub_batch.get("chapters") or []
+                        if len(sections) > 1:
+                            mid = len(sections) // 2
+                            pending.appendleft({**sub_batch, "chapters": sections[mid:]})
+                            pending.appendleft({**sub_batch, "chapters": sections[:mid]})
+                            continue
                         if len(sections) != 1 or len(sections[0]["kcs"]) < 2:
                             raise
                         section = sections[0]

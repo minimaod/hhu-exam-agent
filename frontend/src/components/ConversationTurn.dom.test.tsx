@@ -221,8 +221,9 @@ describe("会话轮次的展示修正", () => {
     expect(screen.getAllByText("找到 1 份匹配的高数试卷。")).toHaveLength(1);
     expect(screen.getByText("查询结果")).toBeTruthy();
     expect(screen.getByText("高等数学（上）期末试卷")).toBeTruthy();
-    // 目录没有登记日期时如实说明
-    expect(screen.getByText("时间待补充")).toBeTruthy();
+    // 未登记日期时不再展示「时间待补充」占位字样
+    expect(screen.queryByText("时间待补充")).toBeNull();
+    expect(screen.getByText("高等数学")).toBeTruthy();
     expect(container.textContent).not.toContain("paper-internal-id");
   });
 

@@ -294,7 +294,8 @@ function AppShell() {
       }
       setAuthSource(source);
       setAuthMode(mode);
-      const nextUrl = buildAuthPath(mode, source);
+      const keepPaperId = readPaperIdFromLocation();
+      const nextUrl = buildAuthPath(mode, source, keepPaperId);
       window.history.pushState({ hhuAuthTarget: "conversations" }, "", nextUrl);
       recordAuthEntryVisit(mode, source);
     },
@@ -999,6 +1000,7 @@ function AppShell() {
               inAppBrowser={inAppBrowser}
               onDownload={handleDownload}
               onCheckDownload={handleCheckDownload}
+              onAnalyzePaper={handleAnalyzePaper}
               onOpenRecord={openRecord}
               openConversationId={openConversationId}
               onConversationOpened={consumeConversationRequest}
@@ -1359,7 +1361,7 @@ function AppShell() {
                             <p>按学年、考试日期从近到远排列</p>
                           </div>
                           <div className="paper-index-head" aria-hidden="true">
-                            <span>学年</span><span>试卷题名 / 课程</span><span>考试类型</span><span>考试日期</span><span>获取试卷</span>
+                            <span>学年</span><span>试卷题名 / 课程</span><span>考试类型</span><span>获取试卷</span>
                           </div>
                           <ul className="paper-index">
                             {papersState.items.slice(0, visiblePaperCount).map((paper) => {

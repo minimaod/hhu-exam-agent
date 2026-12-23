@@ -240,6 +240,11 @@ export default function AuthPage({
               )}
             </div>
           )}
+          {!pendingPrompt && !isReset && reason && isRegister && (
+            <div className="auth-pending-prompt" role="status">
+              <p>{reason}</p>
+            </div>
+          )}
           {!pendingPrompt && !isReset && targetHint === "materials" && (
             <div className="auth-pending-prompt" role="status">
               <p>

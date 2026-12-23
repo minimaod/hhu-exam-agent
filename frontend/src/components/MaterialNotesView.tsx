@@ -51,7 +51,11 @@ export function renderMathInElement(root: HTMLElement): void {
       }
       const blockLatex = m[1] ?? m[2];
       const inlineLatex = m[3] ?? m[4];
-      const latex = blockLatex ?? inlineLatex ?? "";
+      const latex = (blockLatex ?? inlineLatex ?? "")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&")
+        .replace(/\\\\([{}a-zA-Z]+)/g, "\\$1");
       const displayMode = blockLatex !== undefined;
       try {
         const rendered = katex.renderToString(latex, {

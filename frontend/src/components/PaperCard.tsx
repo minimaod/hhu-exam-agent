@@ -103,15 +103,9 @@ export default function PaperCard({
       </span>
       <div className="paper-description">
         <h3>{paper.title}</h3>
-        <p>{paper.course}</p>
+        <p>{examDate.known ? `${paper.course} · ${examDate.text}` : paper.course}</p>
       </div>
       <span className="paper-kind"><span className="sheet-badge">{EXAM_TYPE_LABELS[paper.exam_type]}</span></span>
-      <span
-        className={`paper-date${examDate.known ? "" : " is-unknown"}`}
-        title={examDate.known ? `考试日期：${examDate.text}` : undefined}
-      >
-        {examDate.text}
-      </span>
       <div className="paper-row-actions">
         {onAnalyzePaper && (
           <button

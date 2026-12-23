@@ -4,9 +4,17 @@ import { Fragment } from "react";
 const MATH_PATTERN =
   /(?<!\\)\$\$([\s\S]+?)\$\$|(?<!\\)\\\[([\s\S]+?)\\\]|(?<!\\)\\\(([\s\S]+?)\\\)|(?<!\\|\$)\$(?!\$)([^\s$](?:(?:\\.|[^\\$\n])*?[^\s$])?)\$(?!\d|\$)/g;
 
+function normalizeFormulaLatex(raw: string): string {
+  return raw
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/\\\\([{}a-zA-Z]+)/g, "\\$1");
+}
+
 function renderFormula(latex: string, original: string, displayMode: boolean) {
   try {
-    const html = katex.renderToString(latex, {
+    const html = katex.renderToString(normalizeFormulaLatex(latex), {
       displayMode,
       throwOnError: false,
       errorColor: "var(--katex-parse-error)",

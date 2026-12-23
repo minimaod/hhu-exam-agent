@@ -14,12 +14,24 @@ const paper: PaperItem = {
 };
 
 describe("试卷卡片：日期与下载反馈", () => {
-  test("不展示内部试卷 ID，未登记日期如实说明", () => {
+  test("不展示内部试卷 ID，未登记日期不显示占位字样", () => {
     const { container } = render(
       <PaperCard paper={paper} download={null} onDownload={vi.fn()} />,
     );
-    expect(screen.getByText("时间待补充")).toBeTruthy();
+    expect(screen.queryByText("时间待补充")).toBeNull();
+    expect(screen.getByText("高等数学")).toBeTruthy();
     expect(container.textContent).not.toContain("paper-internal-id");
+  });
+
+  test("已登记日期时紧跟课程名轻展示", () => {
+    render(
+      <PaperCard
+        paper={{ ...paper, exam_date: "2025-01-10" }}
+        download={null}
+        onDownload={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("高等数学 · 2025-01-10")).toBeTruthy();
   });
 
   test("下载中禁用按钮，重复点击不会再次触发", () => {

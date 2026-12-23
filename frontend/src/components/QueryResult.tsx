@@ -12,6 +12,7 @@ type QueryResultProps = {
   showMessage?: boolean;
   onDownload: (paper: PaperItem, cardKey?: string) => void;
   onCheckDownload?: (paper: PaperItem, cardKey?: string) => void;
+  onAnalyzePaper?: (paper: PaperItem) => void;
 };
 
 type NonFoundKind = Exclude<QueryKind, "found">;
@@ -62,6 +63,7 @@ export default function QueryResult({
   showMessage = true,
   onDownload,
   onCheckDownload,
+  onAnalyzePaper,
 }: QueryResultProps) {
   if (result.kind === "found") {
     return (
@@ -85,6 +87,7 @@ export default function QueryResult({
                 inAppBrowser={inAppBrowser}
                 onDownload={onDownload}
                 onCheckDownload={onCheckDownload}
+                onAnalyzePaper={onAnalyzePaper}
               />
             );
           })}
