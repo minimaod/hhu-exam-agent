@@ -35,6 +35,7 @@ from app.analytics.models import (
     EvalSuiteInfo,
     FailureBreakdownItem,
     OnlineQualitySummary,
+    OutcomeQuadrants,
     PendingActionSummaryItem,
     ReplayTraceEvalResponse,
     ToolHealthItem,
@@ -143,12 +144,12 @@ def _probe_r006_in_worker_env() -> tuple[bool, str | None]:
             else:
                 _R006_PROBE_CACHE = (
                     False,
-                    "当前运行环境缺少 R006 套件依赖或测试夹具，请在本地运行后导入 JSON 报告。",
+                    "当前运行环境缺少扩展评测套件依赖，请在本地运行后导入 JSON 报告。",
                 )
         except Exception:
             _R006_PROBE_CACHE = (
                 False,
-                "当前运行环境无法验证 R006 套件依赖，请在本地运行后导入 JSON 报告。",
+                "当前运行环境无法验证扩展评测套件依赖，请在本地运行后导入 JSON 报告。",
             )
         return _R006_PROBE_CACHE
 
@@ -158,34 +159,34 @@ def detect_available_suites() -> list[EvalSuiteInfo]:
     return [
         EvalSuiteInfo(
             suite="r005_core",
-            title="R005 核心闭环（12 例）",
-            description="离线验证解题诊断分支、纯概念单跳、单题快路径、动态工具门控与确认卡幂等（0 付费）。",
+            title="核心调度黄金集回归（12 例）",
+            description="确定性沙箱验证解题诊断分支、纯概念单跳、单题快路径、动态工具门控与确认卡幂等（0 外部调用）。",
             available=True,
         ),
         EvalSuiteInfo(
             suite="bad_case_regression",
-            title="线上 Bad Case 公开样例回归",
-            description="全量分页筛出所有已填可执行期望的 Bad Case 脱敏重跑，检验规则是否通过（0 付费）。",
+            title="线上 Bad Case 回归集",
+            description="确定性沙箱全量筛选已填写可执行期望的异常样例重跑，检验修复规则是否通过（0 外部调用）。",
             available=True,
         ),
         EvalSuiteInfo(
             suite="r006_short_reply",
-            title="R006 精简教学回复对照",
-            description="离线验证诊断追问与起手提示精简策略对照（0 付费）。",
+            title="精简教学回复对照",
+            description="确定性沙箱验证诊断追问与起手提示精简策略对照（0 外部调用）。",
             available=r006_ok,
             unavailable_reason=r006_reason,
         ),
         EvalSuiteInfo(
             suite="r006_shortcuts",
-            title="R006 单卡提示与轻追问快路径",
-            description="离线验证单卡起手提示与轻追问减少子模型调用（0 付费）。",
+            title="单卡提示与轻追问快路径",
+            description="确定性沙箱验证单卡起手提示与轻追问减少子模型调用（0 外部调用）。",
             available=r006_ok,
             unavailable_reason=r006_reason,
         ),
         EvalSuiteInfo(
             suite="r006_tool_profiles",
-            title="R006 两档固定工具前缀对照",
-            description="离线验证学习档/工作台档固定工具前缀与缓存波次（0 付费）。",
+            title="两档固定工具前缀对照",
+            description="确定性沙箱验证学习档/工作台档固定工具前缀与缓存波次（0 外部调用）。",
             available=r006_ok,
             unavailable_reason=r006_reason,
         ),
@@ -291,7 +292,7 @@ def build_admin_eval_summary(
         # 1. SQL 窗口内 Trace（选「今日」不再拉全历史）
         window_traces = conn.execute(
             f"""
-            SELECT id, billing_source, scenario_tag, status, failed_stage,
+            SELECT id, attempt_no, billing_source, scenario_tag, status, failed_stage,
                    error_code, model_calls, input_tokens, output_tokens,
                    cache_hit_tokens, cache_miss_tokens, first_progress_ms,
                    first_delta_ms, total_ms, is_bad_case, started_at
@@ -328,18 +329,28 @@ def build_admin_eval_summary(
             else:
                 bad_needs_spec += 1
 
-        # 3. SQL 层 JOIN 过滤窗口内 tool_call 事件
+        # 3. SQL 层 JOIN 过滤窗口内 tool_call 与 pending_action 事件（用于健康榜与轨迹四维指标）
         tool_buckets: dict[str, dict[str, Any]] = {}
+        trace_tool_seq: dict[str, list[str]] = {}
+        trace_has_failed_tool: set[str] = set()
+        trace_has_pending_action: set[str] = set()
         for ev in conn.execute(
             f"""
-            SELECT e.name, e.status, e.reason_code, e.latency_ms
+            SELECT e.trace_id, e.seq, e.event_type, e.name, e.status, e.reason_code, e.latency_ms
             FROM turn_trace_events e
             JOIN turn_traces t ON t.id = e.trace_id
-            WHERE e.event_type = 'tool_call' AND {tr_join_where}
+            WHERE e.event_type IN ('tool_call', 'pending_action') AND {tr_join_where}
+            ORDER BY e.trace_id, e.seq ASC
             """,
             tr_join_params,
         ).fetchall():
+            tid = str(ev["trace_id"])
+            ev_type = str(ev["event_type"])
+            if ev_type == "pending_action":
+                trace_has_pending_action.add(tid)
+                continue
             tname = str(ev["name"] or "unknown")
+            trace_tool_seq.setdefault(tid, []).append(tname)
             bucket = tool_buckets.setdefault(
                 tname,
                 {
@@ -355,6 +366,7 @@ def build_admin_eval_summary(
                 bucket["success"] += 1
             else:
                 bucket["failed"] += 1
+                trace_has_failed_tool.add(tid)
                 if ev["reason_code"]:
                     bucket["reasons"][str(ev["reason_code"])] += 1
             if ev["latency_ms"] is not None:
@@ -392,6 +404,41 @@ def build_admin_eval_summary(
         else 0.0
     )
 
+    # 四象限终局分布（严格互斥，总和 = total_turns）
+    quad_clean = 0
+    quad_recovered = 0
+    quad_guarded = 0
+    quad_failed = 0
+    error_recovery_total = 0
+    error_recovery_recovered = 0
+    for r in window_traces:
+        tid = str(r["id"])
+        status = str(r["status"])
+        attempt_no = int(r["attempt_no"] or 1)
+        had_tool_fail = tid in trace_has_failed_tool
+        had_pending = tid in trace_has_pending_action
+        if had_tool_fail:
+            error_recovery_total += 1
+            if status == "completed":
+                error_recovery_recovered += 1
+        if status != "completed":
+            quad_failed += 1
+        elif had_tool_fail or attempt_no > 1:
+            quad_recovered += 1
+        elif had_pending:
+            quad_guarded += 1
+        else:
+            quad_clean += 1
+
+    # 工具调用总准确率 & 相邻重复调用率（死循环倾向监控）
+    tool_total_calls = sum(b["total"] for b in tool_buckets.values())
+    tool_success_calls = sum(b["success"] for b in tool_buckets.values())
+    repeat_turns = sum(
+        1
+        for seq_names in trace_tool_seq.values()
+        if any(seq_names[i] == seq_names[i - 1] for i in range(1, len(seq_names)))
+    )
+
     prog_vals = [int(r["first_progress_ms"]) for r in window_traces if r["first_progress_ms"] is not None]
     delta_vals = [int(r["first_delta_ms"]) for r in window_traces if r["first_delta_ms"] is not None]
     total_vals = [int(r["total_ms"]) for r in window_traces if r["total_ms"] is not None]
@@ -407,6 +454,21 @@ def build_admin_eval_summary(
     cache_hit_rate = (
         round(hit_sum / (hit_sum + miss_sum), 4)
         if hit_sum is not None and miss_sum is not None and (hit_sum + miss_sum) > 0
+        else None
+    )
+
+    turns_with_usage = sum(
+        1 for r in window_traces if r["input_tokens"] is not None or r["output_tokens"] is not None
+    )
+    avg_tokens_per_turn = (
+        int(round(((in_sum or 0) + (out_sum or 0)) / turns_with_usage))
+        if turns_with_usage > 0
+        else None
+    )
+    estimated_total_cost = estimate_cost_cny(hit_sum, miss_sum, out_sum)
+    avg_cost_per_turn = (
+        round(estimated_total_cost / turns_with_usage, 6)
+        if turns_with_usage > 0 and estimated_total_cost is not None
         else None
     )
 
@@ -429,6 +491,18 @@ def build_admin_eval_summary(
         success_rate=_ratio(completed_turns, total_turns),
         avg_model_calls=avg_calls,
         single_hop_rate=_ratio(single_hop_turns, completed_turns),
+        outcome_quadrants=OutcomeQuadrants(
+            clean_completed=quad_clean,
+            recovered_completed=quad_recovered,
+            guarded_confirmation=quad_guarded,
+            failed_or_interrupted=quad_failed,
+        ),
+        tool_total_calls=tool_total_calls,
+        tool_overall_success_rate=_ratio(tool_success_calls, tool_total_calls),
+        repeat_tool_call_rate=_ratio(repeat_turns, total_turns),
+        error_recovery_recovered=error_recovery_recovered,
+        error_recovery_total=error_recovery_total,
+        error_recovery_rate=_ratio(error_recovery_recovered, error_recovery_total),
         p50_first_progress_ms=_percentile(prog_vals, 0.5),
         p50_first_delta_ms=_percentile(delta_vals, 0.5),
         p50_total_ms=_percentile(total_vals, 0.5),
@@ -438,9 +512,11 @@ def build_admin_eval_summary(
         total_cache_hit_tokens=hit_sum,
         total_cache_miss_tokens=miss_sum,
         cache_hit_rate=cache_hit_rate,
+        avg_tokens_per_turn=avg_tokens_per_turn,
+        avg_cost_per_turn_cny=avg_cost_per_turn,
         estimated_platform_cost_cny=_cost_for_source("platform"),
         estimated_personal_cost_cny=_cost_for_source("personal"),
-        estimated_total_cost_cny=estimate_cost_cny(hit_sum, miss_sum, out_sum),
+        estimated_total_cost_cny=estimated_total_cost,
     )
 
     grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}

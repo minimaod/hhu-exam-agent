@@ -102,12 +102,27 @@ class QuotaTodaySnapshot(BaseModel):
     invited_user_limit: int
 
 
+class FeatureUsageItem(BaseModel):
+    key: str
+    label: str
+    users: int
+    actions: int
+    action_unit: str
+
+
+class FeatureUsageSummary(BaseModel):
+    active_users: int = 0
+    items: list[FeatureUsageItem] = Field(default_factory=list)
+
+
 class OverviewSummary(BaseModel):
     visitor_uv: int
     papers_uv: int
     download_uv: int
     download_count: int
     preview_count: int = 0
+    download_and_preview_uv: int = 0
+    download_and_preview_count: int = 0
     auth_open_uv: int
     registered_new: int
     registered_total: int
@@ -123,6 +138,7 @@ class OverviewSummary(BaseModel):
     materials_uploaded_new: int
     materials_uploaded_total: int
     artifacts_ready_total: int
+    feature_usage: FeatureUsageSummary = Field(default_factory=FeatureUsageSummary)
     quota_today: QuotaTodaySnapshot
 
 
@@ -131,6 +147,7 @@ class FunnelStep(BaseModel):
     label: str
     count: int
     unit: Literal["浏览器", "人数"] = "浏览器"
+    segment: Literal["visitor", "activation"] = "visitor"
     conversion_from_prev: float | None = None
     note: str | None = None
 
@@ -216,9 +233,10 @@ class AdminOverviewResponse(BaseModel):
     window_start_date: str | None = None
     window_end_date: str
     analytics_since: str | None = None
+    trend_note: str | None = None
     uv_definition: str = (
-        "访客 UV 为成功入库的匿名浏览器 ID 去重数；下载以服务端成功返回附件为准（预览单列）；"
-        "注册与首聊漏斗按同批新注册队列统计"
+        "访客 UV 为成功入库的匿名浏览器 ID 去重数；下载与预览以服务端成功响应为准；"
+        "新注册激活漏斗按同批新注册队列统计"
     )
     summary: OverviewSummary
     funnel: list[FunnelStep]
@@ -237,6 +255,15 @@ class AdminOverviewResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class OutcomeQuadrants(BaseModel):
+    """四象限终局分布（四项严格互斥且总和 = total_turns）。"""
+
+    clean_completed: int = 0
+    recovered_completed: int = 0
+    guarded_confirmation: int = 0
+    failed_or_interrupted: int = 0
+
+
 class OnlineQualitySummary(BaseModel):
     total_turns: int
     completed_turns: int
@@ -245,6 +272,13 @@ class OnlineQualitySummary(BaseModel):
     success_rate: float | None = None
     avg_model_calls: float
     single_hop_rate: float | None = None
+    outcome_quadrants: OutcomeQuadrants = Field(default_factory=OutcomeQuadrants)
+    tool_total_calls: int = 0
+    tool_overall_success_rate: float | None = None
+    repeat_tool_call_rate: float | None = None
+    error_recovery_recovered: int = 0
+    error_recovery_total: int = 0
+    error_recovery_rate: float | None = None
     p50_first_progress_ms: int | None = None
     p50_first_delta_ms: int | None = None
     p50_total_ms: int | None = None
@@ -254,6 +288,8 @@ class OnlineQualitySummary(BaseModel):
     total_cache_hit_tokens: int | None = None
     total_cache_miss_tokens: int | None = None
     cache_hit_rate: float | None = None
+    avg_tokens_per_turn: int | None = None
+    avg_cost_per_turn_cny: float | None = None
     estimated_platform_cost_cny: float | None = None
     estimated_personal_cost_cny: float | None = None
     estimated_total_cost_cny: float | None = None

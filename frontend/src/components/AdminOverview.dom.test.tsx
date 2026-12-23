@@ -29,6 +29,8 @@ const SAMPLE_OVERVIEW = {
     download_uv: 42,
     download_count: 88,
     preview_count: 6,
+    download_and_preview_uv: 45,
+    download_and_preview_count: 94,
     auth_open_uv: 25,
     registered_new: 14,
     registered_total: 46,
@@ -44,6 +46,15 @@ const SAMPLE_OVERVIEW = {
     materials_uploaded_new: 5,
     materials_uploaded_total: 18,
     artifacts_ready_total: 12,
+    feature_usage: {
+      active_users: 12,
+      items: [
+        { key: "ai_chat", label: "AI 对话复习", users: 11, actions: 67, action_unit: "轮" },
+        { key: "material_review", label: "真题速通与课件拆解", users: 5, actions: 8, action_unit: "次" },
+        { key: "practice_quiz", label: "刷题与章节测验", users: 4, actions: 16, action_unit: "次" },
+        { key: "mistake_book", label: "错题本沉淀", users: 3, actions: 7, action_unit: "条" },
+      ],
+    },
     quota_today: {
       usage_date: "2026-12-21",
       site_used: 120,
@@ -55,9 +66,12 @@ const SAMPLE_OVERVIEW = {
     },
   },
   funnel: [
-    { key: "visit", label: "访问网站", count: 128, unit: "浏览器", conversion_from_prev: null },
-    { key: "papers", label: "进入试卷库", count: 96, unit: "浏览器", conversion_from_prev: 0.75 },
-    { key: "download", label: "下载试卷（服务端确认）", count: 42, unit: "浏览器", conversion_from_prev: 0.4375, note: "服务端确认总下载 88 次" },
+    { key: "visit", label: "访问网站", count: 128, unit: "浏览器", segment: "visitor", conversion_from_prev: null },
+    { key: "papers", label: "进入试卷库", count: 96, unit: "浏览器", segment: "visitor", conversion_from_prev: 0.75 },
+    { key: "download", label: "下载/预览试卷", count: 45, unit: "浏览器", segment: "visitor", conversion_from_prev: 0.4688, note: "直接下载 88 次 · 内置预览 6 次" },
+    { key: "registered", label: "本窗口新注册", count: 14, unit: "人数", segment: "activation", conversion_from_prev: null },
+    { key: "feature_active", label: "使用任一站内核心功能", count: 11, unit: "人数", segment: "activation", conversion_from_prev: 0.7857, note: "窗口内总功能使用 12 人（含老用户）" },
+    { key: "ai_active", label: "发起 AI 对话", count: 10, unit: "人数", segment: "activation", conversion_from_prev: 0.9091, note: "窗口内总 AI 活跃 11 人（含老用户）" },
   ],
   from_sources: [
     { source: "papers_empty_material", label: "搜空态上传课件生成笔记", clicks: 9, uv: 7 },
@@ -128,6 +142,20 @@ const SAMPLE_EVAL_SUMMARY = {
     success_rate: 0.9403,
     avg_model_calls: 1.65,
     single_hop_rate: 0.42,
+    outcome_quadrants: {
+      clean_completed: 58,
+      recovered_completed: 2,
+      guarded_confirmation: 3,
+      failed_or_interrupted: 4,
+    },
+    tool_total_calls: 31,
+    tool_overall_success_rate: 0.9677,
+    repeat_tool_call_rate: 0.0149,
+    error_recovery_recovered: 0,
+    error_recovery_total: 1,
+    error_recovery_rate: 0.0,
+    avg_tokens_per_turn: 1552,
+    avg_cost_per_turn_cny: 0.001293,
     p50_first_progress_ms: 120,
     p50_first_delta_ms: 480,
     p50_total_ms: 1450,
@@ -223,8 +251,8 @@ const SAMPLE_EVAL_SUMMARY = {
   available_suites: [
     {
       suite: "r005_core",
-      title: "R005 核心闭环（12 例）",
-      description: "离线验证核心场景（0 付费）",
+      title: "核心调度黄金集回归（12 例）",
+      description: "确定性沙箱验证核心场景（0 外部调用）",
       mode: "fake",
       available: true,
     },
@@ -340,40 +368,44 @@ describe("R013 AdminConsole 三 Tab 一体化看板", () => {
       expect(screen.getByTestId("admin-overview")).toBeTruthy();
       expect(screen.getByText("工程制图")).toBeTruthy();
       expect(screen.getByText("搜空态上传课件生成笔记")).toBeTruthy();
+      expect(screen.getByText("AI 对话复习")).toBeTruthy();
+      expect(screen.getByText(/窗口去重总计/)).toBeTruthy();
+      expect(screen.queryByText("最近 10 条脱敏提问")).toBeNull();
     });
+    const overviewText = screen.getByTestId("admin-overview").textContent ?? "";
+    expect(overviewText).not.toMatch(/\?from=|R005|R006|R012|R013|面试|话术|离线 fake|需本地运行/);
+
     fireEvent.click(screen.getByRole("button", { name: "今日" }));
     await waitFor(() => {
       expect(overviewDaysSeen.some((u) => u.includes("days=1"))).toBe(true);
     });
 
-    // 2. 切到 Agent 评测中心，查看实模对照 & 运行离线回归
+    // 2. 切到 Agent 评测中心，查看实模对照 & 运行沙箱回归
     fireEvent.click(screen.getByRole("tab", { name: "Agent 评测中心" }));
     await waitFor(() => {
       expect(screen.getByTestId("admin-eval-center")).toBeTruthy();
-      expect(screen.getByText("search_questions")).toBeTruthy();
+      expect(screen.getByText("检索真题库")).toBeTruthy();
+      expect(screen.getByText("四象限终局分布")).toBeTruthy();
     });
+    const evalText = screen.getByTestId("admin-eval-center").textContent ?? "";
+    expect(evalText).not.toMatch(/离线 fake|需本地运行|面试|话术/);
+
     fireEvent.click(screen.getByRole("button", { name: "查看明细" }));
     await waitFor(() => {
       expect(screen.getByTestId("eval-ab-comparison")).toBeTruthy();
       expect(screen.getByText(/降 19\.1%/)).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "运行离线回归" }));
+    fireEvent.click(screen.getByRole("button", { name: "运行沙箱回归" }));
     await waitFor(() => {
       expect(screen.getByText(/12\/12 通过/)).toBeTruthy();
       expect(screen.getByText("fast-01-concept-single-hop")).toBeTruthy();
     });
 
-    // 3. 回到运营总览，从最近脱敏提问下钻到轮次诊断并一键公开样例回放
-    fireEvent.click(screen.getByRole("tab", { name: "运营总览" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "查看诊断" })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "查看诊断" }));
+    // 3. 从 Bad Case 飞轮入口下钻到轮次诊断，确认不重复渲染按场景表并支持沙箱验证
+    fireEvent.click(screen.getByRole("button", { name: "前往诊断台" }));
     await waitFor(() => {
       expect(screen.getByTestId("admin-diagnostics")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "公开样例离线回放" })).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "公开样例离线回放" }));
-    await waitFor(() => {
-      expect(screen.getByTestId("replay-eval-result").textContent).toContain("公开合成场景离线回放通过");
+      expect(screen.queryByText("按场景延迟与缓存趋势（聊天调度）")).toBeNull();
     });
   });
 });

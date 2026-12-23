@@ -156,6 +156,22 @@ def test_eval_summary_online_quality_tools_and_pending_actions(tmp_path: Path) -
         assert oq["cache_hit_rate"] == 0.8
         assert oq["estimated_platform_cost_cny"] is not None
         assert oq["estimated_personal_cost_cny"] is None
+        quad = oq["outcome_quadrants"]
+        assert (
+            quad["clean_completed"]
+            + quad["recovered_completed"]
+            + quad["guarded_confirmation"]
+            + quad["failed_or_interrupted"]
+        ) == oq["total_turns"]
+        assert quad["clean_completed"] == 1
+        assert quad["failed_or_interrupted"] == 2
+        assert oq["tool_total_calls"] == 1
+        assert oq["tool_overall_success_rate"] == 0.0
+        assert oq["error_recovery_total"] == 1
+        assert oq["error_recovery_recovered"] == 0
+        assert oq["error_recovery_rate"] == 0.0
+        assert oq["avg_tokens_per_turn"] == 1200
+        assert oq["avg_cost_per_turn_cny"] is not None
 
         tools = {t["tool_name"]: t for t in data["tool_health"]}
         assert "search_questions" in tools

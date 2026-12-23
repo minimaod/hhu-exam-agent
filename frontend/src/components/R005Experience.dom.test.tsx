@@ -189,10 +189,10 @@ describe("R005 AdminDiagnostics 管理员诊断页", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /req-1/ }));
     await waitFor(() => {
-      expect(screen.getByText(/失败位置：tool:search_questions/)).toBeTruthy();
+      expect(screen.getByText(/失败位置：工具：检索真题库/)).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "预览脱敏导出" }));
+    fireEvent.click(screen.getByRole("button", { name: "导出脱敏样例" }));
     await waitFor(() => {
       expect(screen.getByTestId("export-eval-preview").textContent).toContain("beta-abc123");
     });

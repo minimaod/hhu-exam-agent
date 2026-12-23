@@ -3,7 +3,12 @@ import {
   exportTraceEvalCase,
   getAdminMetrics,
   getAdminTraceDetail,
+  labelEventType,
+  labelReasonCode,
   labelScenario,
+  labelStage,
+  labelTool,
+  labelTraceStatus,
   listAdminTraces,
   markTraceBadCase,
   replayTraceEvalCase,
@@ -187,7 +192,7 @@ export default function AdminDiagnostics({
         <div>
           {!embedded && <h2 className="text-xl font-semibold text-slate-900">Agent 诊断与评测台</h2>}
           <p className="text-xs text-slate-500">
-            聊天调度与 R003 笔记审校分开统计；所有导出与公开样例离线回放均自动脱敏（0 付费）。
+            聚焦单轮执行轨迹、异常定位与 Bad Case 回归标注；所有导出与确定性沙箱验证均自动脱敏（0 外部调用）。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -239,52 +244,54 @@ export default function AdminDiagnostics({
         </div>
       )}
 
-      <section className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-3 text-sm font-semibold text-slate-900">按场景延迟与缓存趋势（聊天调度）</h3>
-        {metrics.length === 0 ? (
-          <p className="text-xs text-slate-500">暂无聚合指标数据。</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 text-slate-500">
-                <tr>
-                  <th className="py-1.5 pr-3">场景</th>
-                  <th className="py-1.5 pr-3">计费源</th>
-                  <th className="py-1.5 pr-3">轮次</th>
-                  <th className="py-1.5 pr-3">平均调用</th>
-                  <th className="py-1.5 pr-3">P50 首字(ms)</th>
-                  <th className="py-1.5 pr-3">P50/P95 整轮(ms)</th>
-                  <th className="py-1.5">缓存命中率</th>
-                </tr>
-              </thead>
-              <tbody>
-                {metrics.map((m) => (
-                  <tr key={`${m.scenario_tag}-${m.billing_source}`} className="border-b border-slate-100">
-                    <td className="py-1.5 pr-3 font-medium">
-                      <span>{m.scenario_tag}</span>
-                      {SCENARIO_LABELS[m.scenario_tag] && (
-                        <span className="ml-1.5 text-[11px] font-normal text-slate-500">
-                          {SCENARIO_LABELS[m.scenario_tag]}
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-1.5 pr-3">{m.billing_source}</td>
-                    <td className="py-1.5 pr-3">{m.total_turns}</td>
-                    <td className="py-1.5 pr-3">{m.avg_model_calls}</td>
-                    <td className="py-1.5 pr-3">{m.p50_first_delta_ms ?? "—"}</td>
-                    <td className="py-1.5 pr-3">
-                      {m.p50_total_ms ?? "—"} / {m.p95_total_ms ?? "—"}
-                    </td>
-                    <td className="py-1.5">
-                      {m.cache_hit_rate != null ? `${(m.cache_hit_rate * 100).toFixed(1)}%` : "未上报"}
-                    </td>
+      {!embedded && (
+        <section className="rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="mb-3 text-sm font-semibold text-slate-900">按场景延迟与缓存趋势（聊天调度）</h3>
+          {metrics.length === 0 ? (
+            <p className="text-xs text-slate-500">暂无聚合指标数据。</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="py-1.5 pr-3">场景</th>
+                    <th className="py-1.5 pr-3">计费源</th>
+                    <th className="py-1.5 pr-3">轮次</th>
+                    <th className="py-1.5 pr-3">平均调用</th>
+                    <th className="py-1.5 pr-3">P50 首字(ms)</th>
+                    <th className="py-1.5 pr-3">P50/P95 整轮(ms)</th>
+                    <th className="py-1.5">缓存命中率</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                </thead>
+                <tbody>
+                  {metrics.map((m) => (
+                    <tr key={`${m.scenario_tag}-${m.billing_source}`} className="border-b border-slate-100">
+                      <td className="py-1.5 pr-3 font-medium">
+                        <span>{m.scenario_tag}</span>
+                        {SCENARIO_LABELS[m.scenario_tag] && (
+                          <span className="ml-1.5 text-[11px] font-normal text-slate-500">
+                            {SCENARIO_LABELS[m.scenario_tag]}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-1.5 pr-3">{m.billing_source === "personal" ? "个人 API" : "平台额度"}</td>
+                      <td className="py-1.5 pr-3">{m.total_turns}</td>
+                      <td className="py-1.5 pr-3">{m.avg_model_calls}</td>
+                      <td className="py-1.5 pr-3">{m.p50_first_delta_ms ?? "—"}</td>
+                      <td className="py-1.5 pr-3">
+                        {m.p50_total_ms ?? "—"} / {m.p95_total_ms ?? "—"}
+                      </td>
+                      <td className="py-1.5">
+                        {m.cache_hit_rate != null ? `${(m.cache_hit_rate * 100).toFixed(1)}%` : "未上报"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       <div className="grid gap-4 md:grid-cols-2">
         <section className="rounded-xl border border-slate-200 bg-white p-4">
@@ -309,14 +316,14 @@ export default function AdminDiagnostics({
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono font-medium">{t.request_id.slice(0, 12)}</span>
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px]">
-                        {t.status}
+                        {labelTraceStatus(t.status)}
                         {t.is_bad_case ? " · Bad Case" : ""}
                       </span>
                     </div>
                     <div className="mt-1 text-slate-500">
                       场景：{labelScenario(t.scenario_tag)} · 模型调用：{t.model_calls} · 耗时：
                       {t.total_ms ?? "—"}ms
-                      {t.failed_stage ? ` · 失败阶段：${t.failed_stage}` : ""}
+                      {t.failed_stage ? ` · 失败阶段：${labelStage(t.failed_stage)}` : ""}
                     </div>
                   </button>
                 </li>
@@ -334,14 +341,14 @@ export default function AdminDiagnostics({
               <div className="rounded bg-slate-50 p-2.5 space-y-1">
                 <div>请求：{selected.trace.request_id}（第 {selected.trace.attempt_no} 次尝试）</div>
                 <div>
-                  状态：{selected.trace.status}
-                  {selected.trace.failed_stage ? ` · 失败位置：${selected.trace.failed_stage}` : ""}
-                  {selected.trace.error_code ? ` · 错误码：${selected.trace.error_code}` : ""}
+                  状态：{labelTraceStatus(selected.trace.status)}
+                  {selected.trace.failed_stage ? ` · 失败位置：${labelStage(selected.trace.failed_stage)}` : ""}
+                  {selected.trace.error_code ? ` · 原因：${labelReasonCode(selected.trace.error_code)}` : ""}
                 </div>
                 <div>
-                  Token：in={selected.trace.input_tokens ?? "未返回"} / out=
-                  {selected.trace.output_tokens ?? "未返回"} / cache_hit=
-                  {selected.trace.cache_hit_tokens ?? "未返回"} / cache_miss=
+                  Token：输入 {selected.trace.input_tokens ?? "未返回"} / 输出{" "}
+                  {selected.trace.output_tokens ?? "未返回"} / 缓存命中{" "}
+                  {selected.trace.cache_hit_tokens ?? "未返回"} / 未命中{" "}
                   {selected.trace.cache_miss_tokens ?? "未返回"}
                 </div>
                 <div>
@@ -352,9 +359,9 @@ export default function AdminDiagnostics({
               <ol className="space-y-1.5">
                 {selected.events.map((ev) => (
                   <li key={ev.id} className="rounded border border-slate-100 px-2 py-1">
-                    <span className="font-mono text-slate-500">#{ev.seq} [{ev.event_type}]</span>{" "}
-                    <span className="font-medium">{ev.name}</span> · {ev.status}
-                    {ev.reason_code ? ` (${ev.reason_code})` : ""}
+                    <span className="font-mono text-slate-500">#{ev.seq} [{labelEventType(ev.event_type)}]</span>{" "}
+                    <span className="font-medium">{ev.event_type === "tool_call" ? labelTool(ev.name) : ev.name}</span> · {labelTraceStatus(ev.status)}
+                    {ev.reason_code ? `（${labelReasonCode(ev.reason_code)}）` : ""}
                     {ev.latency_ms != null ? ` · ${ev.latency_ms}ms` : ""}
                   </li>
                 ))}
@@ -363,33 +370,40 @@ export default function AdminDiagnostics({
               <div className="space-y-2 border-t border-slate-200 pt-3">
                 <input
                   type="text"
-                  placeholder="Bad Case 备注（仅后台可见，不进入导出）"
+                  placeholder="问题备注（仅后台可见，不进入导出）"
                   aria-label="Bad Case 备注"
                   className="w-full rounded border border-slate-300 px-2 py-1"
                   value={noteInput}
                   onChange={(e) => setNoteInput(e.target.value)}
                 />
-                <input
-                  type="text"
-                  placeholder={'例如 {"required_tools":["search_questions"]}'}
-                  aria-label="期望行为"
-                  className="w-full rounded border border-slate-300 px-2 py-1"
-                  value={expectedInput}
-                  onChange={(e) => setExpectedInput(e.target.value)}
-                />
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-slate-500">期望模板：</span>
-                  {EXPECTATION_TEMPLATES.map((tpl) => (
-                    <button
-                      key={tpl.label}
-                      type="button"
-                      className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100"
-                      onClick={() => setExpectedInput(tpl.value)}
-                    >
-                      {tpl.label}
-                    </button>
-                  ))}
-                </div>
+                <details className="rounded border border-slate-200 bg-slate-50/60 px-2.5 py-2">
+                  <summary className="cursor-pointer select-none text-[11px] font-medium text-slate-600">
+                    高级：自动化回归断言配置（可选）
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    <input
+                      type="text"
+                      placeholder={'例如 {"required_tools":["search_questions"]}'}
+                      aria-label="期望行为"
+                      className="w-full rounded border border-slate-300 bg-white px-2 py-1"
+                      value={expectedInput}
+                      onChange={(e) => setExpectedInput(e.target.value)}
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500">快捷模板：</span>
+                      {EXPECTATION_TEMPLATES.map((tpl) => (
+                        <button
+                          key={tpl.label}
+                          type="button"
+                          className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100"
+                          onClick={() => setExpectedInput(tpl.value)}
+                        >
+                          {tpl.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </details>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -413,14 +427,14 @@ export default function AdminDiagnostics({
                     disabled={replaying}
                     onClick={() => void handleReplay()}
                   >
-                    {replaying ? "回放中…" : "公开样例离线回放"}
+                    {replaying ? "验证中…" : "确定性沙箱验证"}
                   </button>
                   <button
                     type="button"
                     className="rounded bg-slate-800 px-3 py-1 text-white hover:bg-slate-900"
                     onClick={() => void handleExport()}
                   >
-                    预览脱敏导出
+                    导出脱敏样例
                   </button>
                 </div>
               </div>
@@ -437,16 +451,16 @@ export default function AdminDiagnostics({
                   data-testid="replay-eval-result"
                 >
                   <div className="font-medium">
-                    公开样例离线回放（{replayed.case_id}）：
+                    确定性沙箱验证（{replayed.case_id}）：
                     {!replayed.executed
-                      ? "待补充可执行期望（尚未执行）"
+                      ? "待补充断言配置（尚未执行）"
                       : replayed.passed
                         ? "通过"
                         : "未通过"}
                   </div>
                   <p className="mt-1">{replayed.reason}</p>
                   <p className="mt-1 text-[11px] opacity-80">
-                    说明：使用 R005 固定公开夹具在隔离子进程验证当前调度与期望规则（0 付费，模型替身调用 {replayed.model_calls} 次），不直接重放学生私有原文。
+                    说明：在隔离子进程使用确定性夹具验证当前调度与断言规则（0 外部调用，模拟调度 {replayed.model_calls} 次），不直接重放学生私有原文。
                   </p>
                 </div>
               )}

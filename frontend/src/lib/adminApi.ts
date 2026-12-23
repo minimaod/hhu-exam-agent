@@ -107,12 +107,27 @@ export type QuotaTodaySnapshot = {
   invited_user_limit: number;
 };
 
+export type FeatureUsageItem = {
+  key: string;
+  label: string;
+  users: number;
+  actions: number;
+  action_unit: string;
+};
+
+export type FeatureUsageSummary = {
+  active_users: number;
+  items: FeatureUsageItem[];
+};
+
 export type OverviewSummary = {
   visitor_uv: number;
   papers_uv: number;
   download_uv: number;
   download_count: number;
   preview_count: number;
+  download_and_preview_uv?: number;
+  download_and_preview_count?: number;
   auth_open_uv: number;
   registered_new: number;
   registered_total: number;
@@ -128,6 +143,7 @@ export type OverviewSummary = {
   materials_uploaded_new: number;
   materials_uploaded_total: number;
   artifacts_ready_total: number;
+  feature_usage?: FeatureUsageSummary;
   quota_today: QuotaTodaySnapshot;
 };
 
@@ -136,6 +152,7 @@ export type FunnelStep = {
   label: string;
   count: number;
   unit: "浏览器" | "人数";
+  segment?: "visitor" | "activation";
   conversion_from_prev?: number | null;
   note?: string | null;
 };
@@ -219,6 +236,7 @@ export type AdminOverviewResponse = {
   window_start_date?: string | null;
   window_end_date: string;
   analytics_since?: string | null;
+  trend_note?: string | null;
   uv_definition: string;
   summary: OverviewSummary;
   funnel: FunnelStep[];
@@ -236,6 +254,13 @@ export type AdminOverviewResponse = {
 // R013 Tab 2：Agent 评测中心类型
 // ---------------------------------------------------------------------------
 
+export type OutcomeQuadrants = {
+  clean_completed: number;
+  recovered_completed: number;
+  guarded_confirmation: number;
+  failed_or_interrupted: number;
+};
+
 export type OnlineQualitySummary = {
   total_turns: number;
   completed_turns: number;
@@ -244,6 +269,13 @@ export type OnlineQualitySummary = {
   success_rate?: number | null;
   avg_model_calls: number;
   single_hop_rate?: number | null;
+  outcome_quadrants?: OutcomeQuadrants;
+  tool_total_calls?: number;
+  tool_overall_success_rate?: number | null;
+  repeat_tool_call_rate?: number | null;
+  error_recovery_recovered?: number;
+  error_recovery_total?: number;
+  error_recovery_rate?: number | null;
   p50_first_progress_ms?: number | null;
   p50_first_delta_ms?: number | null;
   p50_total_ms?: number | null;
@@ -253,6 +285,8 @@ export type OnlineQualitySummary = {
   total_cache_hit_tokens?: number | null;
   total_cache_miss_tokens?: number | null;
   cache_hit_rate?: number | null;
+  avg_tokens_per_turn?: number | null;
+  avg_cost_per_turn_cny?: number | null;
   estimated_platform_cost_cny?: number | null;
   estimated_personal_cost_cny?: number | null;
   estimated_total_cost_cny?: number | null;
@@ -409,17 +443,115 @@ export const PENDING_ACTION_LABELS: Record<string, string> = {
 };
 
 export const SUITE_LABELS: Record<string, string> = {
-  r005_core: "R005 核心闭环（12 例）",
-  bad_case_regression: "线上 Bad Case 公开样例回归",
-  r006_short_reply: "R006 精简教学回复",
-  r006_shortcuts: "R006 单卡提示与轻追问",
-  r006_tool_profiles: "R006 两档固定工具前缀",
-  imported_live_ab: "导入实模 A/B 报告",
+  r005_core: "核心调度黄金集回归（12 例）",
+  bad_case_regression: "线上 Bad Case 回归集",
+  r006_short_reply: "精简教学回复对照",
+  r006_shortcuts: "单卡提示与轻追问快路径",
+  r006_tool_profiles: "两档固定工具前缀对照",
+  imported_live_ab: "实模 A/B 归档报告",
+};
+
+export const TOOL_LABELS: Record<string, string> = {
+  search_papers: "查找历年试卷",
+  search_questions: "检索真题库",
+  select_question: "选中真题",
+  reveal_question_answer: "查看真题答案",
+  tutor_problem: "解题辅导与诊断",
+  evaluate_exercise: "练习作答批改",
+  list_conversation_materials: "查看会话资料",
+  read_material_pages: "读取课件页码",
+  generate_material_artifact: "生成复习产物",
+  get_learning_memory: "读取学习记忆",
+  update_learning_memory: "更新学习记忆",
+  save_mistake_record: "保存错题记录",
+};
+
+export const TRACE_STATUS_LABELS: Record<string, string> = {
+  running: "进行中",
+  completed: "已完成",
+  failed: "失败",
+  interrupted: "已中断",
+  ok: "成功",
+  success: "成功",
+  pending: "待处理",
+  confirmed: "已确认",
+  cancelled: "已取消",
+  expired: "已过期",
+  error: "错误",
+};
+
+export const EVENT_TYPE_LABELS: Record<string, string> = {
+  stage: "流程阶段",
+  llm_call: "模型调用",
+  tool_call: "工具调用",
+  pending_action: "确认卡拦截",
+};
+
+export const STAGE_LABELS: Record<string, string> = {
+  scheduling: "意图调度",
+  llm: "模型生成",
+  model_call: "模型调用",
+  tool: "工具执行",
+  streaming: "流式输出",
+  persistence: "记录落盘",
+  quota: "额度校验",
+  unknown_stage: "未标记阶段",
+};
+
+export const REASON_CODE_LABELS: Record<string, string> = {
+  QUESTION_BANK_UNAVAILABLE: "题库服务暂不可用",
+  TUTORING_FAILED: "解题辅导执行失败",
+  MODEL_TIMEOUT: "模型响应超时",
+  MODEL_UNAVAILABLE: "模型服务暂不可用",
+  MODEL_ERROR: "模型调用异常",
+  QUOTA_EXCEEDED: "额度已达上限",
+  RATE_LIMITED: "请求过于频繁",
+  TOOL_TIMEOUT: "工具调用超时",
+  TOOL_ERROR: "工具执行异常",
+  INVALID_ARGS: "工具参数无效",
+  NOT_FOUND: "未找到对应内容",
+  NEEDS_CONFIRMATION: "等待用户确认",
+  MATERIAL_NOT_READY: "课件尚未就绪",
+  INTERRUPTED: "客户端中断连接",
+  CLIENT_ABORTED: "用户取消或断开",
+  INTERNAL_ERROR: "服务内部异常",
+  completed: "正常完成",
+  failed: "执行失败",
+  interrupted: "中途中断",
 };
 
 export function labelScenario(tag?: string | null): string {
   if (!tag) return SCENARIO_LABELS.general;
-  return SCENARIO_LABELS[tag] ?? tag;
+  return SCENARIO_LABELS[tag] ?? "通用复习对话";
+}
+
+export function labelTool(name?: string | null): string {
+  if (!name) return "未知工具";
+  return TOOL_LABELS[name] ?? name;
+}
+
+export function labelTraceStatus(status?: string | null): string {
+  if (!status) return "未知";
+  return TRACE_STATUS_LABELS[status] ?? status;
+}
+
+export function labelEventType(eventType?: string | null): string {
+  if (!eventType) return "事件";
+  return EVENT_TYPE_LABELS[eventType] ?? eventType;
+}
+
+export function labelStage(stage?: string | null): string {
+  if (!stage) return "未标记阶段";
+  if (stage.startsWith("tool:")) {
+    const toolName = stage.slice(5);
+    return `工具：${labelTool(toolName)}`;
+  }
+  return STAGE_LABELS[stage] ?? stage;
+}
+
+export function labelReasonCode(code?: string | null): string {
+  if (!code) return "—";
+  return REASON_CODE_LABELS[code] ?? code;
 }
 
 async function readJson<T>(res: Response): Promise<T> {

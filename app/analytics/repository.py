@@ -297,6 +297,7 @@ class AnalyticsRepository:
             "download_uv": 0,
             "download_count": 0,
             "preview_count": 0,
+            "download_and_preview_uv": 0,
             "auth_open_uv": 0,
             "registered_from_auth_uv": 0,
             "from_sources": [],
@@ -379,6 +380,15 @@ class AnalyticsRepository:
                     f"SELECT COUNT(*) FROM analytics_events "
                     f"WHERE {date_clause} AND event = 'paper_download' AND source_kind = 'server' "
                     f"AND mode = 'inline'",
+                    date_params,
+                ).fetchone()[0]
+            )
+
+            download_and_preview_uv = int(
+                conn.execute(
+                    f"SELECT COUNT(DISTINCT visitor_id) FROM analytics_events "
+                    f"WHERE {date_clause} AND event = 'paper_download' AND source_kind = 'server' "
+                    f"AND {browser_filter}",
                     date_params,
                 ).fetchone()[0]
             )
@@ -524,6 +534,7 @@ class AnalyticsRepository:
             "download_uv": download_uv,
             "download_count": download_count,
             "preview_count": preview_count,
+            "download_and_preview_uv": download_and_preview_uv,
             "auth_open_uv": auth_open_uv,
             "registered_from_auth_uv": registered_from_auth_uv,
             "from_sources": from_sources,

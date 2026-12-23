@@ -360,7 +360,14 @@ def test_overview_beijing_boundary_cohort_funnel_and_quota_scope(tmp_path: Path)
     assert ov_today.summary.registered_new == 1
     assert ov_today.summary.ai_active_users == 2
     assert ov_today.summary.new_registered_ai_users == 1
+    assert ov_today.summary.feature_usage.active_users == 2
+    assert len(ov_today.summary.feature_usage.items) == 4
+    feat_step = next(step for step in ov_today.funnel if step.key == "feature_active")
+    assert feat_step.segment == "activation"
+    assert feat_step.count == 1
+    assert feat_step.conversion_from_prev == 1.0
     ai_step = next(step for step in ov_today.funnel if step.key == "ai_active")
+    assert ai_step.segment == "activation"
     assert ai_step.count == 1
     assert ai_step.conversion_from_prev == 1.0
     assert ov_today.summary.ai_turns_total == 3
@@ -409,7 +416,8 @@ def test_registration_funnel_uses_same_browser_intersection_without_clamping(
     ov = build_admin_overview(db_path, days=1, now_utc=fixed_now)
     reg_step = next(step for step in ov.funnel if step.key == "registered")
     assert ov.summary.auth_open_uv == 2
-    assert reg_step.conversion_from_prev == 0.5
+    assert reg_step.segment == "activation"
+    assert reg_step.conversion_from_prev is None
     assert "同浏览器追踪注册 1 人" in (reg_step.note or "")
 
 

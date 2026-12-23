@@ -27,6 +27,8 @@ from app.analytics.models import (
     AnalyticsEventInput,
     ClientBreakdownItem,
     DailyTrendPoint,
+    FeatureUsageItem,
+    FeatureUsageSummary,
     FromSourceItem,
     FunnelStep,
     OverviewSummary,
@@ -689,6 +691,13 @@ def build_admin_overview(
     materials_uploaded_new = 0
     materials_uploaded_total = 0
     artifacts_ready_total = 0
+    active_owners: set[str] = set()
+    material_owners: set[str] = set()
+    material_actions_new = 0
+    practice_owners: set[str] = set()
+    practice_actions_new = 0
+    mistake_owners: set[str] = set()
+    mistake_actions_new = 0
 
     site_used_today = 0
     personal_used_today = 0
@@ -765,24 +774,74 @@ def build_admin_overview(
         # 严格同批新注册首聊队列：仅计算窗口内新注册用户里已发起 AI 对话的人数，转化率恒 <= 100%
         new_registered_ai_users = len(new_registered_ids & active_owners)
 
-        # 3. 个人资料与产物（SQL 标量聚合）
+        # 3. 个人资料、产物、刷题与错题本（SQL 标量/去重聚合）
         materials_uploaded_total = int(
             conn.execute(
                 "SELECT COUNT(*) FROM personal_materials WHERE status = 'active'"
             ).fetchone()[0]
         )
         m_where, m_params = sql_utc_window_clause("created_at", window)
-        materials_uploaded_new = int(
-            conn.execute(
-                f"SELECT COUNT(*) FROM personal_materials WHERE status = 'active' AND {m_where}",
-                m_params,
-            ).fetchone()[0]
-        )
+        for row in conn.execute(
+            f"SELECT owner_id, COUNT(*) AS cnt FROM personal_materials "
+            f"WHERE status = 'active' AND {m_where} GROUP BY owner_id",
+            m_params,
+        ).fetchall():
+            material_owners.add(str(row["owner_id"]))
+            cnt = int(row["cnt"])
+            materials_uploaded_new += cnt
+            material_actions_new += cnt
+
         artifacts_ready_total = int(
             conn.execute(
                 "SELECT COUNT(*) FROM material_artifacts WHERE status = 'ready'"
             ).fetchone()[0]
         )
+        a_where, a_params = sql_utc_window_clause("created_at", window)
+        for row in conn.execute(
+            f"SELECT owner_id, COUNT(*) AS cnt FROM material_artifacts "
+            f"WHERE COALESCE(is_sample, 0) = 0 AND {a_where} GROUP BY owner_id",
+            a_params,
+        ).fetchall():
+            material_owners.add(str(row["owner_id"]))
+            material_actions_new += int(row["cnt"])
+
+        ea_where, ea_params = sql_utc_window_clause("ea.created_at", window)
+        for row in conn.execute(
+            f"""
+            SELECT c.owner_id, COUNT(*) AS cnt
+            FROM exercise_attempts ea
+            JOIN exercises e ON e.id = ea.exercise_id
+            JOIN conversations c ON c.id = e.conversation_id
+            WHERE {ea_where}
+            GROUP BY c.owner_id
+            """,
+            ea_params,
+        ).fetchall():
+            practice_owners.add(str(row["owner_id"]))
+            practice_actions_new += int(row["cnt"])
+
+        mq_where, mq_params = sql_utc_window_clause("created_at", window)
+        for row in conn.execute(
+            f"SELECT owner_id, COUNT(*) AS cnt FROM material_quiz_attempts "
+            f"WHERE {mq_where} GROUP BY owner_id",
+            mq_params,
+        ).fetchall():
+            practice_owners.add(str(row["owner_id"]))
+            practice_actions_new += int(row["cnt"])
+
+        mr_where, mr_params = sql_utc_window_clause("mr.created_at", window)
+        for row in conn.execute(
+            f"""
+            SELECT c.owner_id, COUNT(*) AS cnt
+            FROM mistake_records mr
+            JOIN conversations c ON c.id = mr.conversation_id
+            WHERE {mr_where}
+            GROUP BY c.owner_id
+            """,
+            mr_params,
+        ).fetchall():
+            mistake_owners.add(str(row["owner_id"]))
+            mistake_actions_new += int(row["cnt"])
 
         # 4. 今日全站额度（SQL 仅查今日）
         today_str = window.today_bj.isoformat()
@@ -887,6 +946,7 @@ def build_admin_overview(
         conn.close()
 
     # 拼装按日趋势
+    trend_note: str | None = None
     if window.days == 0:
         all_dates = sorted(
             set(analytics_data["daily_uv"].keys())
@@ -894,7 +954,11 @@ def build_admin_overview(
             | set(daily_regs.keys())
             | set(daily_turns.keys())
         )
-        trend_dates = all_dates[-60:] if len(all_dates) > 60 else all_dates
+        if len(all_dates) > 60:
+            trend_dates = all_dates[-60:]
+            trend_note = "全部累计趋势默认展示最近 60 天"
+        else:
+            trend_dates = all_dates
     else:
         trend_dates = list(window.trend_dates_bj)
 
@@ -911,58 +975,110 @@ def build_admin_overview(
 
     v_uv = analytics_data["visitor_uv"]
     p_uv = analytics_data["papers_uv"]
-    d_uv = analytics_data["download_uv"]
-    a_uv = analytics_data["auth_open_uv"]
+    dp_uv = analytics_data["download_and_preview_uv"]
+    dl_cnt = analytics_data["download_count"]
     preview_cnt = analytics_data["preview_count"]
-    dl_note = f"附件成功下载 {analytics_data['download_count']} 次" + (
-        f"（另含内置预览 {preview_cnt} 次）" if preview_cnt > 0 else ""
+    dp_cnt = dl_cnt + preview_cnt
+    a_uv = analytics_data["auth_open_uv"]
+
+    feature_active_owners = active_owners | material_owners | practice_owners | mistake_owners
+    feature_active_total = len(feature_active_owners)
+    new_registered_feature_users = len(new_registered_ids & feature_active_owners)
+
+    feature_usage = FeatureUsageSummary(
+        active_users=feature_active_total,
+        items=[
+            FeatureUsageItem(
+                key="ai_chat",
+                label="AI 对话复习",
+                users=len(active_owners),
+                actions=ai_turns_total,
+                action_unit="轮",
+            ),
+            FeatureUsageItem(
+                key="material_review",
+                label="真题速通与课件拆解",
+                users=len(material_owners),
+                actions=material_actions_new,
+                action_unit="次",
+            ),
+            FeatureUsageItem(
+                key="practice_quiz",
+                label="刷题与章节测验",
+                users=len(practice_owners),
+                actions=practice_actions_new,
+                action_unit="次",
+            ),
+            FeatureUsageItem(
+                key="mistake_book",
+                label="错题本沉淀",
+                users=len(mistake_owners),
+                actions=mistake_actions_new,
+                action_unit="条",
+            ),
+        ],
     )
+
+    dl_note = f"直接下载 {dl_cnt} 次 · 内置预览 {preview_cnt} 次"
     reg_from_auth_uv = analytics_data["registered_from_auth_uv"]
-    reg_conv = _ratio(reg_from_auth_uv, a_uv)
     reg_note = (
         f"同浏览器追踪注册 {reg_from_auth_uv} 人"
         if a_uv > 0
         else ("不含历史老用户" if window.days > 0 else None)
     )
     funnel = [
-        FunnelStep(key="visit", label="访问网站", count=v_uv, unit="浏览器"),
+        FunnelStep(
+            key="visit",
+            label="访问网站",
+            count=v_uv,
+            unit="浏览器",
+            segment="visitor",
+        ),
         FunnelStep(
             key="papers",
             label="进入试卷库",
             count=p_uv,
             unit="浏览器",
+            segment="visitor",
             conversion_from_prev=_ratio(p_uv, v_uv),
         ),
         FunnelStep(
             key="download",
-            label="下载原卷（服务端确认）",
-            count=d_uv,
+            label="下载/预览试卷",
+            count=dp_uv,
             unit="浏览器",
-            conversion_from_prev=_ratio(d_uv, p_uv),
+            segment="visitor",
+            conversion_from_prev=_ratio(dp_uv, p_uv),
             note=dl_note,
         ),
         FunnelStep(
-            key="auth_open",
-            label="打开注册/登录",
-            count=a_uv,
-            unit="浏览器",
-            conversion_from_prev=_ratio(a_uv, v_uv),
-        ),
-        FunnelStep(
             key="registered",
-            label="完成注册（服务端）",
+            label="本窗口新注册",
             count=registered_new,
             unit="人数",
-            conversion_from_prev=reg_conv,
+            segment="activation",
+            conversion_from_prev=None,
             note=reg_note,
         ),
         FunnelStep(
+            key="feature_active",
+            label="使用任一站内核心功能",
+            count=new_registered_feature_users,
+            unit="人数",
+            segment="activation",
+            conversion_from_prev=_ratio(new_registered_feature_users, registered_new),
+            note=f"窗口内总功能使用 {feature_active_total} 人（含老用户）",
+        ),
+        FunnelStep(
             key="ai_active",
-            label="新注册首聊（同批队列）",
+            label="发起 AI 对话",
             count=new_registered_ai_users,
             unit="人数",
-            conversion_from_prev=_ratio(new_registered_ai_users, registered_new),
-            note=f"窗口总 AI 活跃 {ai_active_users} 人（含老用户）",
+            segment="activation",
+            conversion_from_prev=_ratio(
+                new_registered_ai_users, new_registered_feature_users
+            ),
+            note=f"窗口内总 AI 活跃 {ai_active_users} 人（含老用户）",
         ),
     ]
 
@@ -1018,12 +1134,15 @@ def build_admin_overview(
         window_start_date=window.start_date_bj,
         window_end_date=window.end_date_bj,
         analytics_since=analytics_data["analytics_since"],
+        trend_note=trend_note,
         summary=OverviewSummary(
             visitor_uv=v_uv,
             papers_uv=p_uv,
-            download_uv=d_uv,
-            download_count=analytics_data["download_count"],
+            download_uv=analytics_data["download_uv"],
+            download_count=dl_cnt,
             preview_count=preview_cnt,
+            download_and_preview_uv=dp_uv,
+            download_and_preview_count=dp_cnt,
             auth_open_uv=a_uv,
             registered_new=registered_new,
             registered_total=registered_total,
@@ -1039,6 +1158,7 @@ def build_admin_overview(
             materials_uploaded_new=materials_uploaded_new,
             materials_uploaded_total=materials_uploaded_total,
             artifacts_ready_total=artifacts_ready_total,
+            feature_usage=feature_usage,
             quota_today=QuotaTodaySnapshot(
                 usage_date=today_str,
                 site_used=site_used_today,
