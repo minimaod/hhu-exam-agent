@@ -49,7 +49,7 @@ EXAMPASS_EXAM_RULE_VERSION = "exampass-v6:exam"
 _SKELETON_BATCH_PAGES = 8
 _QUIZ_BATCH_SIZE = 4
 _QUIZ_MAX_KNOWLEDGE_POINTS = 24
-_EXAM_V6_NOTES_BATCH_LIMIT = 3
+_EXAM_V6_NOTES_BATCH_LIMIT = 4
 _EXAM_V6_NOTES_LONG_PAGE_CHARS = 6000
 _EXAM_KC_LABEL_MAX_LEN = 36
 _logger = logging.getLogger(__name__)
@@ -711,7 +711,8 @@ def _select_notes_batch_pages(
     doc_kind: MaterialDocKind,
 ) -> list[ParsedPage]:
     """统一的笔记批取页逻辑（装箱估算与实际生成共用）：
-    - 真题模式：在引用页基础上同时补齐相邻前/后页 (p-1, p+1)，防止跨页题干或续页被腰斩；
+    - 真题模式：在引用页基础上最多向后补 1 页延续页 (max(refs) + 1)，
+      防止跨页题干延续到下一页被腰斩，同时避免每页无脑前后各扩导致输入膨胀；
     - 无有效引用时回退到全部 pages。
     """
     refs = {
@@ -724,13 +725,9 @@ def _select_notes_batch_pages(
         return list(pages)
     if doc_kind == "exam_paper":
         available_nos = {page.page_no for page in pages}
-        extended_refs = set(refs)
-        for p_no in refs:
-            if (p_no - 1) in available_nos:
-                extended_refs.add(p_no - 1)
-            if (p_no + 1) in available_nos:
-                extended_refs.add(p_no + 1)
-        refs = extended_refs
+        next_page = max(refs) + 1
+        if next_page in available_nos:
+            refs = set(refs) | {next_page}
     return [page for page in pages if page.page_no in refs] or list(pages)
 
 
@@ -794,6 +791,22 @@ def _ensure_exam_origin_and_slides(
     return "".join(seg for _kid, seg in patched).strip()
 
 
+def _effective_text_chars(text: str) -> int:
+    """按中英文 token 密度折算等效字符数（英文/ASCII 按 0.45 折算，中文按 1.0）。"""
+    if not text:
+        return 0
+    ascii_cnt = sum(1 for ch in text if ord(ch) < 128)
+    return (len(text) - ascii_cnt) + int(ascii_cnt * 0.45)
+
+
+def _kcs_source_page_set(kcs: list[dict[str, Any]], max_page: int) -> set[int]:
+    return {
+        page_no
+        for kc in kcs
+        for page_no in parse_source_pages(kc.get("source_refs"), max_page)
+    }
+
+
 def _estimate_batch_chars(
     kcs: list[dict[str, Any]],
     pages: list[ParsedPage] | None,
@@ -807,7 +820,7 @@ def _estimate_batch_chars(
         end_page=max_page,
         doc_kind="exam_paper",
     )
-    return sum(len(p.extracted_text or "") for p in selected)
+    return sum(_effective_text_chars(p.extracted_text or "") for p in selected)
 
 
 def build_notes_batches(
@@ -817,8 +830,8 @@ def build_notes_batches(
     is_v6: bool = False,
 ) -> list[dict[str, Any]]:
     """将知识骨架确定性拆分为笔记生成批次。
-    - 真题速通新版（exam_paper 且 is_v6=True）：每批最多 3 个考点，若引用原页字符量超 6000 字
-      自动减量至 2 考点（单页超阈值时单考点装箱），降低 4500 token 截断风险。
+    - 真题速通新版（exam_paper 且 is_v6=True）：每批最多 4 个考点；同页/已覆盖页的考点优先合批绝不拆开，
+      跨多页导致等效字符量超 6000 字时再自动降载装箱，极端输出截断由 _NotesTruncatedError 自动拆半兜底。
     - 真题速通旧版（is_v6=False）：保持原 5 考点上限不变，兼容历史断点指纹。
     """
     chapters = list(skeleton.get("chapters") or [])
@@ -832,17 +845,26 @@ def build_notes_batches(
             result: list[dict[str, Any]] = []
             idx = 0
             while idx < len(kcs):
-                take = exam_limit
-                if page_list is not None:
-                    while take > 1:
-                        cand = kcs[idx : idx + take]
-                        if _estimate_batch_chars(cand, page_list, max_page) <= _EXAM_V6_NOTES_LONG_PAGE_CHARS:
-                            break
-                        take -= 1
+                cand = [kcs[idx]]
+                cand_pages = _kcs_source_page_set(cand, max_page)
+                while len(cand) < exam_limit and (idx + len(cand)) < len(kcs):
+                    nxt = kcs[idx + len(cand)]
+                    nxt_pages = _kcs_source_page_set([nxt], max_page)
+                    next_cand = cand + [nxt]
+                    same_or_covered_pages = bool(nxt_pages) and nxt_pages.issubset(cand_pages)
+                    if (
+                        page_list is None
+                        or same_or_covered_pages
+                        or _estimate_batch_chars(next_cand, page_list, max_page) <= _EXAM_V6_NOTES_LONG_PAGE_CHARS
+                    ):
+                        cand = next_cand
+                        cand_pages |= nxt_pages
+                    else:
+                        break
                 sub_ch = dict(ch)
-                sub_ch["kcs"] = kcs[idx : idx + take]
+                sub_ch["kcs"] = cand
                 result.append({"title": skeleton.get("title"), "chapters": [sub_ch]})
-                idx += take
+                idx += len(cand)
             return result
 
         # v6 真题模式下将“无有效页码引用”的考点单独装批，不与有引用的考点混批，
@@ -874,13 +896,19 @@ def build_notes_batches(
         for ch, is_no_ref in expanded_chapters:
             kcs = list(ch.get("kcs") or [])
             mixed_ref_mode = cur_no_ref is not None and cur_no_ref != is_no_ref
+            cur_pages = _kcs_source_page_set(cur_kcs, max_page) if cur_kcs else set()
+            kcs_pages = _kcs_source_page_set(kcs, max_page)
+            covered_by_cur = bool(kcs_pages) and kcs_pages.issubset(cur_pages)
             cur_est_over = (
                 page_list is not None
                 and cur_kcs
+                and not covered_by_cur
                 and _estimate_batch_chars(cur_kcs + kcs, page_list, max_page) > _EXAM_V6_NOTES_LONG_PAGE_CHARS
             )
+            single_ch_distinct_pages = len(kcs_pages) > 1 or not kcs_pages
             if len(kcs) > exam_limit or (
                 page_list is not None
+                and single_ch_distinct_pages
                 and _estimate_batch_chars(kcs, page_list, max_page) > _EXAM_V6_NOTES_LONG_PAGE_CHARS
                 and len(kcs) > 1
             ):

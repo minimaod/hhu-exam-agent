@@ -674,14 +674,14 @@ def test_merge_exam_skeleton_batches_and_v6_packing():
 
     v6_batches = build_notes_batches(skel, is_v6=True)
     assert len(v6_batches) == 2
-    assert len(v6_batches[0]["chapters"][0]["kcs"]) == 3
-    assert len(v6_batches[1]["chapters"][0]["kcs"]) == 2
+    assert len(v6_batches[0]["chapters"][0]["kcs"]) == 4
+    assert len(v6_batches[1]["chapters"][0]["kcs"]) == 1
 
-    # 长阅读页（>6000 字）自动降载装箱
+    # 长中文跨页卷（>6000 等效字）自动降载装箱
     long_pages = [
         ParsedPage(
             page_no=i,
-            extracted_text="A" * 3500,
+            extracted_text="测" * 3500,
             char_count=3500,
             scanned_suspect=False,
             garbled_ratio=0.0,
@@ -693,14 +693,63 @@ def test_merge_exam_skeleton_batches_and_v6_packing():
     assert len(v6_long_batches) >= 3
     assert all(len(b["chapters"][0]["kcs"]) == 1 for b in v6_long_batches)
 
-    # 跨页补齐同时包含 p-1 与 p+1
+    # 跨页补齐仅向后补 1 页延续页 (max(refs) + 1)，避免无脑前后扩页
     selected_mid = _select_notes_batch_pages(
         {"chapters": [{"kcs": [{"id": "k3", "source_refs": ["3"]}]}]},
         long_pages,
         end_page=5,
         doc_kind="exam_paper",
     )
-    assert [p.page_no for p in selected_mid] == [2, 3, 4]
+    assert [p.page_no for p in selected_mid] == [3, 4]
+
+    # 同页高密度英文卷（如第 8 页 4 个考点，每页 2700 英文字符）绝对合为 1 批，绝不炸成 4 批
+    english_pages = [
+        ParsedPage(
+            page_no=i,
+            extracted_text=("Reading passage vocabulary choice question text. " * 56)[:2700],
+            char_count=2700,
+            scanned_suspect=False,
+            garbled_ratio=0.0,
+            formula_warning=False,
+        )
+        for i in range(1, 13)
+    ]
+    same_page_skel = {
+        "title": "大学英语I期末A卷",
+        "doc_kind": "exam_paper",
+        "chapters": [
+            {
+                "id": "ch_vocab",
+                "label": "词汇辨析",
+                "kcs": [
+                    {"id": f"v{i}", "label": f"词汇考点{i}", "source_refs": ["8"]}
+                    for i in range(1, 5)
+                ],
+            }
+        ],
+    }
+    same_page_batches = build_notes_batches(same_page_skel, pages=english_pages, is_v6=True)
+    assert len(same_page_batches) == 1
+    assert len(same_page_batches[0]["chapters"][0]["kcs"]) == 4
+
+    # 12 页英文卷 18 个考点（跨页分布）批次数压回 <= 6 批
+    en_full_skel = {
+        "title": "大学英语I完整卷",
+        "doc_kind": "exam_paper",
+        "chapters": [
+            {
+                "id": f"c{idx}",
+                "label": f"模块{idx}",
+                "kcs": [
+                    {"id": f"k{idx}_{j}", "label": f"考点{idx}-{j}", "source_refs": [str(min(12, idx * 2 + j))]}
+                    for j in range(1, 4)
+                ],
+            }
+            for idx in range(6)
+        ],
+    }
+    en_full_batches = build_notes_batches(en_full_skel, pages=english_pages, is_v6=True)
+    assert len(en_full_batches) <= 6
 
     # 无 source_refs 引用时回退到全部 pages 并在超阈值时自动降载
     noref_skel = {
