@@ -1,6 +1,8 @@
 import { useId, useState } from "react";
 import type { QuestionCard, QuestionCodeBlock } from "../lib/conversationsApi";
+import AssistantMarkdown from "./AssistantMarkdown";
 import MathText from "./MathText";
+import { formatCodeStem } from "../lib/formatCodeStem";
 
 const TYPE_LABELS: Record<QuestionCard["question_type"], string> = {
   choice: "选择题",
@@ -179,7 +181,14 @@ export function QuestionCardView({ card, busy, compact, onAction }: QuestionCard
       </header>
 
       <div className="min-w-0 space-y-3 overflow-x-auto">
-        <p className="lesson-statement break-words"><MathText text={card.statement} /></p>
+        {(() => {
+          const stemView = formatCodeStem(card.statement);
+          return stemView.markdown ? (
+            <div className="lesson-statement break-words"><AssistantMarkdown text={stemView.text} /></div>
+          ) : (
+            <p className="lesson-statement break-words"><MathText text={card.statement} /></p>
+          );
+        })()}
 
         {card.formulas.length ? (
           <ul className="formula-stage max-w-full overflow-x-auto">

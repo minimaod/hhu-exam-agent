@@ -15,7 +15,9 @@ import type {
 } from "../lib/conversationsApi";
 import { attachmentUrl, validateLocalImage } from "../lib/attachmentsApi";
 import { mathSafeExcerpt } from "../lib/display";
+import AssistantMarkdown from "./AssistantMarkdown";
 import MathText from "./MathText";
+import { formatCodeStem } from "../lib/formatCodeStem";
 
 type AttemptKind = "supplement" | "correction";
 
@@ -677,7 +679,14 @@ export default function ExerciseCard({
       </div>
 
       <p className="lesson-statement">
-        <MathText text={exercise.statement_text} />
+        {(() => {
+          const stemView = formatCodeStem(exercise.statement_text);
+          return stemView.markdown ? (
+            <AssistantMarkdown text={stemView.text} />
+          ) : (
+            <MathText text={exercise.statement_text} />
+          );
+        })()}
       </p>
 
       {hiddenIds.size > 0 && (

@@ -1946,6 +1946,12 @@ select.field-control::picker-icon { display: none; }
   cursor: pointer;
 }
 
+.epa-option-row > input[type="radio"],
+.epa-option-row > input[type="checkbox"] {
+  margin-top: 0.3em;
+  flex-shrink: 0;
+}
+
 .epa-option-row.is-selected {
   border-color: var(--accent, #1f5c4d);
   background: #f2f8f5;

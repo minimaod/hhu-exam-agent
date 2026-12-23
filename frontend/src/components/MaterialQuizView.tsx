@@ -1,114 +1,8 @@
 import { useState } from "react";
 import type { QuizQuestionPublicView } from "../lib/materialsApi.ts";
+import { formatCodeStem } from "../lib/formatCodeStem.ts";
 import AssistantMarkdown from "./AssistantMarkdown.tsx";
 import MathText from "./MathText.tsx";
-
-const C_LIKE_CODE_START = /(?:#include\s*<[^>]+>|(?:int|void|char|float|double|struct)\s+main\s*\()/;
-
-/** 将被压成一行的 C/C++/Java 程序片段整理成多行缩进代码，方便 Markdown 代码块渲染。 */
-function prettifyInlineCLikeCode(code: string): string {
-  const normalized = code.replace(/\r\n/g, "\n").trim();
-  if (normalized.includes("\n")) return normalized;
-  const lines: string[] = [];
-  let current = "";
-  let indent = 0;
-  let inString: string | null = null;
-  let parenDepth = 0;
-
-  const pushLine = (extraIndent = 0) => {
-    const trimmed = current.trim();
-    if (trimmed) {
-      lines.push(`${"  ".repeat(Math.max(0, indent + extraIndent))}${trimmed}`);
-    }
-    current = "";
-  };
-
-  for (let i = 0; i < normalized.length; i++) {
-    const ch = normalized[i];
-    if (inString) {
-      current += ch;
-      if (ch === "\\" && i + 1 < normalized.length) {
-        current += normalized[++i];
-      } else if (ch === inString) {
-        inString = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inString = ch;
-      current += ch;
-      continue;
-    }
-    if (ch === "(") {
-      parenDepth++;
-      current += ch;
-      continue;
-    }
-    if (ch === ")") {
-      parenDepth = Math.max(0, parenDepth - 1);
-      current += ch;
-      continue;
-    }
-    // 预处理指令 #include <stdio.h> 独立成行
-    if (ch === ">" && /^\s*#\s*include\b/.test(current)) {
-      current += ch;
-      pushLine();
-      continue;
-    }
-    if (ch === "{" && parenDepth === 0) {
-      current += " {";
-      pushLine();
-      indent++;
-      continue;
-    }
-    if (ch === "}" && parenDepth === 0) {
-      pushLine();
-      indent = Math.max(0, indent - 1);
-      // 保留紧跟在 } 后的分号（如 struct { ... };）
-      if (normalized[i + 1] === ";") {
-        current = "};";
-        i++;
-      } else {
-        current = "}";
-      }
-      pushLine();
-      continue;
-    }
-    if (ch === ";" && parenDepth === 0) {
-      current += ch;
-      pushLine();
-      continue;
-    }
-    if (ch === ":" && parenDepth === 0 && /^(?:case\b[^:]*|default)$/.test(current.trim())) {
-      current += ch;
-      pushLine(-1);
-      continue;
-    }
-    current += ch;
-  }
-  pushLine();
-  return lines.join("\n");
-}
-
-/** 识别题干里的 Markdown 代码块或被压成一行的完整程序，返回适合 Markdown 渲染的文本。 */
-function formatQuizStem(raw: string): { markdown: boolean; text: string } {
-  const trimmed = raw.trim();
-  if (/```/.test(trimmed)) {
-    return { markdown: true, text: trimmed };
-  }
-  const match = C_LIKE_CODE_START.exec(trimmed);
-  if (!match || !trimmed.includes("{") || !trimmed.includes(";")) {
-    return { markdown: false, text: raw };
-  }
-  const prefix = trimmed.slice(0, match.index).trim();
-  const codeBody = trimmed.slice(match.index).trim();
-  const formatted = prettifyInlineCLikeCode(codeBody);
-  const block = `\`\`\`c\n${formatted}\n\`\`\``;
-  return {
-    markdown: true,
-    text: prefix ? `${prefix}\n\n${block}` : block,
-  };
-}
 
 const TYPE_LABELS: Record<QuizQuestionPublicView["q_type"], string> = {
   choice: "单选题",
@@ -344,7 +238,7 @@ export default function MaterialQuizView({
 
             <div className="epa-quiz-stem">
               {(() => {
-                const stemView = formatQuizStem(q.stem);
+                const stemView = formatCodeStem(q.stem);
                 return stemView.markdown ? (
                   <AssistantMarkdown text={stemView.text} />
                 ) : (
