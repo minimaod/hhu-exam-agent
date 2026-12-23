@@ -50,7 +50,14 @@ from app.conversations.service import (
 )
 from app.conversations.turn_types import ExecuteTurn
 from app import images
-from app.materials.errors import MaterialCoverageRequiredError, MaterialTooLargeError
+from app.materials.errors import (
+    MaterialConflictError,
+    MaterialCoverageRequiredError,
+    MaterialInvalidError,
+    MaterialNotFoundError,
+    MaterialPageLimitError,
+    MaterialTooLargeError,
+)
 from app.materials.models import (
     ArtifactInputMode,
     ArtifactDetailView,
@@ -59,10 +66,12 @@ from app.materials.models import (
     ConversationMaterialProgressResponse,
     ConversationMaterialUploadResponse,
     ConversationMaterialsResponse,
+    MaterialDocKind,
     OutputKind,
 )
 from app.mistakes.service import MistakeRecordService
 from app.memory.service import LearningMemoryService
+from app.papers.errors import PaperUnavailableError
 from app.papers.service import PaperService, get_paper_service
 from app.querying.llm import DeepSeekUnderstanding
 from app.querying.service import SSE_HEADERS, QueryService
@@ -735,7 +744,9 @@ class ConversationMaterialGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     coverage_mode: ArtifactInputMode = "recognize"
+    doc_kind: MaterialDocKind | None = None
     resume_artifact_id: str | None = Field(default=None, max_length=80)
+    client_request_id: str | None = Field(default=None, max_length=80)
 
     start_page: int | None = Field(default=None, ge=1)
     end_page: int | None = Field(default=None, ge=1)
@@ -745,6 +756,12 @@ class ConversationMaterialGenerateRequest(BaseModel):
         min_length=1,
         max_length=3,
     )
+
+
+class ConversationCatalogImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paper_id: str = Field(min_length=1, max_length=120)
 
 
 class ConversationMaterialGenerateResponse(BaseModel):
@@ -832,6 +849,78 @@ async def upload_conversation_material(
         turn_request_id=req_id,
         reused_material=res.reused_material,
         already_attached=res.already_attached,
+        doc_kind=res.doc_kind,
+    )
+
+
+@router.post(
+    "/conversations/{conversation_id}/materials/from-catalog",
+    status_code=201,
+    response_model=ConversationMaterialUploadResponse,
+    summary="从馆藏试卷目录一键导入历年试卷到当前学习会话",
+)
+async def import_catalog_paper_to_conversation(
+    conversation_id: UUID,
+    body: ConversationCatalogImportRequest,
+    request: Request,
+    user: Annotated[User, Depends(require_user)],
+    state: Annotated[
+        ConversationServiceState,
+        Depends(get_conversation_service_state),
+    ],
+) -> ConversationMaterialUploadResponse:
+    import sqlite3
+
+    conv_svc = require_service(state)
+    conv_svc._require_owned_conversation(str(conversation_id))
+    paper_svc = get_paper_service()
+    paper_id = body.paper_id.strip()
+    try:
+        paper_item = paper_svc.get_paper(paper_id)
+        if paper_item is None:
+            raise PaperUnavailableError("未找到对应的馆藏试卷。")
+        target = paper_svc.get_download(paper_id)
+    except PaperUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    mat_svc = _material_service(request, user)
+    try:
+        res = await mat_svc.import_catalog_paper_for_conversation(
+            conversation_id=str(conversation_id),
+            paper_id=paper_id,
+            paper_title=paper_item.title,
+            paper_course=paper_item.course,
+            pdf_path=target.path,
+        )
+    except MaterialNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MaterialTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except (MaterialInvalidError, MaterialPageLimitError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except MaterialConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+            raise HTTPException(status_code=409, detail="当前操作正忙，请稍后重试。") from exc
+        raise
+
+    req_id: str | None = None
+    if not res.already_attached:
+        req_id = conv_svc.record_material_upload_turn(
+            str(conversation_id),
+            item=res.item,
+            assistant_notice=res.assistant_notice,
+        )
+    return ConversationMaterialUploadResponse(
+        conversation_id=res.conversation_id,
+        item=res.item,
+        assistant_notice=res.assistant_notice,
+        turn_request_id=req_id,
+        reused_material=res.reused_material,
+        already_attached=res.already_attached,
+        doc_kind="exam_paper",
+        paper_id=paper_id,
     )
 
 
@@ -942,7 +1031,7 @@ async def generate_conversation_material_artifact(
         )
     )
     tasks = _material_turn_tasks(request)
-    task_request_id = str(uuid4())
+    task_request_id = (body.client_request_id or "").strip() or str(uuid4())
     task_key = (user.id, str(conversation_id), task_request_id)
     loop = asyncio.get_running_loop()
     started_at = loop.time()
@@ -1000,6 +1089,7 @@ async def generate_conversation_material_artifact(
                 conversation_id=str(conversation_id),
                 progress_callback=_on_progress,
                 coverage_mode=body.coverage_mode,
+                doc_kind=body.doc_kind,
                 task_id=task_request_id,
                 on_quiz_partial_ready=_on_quiz_partial_ready,
                 resume_artifact_id=body.resume_artifact_id,
@@ -1320,6 +1410,7 @@ async def confirm_pending_action(
                     outputs=list(params.get("outputs") or ["notes"]),
                     conversation_id=str(conversation_id),
                     coverage_mode=params.get("coverage_mode", "recognize"),
+                    doc_kind=params.get("doc_kind"),
                 )
             except MaterialCoverageRequiredError as exc:
                 raise HTTPException(status_code=409, detail=exc.detail()) from exc

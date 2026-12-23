@@ -358,6 +358,7 @@ async def generate_or_get_artifact(
             outputs=body.outputs,
             conversation_id=body.conversation_id,
             coverage_mode=body.coverage_mode,
+            doc_kind=body.doc_kind,
             resume_artifact_id=body.resume_artifact_id,
         )
     except MaterialCoverageRequiredError as exc:

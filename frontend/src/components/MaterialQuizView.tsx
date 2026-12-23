@@ -101,7 +101,7 @@ export default function MaterialQuizView({
   const objMax = objectiveQuestions.reduce((acc, q) => acc + q.points, 0);
 
   const getBlankCount = (stem: string): number => {
-    const m = stem.match(/(_{2,}|＿+)/g);
+    const m = stem.match(/(?:_{2,}\s*[（(]\s*\d+\s*[)）]\s*_{2,}|_{2,}|＿+)/g);
     return m && m.length > 0 ? m.length : 1;
   };
 

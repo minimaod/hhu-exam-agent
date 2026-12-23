@@ -39,6 +39,8 @@ from app.materials.models import (
     ReadabilityReport,
     ReviewGuideView,
     VerifiedCitation,
+    base_rule_version_for_doc_kind,
+    doc_kind_from_rule_version,
     extract_skeleton_preview,
 )
 from app.materials.coverage import describe_outputs
@@ -1310,6 +1312,7 @@ class MaterialRepository:
             start_page=int(r["start_page"]),
             end_page=int(r["end_page"]),
             rule_version=str(r["rule_version"]),
+            doc_kind=doc_kind_from_rule_version(str(r["rule_version"])),
             matches_current_input=matches_current_input,
             coverage=_read_artifact_coverage(raw_cov)[1],
             course_hint=str(r["course_hint"]),
@@ -1390,10 +1393,14 @@ class MaterialRepository:
             if pages_by_no and all(pno in pages_by_no for pno in range(sp, ep + 1)):
                 raw_rv = str(ar["rule_version"] or "")
                 range_pages = [pages_by_no[pno] for pno in range(sp, ep + 1)]
-                cur_rv, _, _ = bind_inputs(EXAMPASS_RULE_VERSION, range_pages)
+                dk = doc_kind_from_rule_version(raw_rv)
+                cur_rv, _, _ = bind_inputs(
+                    base_rule_version_for_doc_kind(dk, EXAMPASS_RULE_VERSION),
+                    range_pages,
+                )
                 if raw_rv == cur_rv:
                     matches_current = True
-                else:
+                elif dk == "lecture":
                     # 保留原文未变的 R013 (exampass-v4) 已完成成果的只读打开入口，避免老用户重复扣额
                     has_ready_output = any(
                         str(ar[col]) == "ready"
@@ -1405,6 +1412,8 @@ class MaterialRepository:
                         matches_current = raw_rv == legacy_rv
                     else:
                         matches_current = False
+                else:
+                    matches_current = False
             summaries.append(
                 self._row_to_artifact_summary(
                     ar, matches_current_input=matches_current
@@ -1786,6 +1795,7 @@ class MaterialRepository:
                 start_page=int(art["start_page"]),
                 end_page=int(art["end_page"]),
                 rule_version=str(art["rule_version"]),
+                doc_kind=doc_kind_from_rule_version(str(art["rule_version"])),
                 course_hint=str(art["course_hint"]),
                 title=str(art["title"]),
                 is_sample=bool(art["is_sample"]),
@@ -3450,26 +3460,156 @@ class MaterialRepository:
                 conn, material_id=material_id, page_count=int(mat["page_count"])
             )
 
+    def create_or_reuse_material_and_attach_ids(
+        self,
+        *,
+        conversation_id: str,
+        material_id: str,
+        display_name: str,
+        stored_name: str,
+        file_sha256: str,
+        size_bytes: int,
+        page_count: int,
+        max_per_user: int,
+        pages: list[ParsedPage],
+    ) -> tuple[str, bool, bool]:
+        """在单个 SQLite 写事务内原子完成：去重/新建资料 + 写入解析页 + 关联到目标会话。
+
+        仅返回 (target_material_id, created_new_material, newly_attached)，
+        提交后再由调用方重读会话资料，确保提交后重读失败绝不误删已入库的私有 PDF。
+        """
+        now = _now()
+        created = False
+        target_material_id = material_id
+        try:
+            with self._write() as conn:
+                conv = conn.execute(
+                    "SELECT id FROM conversations WHERE id = ? AND owner_id = ?",
+                    (conversation_id, self._owner_id),
+                ).fetchone()
+                if conv is None:
+                    raise MaterialNotFoundError("学习会话不存在。")
+
+                existing = conn.execute(
+                    """
+                    SELECT id FROM personal_materials
+                    WHERE owner_id = ? AND file_sha256 = ? AND status = 'active'
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT 1
+                    """,
+                    (self._owner_id, file_sha256),
+                ).fetchone()
+                if existing is not None:
+                    target_material_id = str(existing["id"])
+                    created = False
+                else:
+                    count_row = conn.execute(
+                        "SELECT COUNT(*) FROM personal_materials WHERE owner_id = ? AND status = 'active'",
+                        (self._owner_id,),
+                    ).fetchone()
+                    if count_row is not None and int(count_row[0]) >= max_per_user:
+                        raise MaterialConflictError(
+                            f"每位账号最多保存 {max_per_user} 份个人资料，请先删除不再使用的资料。"
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO personal_materials (
+                            id, owner_id, display_name, stored_name, file_sha256,
+                            size_bytes, page_count, status, dedicated_conversation_id,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?)
+                        """,
+                        (
+                            material_id,
+                            self._owner_id,
+                            display_name,
+                            stored_name,
+                            file_sha256,
+                            size_bytes,
+                            page_count,
+                            now,
+                            now,
+                        ),
+                    )
+                    for page in pages:
+                        version = page_parser_version(page)
+                        conn.execute(
+                            """
+                            INSERT INTO personal_material_pages (
+                                material_id, page_no, extracted_text, char_count,
+                                scanned_suspect, garbled_ratio, formula_warning,
+                                parser_version, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(material_id, page_no) DO UPDATE SET
+                                extracted_text = excluded.extracted_text,
+                                char_count = excluded.char_count,
+                                scanned_suspect = excluded.scanned_suspect,
+                                garbled_ratio = excluded.garbled_ratio,
+                                formula_warning = excluded.formula_warning,
+                                parser_version = excluded.parser_version
+                            WHERE excluded.parser_version != ? OR personal_material_pages.parser_version IN (?, ?)
+                            """,
+                            (
+                                material_id,
+                                page.page_no,
+                                page.extracted_text,
+                                page.char_count,
+                                1 if page.scanned_suspect else 0,
+                                page.garbled_ratio,
+                                1 if page.formula_warning else 0,
+                                PDF_TEXT_CACHE_VERSION if version == PARSER_VERSION else version,
+                                now,
+                                PDF_TEXT_CACHE_VERSION,
+                                PARSER_VERSION,
+                                PDF_TEXT_CACHE_VERSION,
+                            ),
+                        )
+                    target_material_id = material_id
+                    created = True
+
+                newly_attached = self._link_conversation_material(
+                    conn,
+                    conversation_id=conversation_id,
+                    material_id=target_material_id,
+                    now=now,
+                )
+        except MaterialStorageError as exc:
+            orig = exc.__cause__
+            if isinstance(orig, sqlite3.OperationalError) and (
+                "locked" in str(orig).lower() or "busy" in str(orig).lower()
+            ):
+                raise MaterialConflictError("当前操作正忙，请稍后重试。") from exc
+            raise
+        return target_material_id, created, newly_attached
+
     def attach_material_to_conversation_status(
         self, *, conversation_id: str, material_id: str
     ) -> tuple[ConversationMaterialItem, bool]:
         now = _now()
-        with self._write() as conn:
-            conv = conn.execute(
-                "SELECT id FROM conversations WHERE id = ? AND owner_id = ?",
-                (conversation_id, self._owner_id),
-            ).fetchone()
-            if conv is None:
-                raise MaterialNotFoundError("学习会话不存在。")
-            mat = conn.execute(
-                "SELECT * FROM personal_materials WHERE id = ? AND owner_id = ? AND status = 'active'",
-                (material_id, self._owner_id),
-            ).fetchone()
-            if mat is None:
-                raise MaterialNotFoundError("个人资料不存在。")
-            newly_attached = self._link_conversation_material(
-                conn, conversation_id=conversation_id, material_id=material_id, now=now
-            )
+        try:
+            with self._write() as conn:
+                conv = conn.execute(
+                    "SELECT id FROM conversations WHERE id = ? AND owner_id = ?",
+                    (conversation_id, self._owner_id),
+                ).fetchone()
+                if conv is None:
+                    raise MaterialNotFoundError("学习会话不存在。")
+                mat = conn.execute(
+                    "SELECT * FROM personal_materials WHERE id = ? AND owner_id = ? AND status = 'active'",
+                    (material_id, self._owner_id),
+                ).fetchone()
+                if mat is None:
+                    raise MaterialNotFoundError("个人资料不存在。")
+                newly_attached = self._link_conversation_material(
+                    conn, conversation_id=conversation_id, material_id=material_id, now=now
+                )
+        except MaterialStorageError as exc:
+            orig = exc.__cause__
+            if isinstance(orig, sqlite3.OperationalError) and (
+                "locked" in str(orig).lower() or "busy" in str(orig).lower()
+            ):
+                raise MaterialConflictError("当前操作正忙，请稍后重试。") from exc
+            raise
         items = self.list_conversation_materials(conversation_id)
         found = next((item for item in items if item.material.id == material_id), None)
         assert found is not None

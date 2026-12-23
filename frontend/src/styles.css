@@ -3203,3 +3203,149 @@ select.field-control::picker-icon { display: none; }
     margin-left: 0;
   }
 }
+
+/* --------------------------------------------------------------------------
+ * R015：试卷行一键拆考点 + 登录后首屏期末速通行动卡
+ * -------------------------------------------------------------------------- */
+.paper-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.paper-analyze-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.empty-study--wide {
+  max-width: 720px;
+  width: 100%;
+}
+
+.welcome-action-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+  text-align: left;
+}
+
+.welcome-action-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-height: 112px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--sheet);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color .18s, background .18s, transform .12s;
+}
+
+.welcome-action-card:hover:not(:disabled),
+.welcome-action-card:focus-visible:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.welcome-action-card--primary {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--sheet));
+}
+
+.welcome-action-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.welcome-action-card strong {
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.welcome-action-card span:last-child {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .paper-row-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .paper-row-actions > button {
+    flex: 1 1 120px;
+    min-height: 38px;
+  }
+  .welcome-action-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .welcome-action-card {
+    min-height: 0;
+    padding: 11px 13px;
+  }
+}
+
+/* R015.1：Helium 三端实测 UI 精修 */
+.paper-row-actions > button {
+  min-height: 36px;
+}
+
+.welcome-action-card,
+.welcome-action-card strong,
+.welcome-action-card span {
+  text-align: left;
+}
+
+.review-directory-mobile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 4px 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+@media (max-width: 720px) {
+  .empty-study.empty-study--wide {
+    padding-top: 4px;
+    padding-bottom: 8px;
+  }
+  .empty-study.empty-study--wide h3 {
+    font-size: 18px;
+    margin-bottom: 4px;
+  }
+  .empty-study.empty-study--wide > p {
+    font-size: 12.5px;
+    margin-bottom: 8px;
+  }
+  .welcome-action-grid {
+    margin-top: 10px;
+    gap: 8px;
+  }
+  .welcome-action-card {
+    padding: 10px 12px;
+    gap: 4px;
+  }
+  .starter-prompts {
+    margin-top: 10px;
+  }
+}

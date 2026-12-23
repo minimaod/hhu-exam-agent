@@ -50,6 +50,7 @@ FROM_SOURCES: frozenset[str] = frozenset(
         "papers_empty",
         "papers_empty_material",
         "paper_download",
+        "paper_analyze",
         "guest_prompt",
         "nav_auth",
     }

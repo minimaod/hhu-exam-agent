@@ -1793,6 +1793,7 @@ class ReviewLoopMixin:
                             "end_page": end_page,
                             "outputs": outputs,
                             "course_hint": action.parameters.get("course_hint") or ctx.confirmed_course,
+                            "doc_kind": action.parameters.get("doc_kind") or outcome.details.get("doc_kind"),
                         },
                         editable_fields=["material_id", "start_page", "end_page", "outputs", "coverage_mode"],
                         extra_payload={
@@ -1825,6 +1826,7 @@ class ReviewLoopMixin:
                             "end_page": end_page,
                             "outputs": outputs,
                             "course_hint": action.parameters.get("course_hint") or ctx.confirmed_course,
+                            "doc_kind": action.parameters.get("doc_kind") or outcome.details.get("doc_kind"),
                         },
                         editable_fields=["start_page", "end_page", "outputs", "coverage_mode"],
                         extra_payload={"page_count": target.page_count},
@@ -3063,7 +3065,20 @@ class ReviewLoopMixin:
             end_page = int(raw_end)
 
         course_hint = action.parameters.get("course_hint") or ctx.confirmed_course
-        output_labels = {"notes": "章节笔记", "quiz": "章节测试", "graph": "知识图谱"}
+        raw_doc_kind = action.parameters.get("doc_kind")
+        doc_kind = raw_doc_kind if raw_doc_kind in ("lecture", "exam_paper") else None
+        user_query_text = str(getattr(prepared.input, "text", "") or "")
+        if doc_kind is None and any(
+            kw in user_query_text
+            for kw in ("类似的卷", "类似卷", "类似题", "变式题", "押题", "主要考点", "拆考点", "速通")
+        ) and target_item.material.is_exam:
+            doc_kind = "exam_paper"
+        is_exam_mode = doc_kind == "exam_paper" or (doc_kind is None and target_item.material.is_exam)
+        output_labels = (
+            {"notes": "考点速通", "quiz": "类似变式题", "graph": "考点图谱"}
+            if is_exam_mode
+            else {"notes": "章节笔记", "quiz": "章节测试", "graph": "知识图谱"}
+        )
         selected_str = "、".join(output_labels.get(o, o) for o in outputs)
         page_text = (
             f"第 {start_page}–{end_page} 页"
@@ -3086,6 +3101,7 @@ class ReviewLoopMixin:
                     "end_page": end_page,
                     "outputs": outputs,
                     "course_hint": str(course_hint) if course_hint else None,
+                    "doc_kind": doc_kind,
                     "remedies": ["ask_user"],
                 },
                 needs_user=True,
@@ -3111,6 +3127,7 @@ class ReviewLoopMixin:
                 outputs=outputs,
                 conversation_id=prepared.conversation_id,
                 coverage_mode="recognize",
+                doc_kind=doc_kind,
                 progress_callback=_on_progress,
             )
         except MaterialCoverageRequiredError as exc:
@@ -3127,6 +3144,7 @@ class ReviewLoopMixin:
                     "end_page": end_page,
                     "outputs": outputs,
                     "course_hint": str(course_hint) if course_hint else None,
+                    "doc_kind": doc_kind,
                     "missing_pages": detail.get("missing_pages", []),
                     "can_generate_partial": bool(detail.get("can_generate_partial", False)),
                     "over_budget": bool(detail.get("over_budget", False)),

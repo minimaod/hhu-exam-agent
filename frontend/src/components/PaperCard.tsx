@@ -15,6 +15,7 @@ type PaperCardProps = {
   onDownload: (paper: PaperItem, cardKey?: string) => void;
   onCheckDownload?: (paper: PaperItem, cardKey?: string) => void;
   onAskAi?: (paper: PaperItem) => void;
+  onAnalyzePaper?: (paper: PaperItem) => void;
   askAiLabel?: string;
 };
 
@@ -37,6 +38,7 @@ export default function PaperCard({
   onDownload,
   onCheckDownload,
   onAskAi,
+  onAnalyzePaper,
   askAiLabel = "去 AI 复习这门课",
 }: PaperCardProps) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "fallback">("idle");
@@ -110,9 +112,20 @@ export default function PaperCard({
       >
         {examDate.text}
       </span>
-      <button type="button" className="quiet-button paper-download" disabled={busy} onClick={triggerDownload}>
-        {buttonLabel}
-      </button>
+      <div className="paper-row-actions">
+        {onAnalyzePaper && (
+          <button
+            type="button"
+            className="primary-button paper-analyze-btn"
+            onClick={() => onAnalyzePaper(paper)}
+          >
+            AI 拆考点
+          </button>
+        )}
+        <button type="button" className="quiet-button paper-download" disabled={busy} onClick={triggerDownload}>
+          {buttonLabel}
+        </button>
+      </div>
       {download?.phase === "triggered" && download.message && (
         <div role="status" className="paper-feedback paper-feedback-row">
           <span>{download.message}</span>

@@ -1,6 +1,7 @@
 import "./reviewWorkbench.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  artifactDocKind,
   evaluateQuizQuestion, getMaterialPage, materialPageImageUrl, materialPreviewUrl, revealQuizSolution, submitQuizAttempt, updateKnowledgePointNote,
   type ArtifactDetailView, type MaterialPageView, type OutputKind, type QuizQuestionPublicView,
 } from "../lib/materialsApi";
@@ -13,7 +14,8 @@ import MathText from "./MathText";
 import { ReviewGraph } from "./ReviewWorkbenchGraph";
 import { readWorkbenchNotes, ReviewNotes } from "./ReviewWorkbenchNotes";
 
-const tabs = [["notes", "笔记"], ["graph", "图谱"], ["quiz", "测试"]] as const;
+const LECTURE_TABS = [["notes", "笔记"], ["graph", "图谱"], ["quiz", "测试"]] as const;
+const EXAM_TABS = [["notes", "考点速通"], ["graph", "拿分路径"], ["quiz", "类似变式题"]] as const;
 const isCompact = () => window.matchMedia?.("(max-width: 720px)").matches ?? false;
 
 export type ReviewAskTarget = { kcId?: string; questionId?: string; pages: number[] };
@@ -104,6 +106,20 @@ export default function ReviewWorkbench({
   onGenerate: (artifact: ArtifactDetailView, output: OutputKind) => Promise<void>;
   renderAsk?: ReviewAskPanel;
 }) {
+  const isExamMode = artifactDocKind(artifact) === "exam_paper";
+  const tabs = isExamMode ? EXAM_TABS : LECTURE_TABS;
+  const examProfile = useMemo(() => {
+    const raw = (artifact.skeleton as Record<string, unknown> | null)?.exam_profile;
+    if (!raw || typeof raw !== "object") return null;
+    const rec = raw as Record<string, unknown>;
+    const summaryText = typeof rec.summary === "string" ? rec.summary.trim() : "";
+    const strategyText = typeof rec.strategy === "string" ? rec.strategy.trim() : "";
+    const questionTypes = Array.isArray(rec.question_types)
+      ? rec.question_types.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : [];
+    if (!summaryText && !strategyText && questionTypes.length === 0) return null;
+    return { summary: summaryText, strategy: strategyText, questionTypes };
+  }, [artifact.skeleton]);
   const index = useMemo(() => reviewKcIndex(artifact), [artifact]);
   const points = Object.entries(index);
   const blocks = useMemo(() => readWorkbenchNotes(artifact.notes_html ?? "", index), [artifact.notes_html, index]);
@@ -410,6 +426,19 @@ export default function ReviewWorkbench({
           >
             <button type="button" className="review-button review-desktop-directory" aria-expanded={!collapsed}
               aria-label={collapsed ? "展开目录" : "收起目录"} onClick={toggleDirectory}>{collapsed ? "› 目录" : "‹ 目录"}</button>
+            {!collapsed && isCompact() && (
+              <div className="review-directory-mobile-bar">
+                <strong>{isExamMode ? "核心考点目录" : "知识点目录"}</strong>
+                <button
+                  type="button"
+                  className="review-button"
+                  aria-label="关闭目录"
+                  onClick={() => setCollapsed(true)}
+                >
+                  收起 ×
+                </button>
+              </div>
+            )}
             {!collapsed && <nav>
               {[...groups].map(([name, items]) => (
                 <div className="review-directory-group" key={name}>
@@ -454,6 +483,40 @@ export default function ReviewWorkbench({
             {available && position.view === "notes" && (
               <div className="review-article">
                 <h1>{artifact.title}</h1>
+                {isExamMode && (
+                  <section className="mb-4 rounded-xl border border-amber-200/80 bg-amber-50/60 p-3.5 text-sm text-slate-800" aria-label="整卷考情速览">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <strong className="text-amber-950">
+                        历年真题速通模式 · {artifact.start_page === 1 && artifact.end_page >= totalPages ? "整卷考点拆解" : `第 ${artifact.start_page}–${artifact.end_page} 页考点拆解`}
+                      </strong>
+                      {artifact.quiz_status !== "ready" && (
+                        <button
+                          type="button"
+                          className="review-primary"
+                          disabled={retrying !== null || artifact.quiz_status === "generating"}
+                          onClick={() => void onGenerate(artifact, "quiz")}
+                        >
+                          {retrying === "quiz" || artifact.quiz_status === "generating"
+                            ? "正在出类似变式题…"
+                            : "立刻出类似变式题（分批先出 4 题）"}
+                        </button>
+                      )}
+                    </div>
+                    {examProfile?.summary && <p className="mt-1.5 text-slate-700">{examProfile.summary}</p>}
+                    {examProfile && examProfile.questionTypes.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {examProfile.questionTypes.map((qt) => (
+                          <span key={qt} className="rounded-full border border-amber-200 bg-white px-2.5 py-0.5 text-xs text-amber-900">
+                            {qt}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {examProfile?.strategy && (
+                      <p className="mt-2 text-xs text-amber-950/90"><strong>拿分建议：</strong>{examProfile.strategy}</p>
+                    )}
+                  </section>
+                )}
                 <ReviewNotes blocks={blocks} index={index} quick={quick} highlighted={highlighted} go={go}
                   onPage={openOriginal} onAsk={renderAsk ? ask : undefined} annotation={annotation} />
               </div>
@@ -465,7 +528,7 @@ export default function ReviewWorkbench({
             {available && position.view === "quiz" && (
               <div className="review-article">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2>章节测试 · {artifact.questions.length} 题</h2>
+                  <h2>{isExamMode ? "同考点类似变式题" : "章节测试"} · {artifact.questions.length} 题</h2>
                   {artifact.quiz_status === "generating" && artifact.quiz_partial_ready && (
                     <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800">
                       已出 {artifact.questions.length} 题 · 正在后台生成下一批…

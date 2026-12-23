@@ -20,6 +20,7 @@ import MaterialLibraryModal from "./MaterialLibraryModal";
 import TurnComposer, { type PdfUploadStatus, type PendingFile } from "./TurnComposer";
 import UsageNotice from "./UsageNotice";
 import {
+  artifactDocKind,
   attachConversationMaterial,
   checkMaterialReadability,
   deleteConversation,
@@ -28,6 +29,7 @@ import {
   getArtifact,
   getConversationDeleteImpact,
   getConversationMaterialProgress,
+  importCatalogPaperToConversation,
   looksLikeExam,
   MaterialsApiError,
   MAX_OCR_PAGES_PER_REQUEST,
@@ -37,9 +39,11 @@ import {
   type ArtifactInputMode,
   type ArtifactSummary,
   type ConversationDeleteImpactView,
+  type MaterialDocKind,
   type MaterialProgressItem,
   type OutputKind,
 } from "../lib/materialsApi";
+import type { PendingCatalogPaperIntent } from "../lib/conversion";
 import {
   cancelPendingAction,
   confirmPendingAction,
@@ -166,14 +170,19 @@ type ConversationWorkspaceProps = {
   /** R012：从试卷库无真题空态引导进入 AI 复习上传课件 PDF 的一次性提示。 */
   materialUploadHint?: { course: string; seq: number } | null;
   onMaterialUploadHintConsumed?: () => void;
+  /** R015：从试卷库点「AI 拆考点」或注册后接力带入的馆藏试卷。 */
+  pendingCatalogPaper?: (PendingCatalogPaperIntent & { seq: number }) | null;
+  onPendingCatalogPaperConsumed?: () => void;
+  onOpenPapers?: () => void;
   usageRefreshKey?: number;
   onOpenModelSettings?: () => void;
 };
 
 const STARTER_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
   { label: "我要复习高数期末", prompt: "我要复习高数期末" },
-  { label: "找一道 Python 循环真题", prompt: "找一道 Python 循环真题" },
-  { label: "我要复习大学英语", prompt: "我要复习大学英语" },
+  { label: "刷一道 Python 真题", prompt: "找一道 Python 循环真题，先让我自己做" },
+  { label: "大学英语期末速通", prompt: "我要复习大学英语期末" },
+  { label: "线代 / 概率论考点", prompt: "我要复习概率论与数理统计期末" },
 ];
 
 const STORAGE_KEY = "hhu-exam-review.current-conversation";
@@ -295,6 +304,9 @@ export default function ConversationWorkspace({
   onPendingPromptConsumed,
   materialUploadHint = null,
   onMaterialUploadHintConsumed,
+  pendingCatalogPaper = null,
+  onPendingCatalogPaperConsumed,
+  onOpenPapers,
   usageRefreshKey = 0,
   onOpenModelSettings,
 }: ConversationWorkspaceProps) {
@@ -474,9 +486,13 @@ export default function ConversationWorkspace({
   const pdfUploadInFlightRef = useRef(false);
   const skipInitialLoadIdRef = useRef<string | null>(null);
   const starterPdfInputRef = useRef<HTMLInputElement | null>(null);
+  const starterPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const starterPdfBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastConsumedUploadHintSeqRef = useRef(0);
   const lastConsumedPendingSeqRef = useRef(0);
+  const lastConsumedCatalogSeqRef = useRef(0);
+  const [confirmCatalogPaper, setConfirmCatalogPaper] = useState<PendingCatalogPaperIntent | null>(null);
+  const [importingCatalog, setImportingCatalog] = useState(false);
   const liveRef = useRef<LiveState | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const streamSeqRef = useRef(0);
@@ -2879,6 +2895,8 @@ export default function ConversationWorkspace({
       explicitConvId?: string,
       coverageMode?: ArtifactInputMode,
       resumeArtifactId?: string,
+      docKind?: MaterialDocKind,
+      clientRequestId?: string,
     ) => {
       const targetConvId = explicitConvId ?? currentIdRef.current;
       if (!targetConvId || generatingMaterialByConv[targetConvId] || recognizingMaterialByConv[targetConvId]) {
@@ -2923,7 +2941,9 @@ export default function ConversationWorkspace({
           endPage,
           courseHint,
           coverageMode: coverageMode ?? "recognize",
+          docKind,
           resumeArtifactId,
+          clientRequestId,
         });
         let refreshedDetail = false;
         if (currentIdRef.current === targetConvId) {
@@ -3097,6 +3117,7 @@ export default function ConversationWorkspace({
           endPage: artifact.end_page,
           courseHint: artifact.course_hint,
           coverageMode: artifact.coverage?.partial ? "partial" : "recognize",
+          docKind: artifactDocKind(artifact),
           resumeArtifactId: artifact.id,
         });
         if (currentIdRef.current === targetConvId) {
@@ -3443,6 +3464,71 @@ export default function ConversationWorkspace({
   const isNonTutoringLatest =
     latestTurn?.kind === "query" || (latestFocus !== undefined && CATALOG_FOCUS_ACTIONS.has(latestFocus.action));
   const tutoringActive = Boolean(activeProblem && !isNonTutoringLatest);
+  const handleImportCatalogPaper = useCallback(
+    async (intent: PendingCatalogPaperIntent) => {
+      if (importingCatalog) return;
+      setImportingCatalog(true);
+      setConfirmCatalogPaper(null);
+      setErrorNotice(null);
+      setNotice(
+        intent.paperTitle
+          ? `正在导入馆藏试卷《${intent.paperTitle}》并准备拆解核心考点…`
+          : "正在导入馆藏试卷并准备拆解核心考点…",
+      );
+      try {
+        const created = await createConversation({
+          clientConversationId: intent.clientConversationId,
+        });
+        const targetConvId = created.id;
+        writeStoredId(activeStorageKey, targetConvId);
+        setCurrentId(targetConvId);
+        currentIdRef.current = targetConvId;
+        const imported = await importCatalogPaperToConversation(targetConvId, intent.paperId);
+        await Promise.all([
+          loadDetail(targetConvId, { preserveOnError: true }),
+          refreshList(),
+        ]);
+        const totalPages = imported.item.material.page_count;
+        const scannedCount = imported.item.readability?.scanned_pages?.length ?? 0;
+        if (totalPages > 40 || scannedCount > 20) {
+          setNotice(
+            `已导入馆藏试卷（共 ${totalPages} 页${scannedCount > 0 ? `，含 ${scannedCount} 页扫描页` : ""}）。请在上方资料卡确认起止页码后再点击「拆解主要考点」。`,
+          );
+          return;
+        }
+        await handleGenerateMaterial(
+          imported.item.material.id,
+          ["notes"],
+          1,
+          totalPages,
+          intent.paperCourse || undefined,
+          targetConvId,
+          "recognize",
+          undefined,
+          "exam_paper",
+          intent.clientConversationId,
+        );
+      } catch (error) {
+        setErrorNotice(toMessage(error));
+      } finally {
+        setImportingCatalog(false);
+      }
+    },
+    [activeStorageKey, handleGenerateMaterial, importingCatalog, loadDetail, refreshList, setNotice],
+  );
+
+  useEffect(() => {
+    if (!active || !pendingCatalogPaper) return;
+    if (pendingCatalogPaper.seq <= lastConsumedCatalogSeqRef.current) return;
+    lastConsumedCatalogSeqRef.current = pendingCatalogPaper.seq;
+    onPendingCatalogPaperConsumed?.();
+    if (pendingCatalogPaper.autoStart) {
+      void handleImportCatalogPaper(pendingCatalogPaper);
+    } else {
+      setConfirmCatalogPaper(pendingCatalogPaper);
+    }
+  }, [active, handleImportCatalogPaper, onPendingCatalogPaperConsumed, pendingCatalogPaper]);
+
   const conversationMaterials =
     detailState.phase === "ready" ? (detailState.detail.materials ?? []) : [];
   const materialArtifactsById = useMemo(() => {
@@ -3747,8 +3833,8 @@ export default function ConversationWorkspace({
                         void handleCheckMaterialReadability(materialId, start, end)
                       }
                       quotaBlocked={quotaBlocksRequests(usage)}
-                      onGenerate={(id, outputs, start, end, hint, mode, resumeArtifactId) =>
-                        void handleGenerateMaterial(id, outputs, start, end, hint, undefined, mode, resumeArtifactId)
+                      onGenerate={(id, outputs, start, end, hint, mode, resumeArtifactId, docKind) =>
+                        void handleGenerateMaterial(id, outputs, start, end, hint, undefined, mode, resumeArtifactId, docKind)
                       }
                       onOpenArtifact={(artifactId, name, pageCount, initialTab) =>
                         void handleOpenArtifact(artifactId, name, pageCount, initialTab ? { view: initialTab } : undefined)
@@ -3758,16 +3844,118 @@ export default function ConversationWorkspace({
                   )}
 
 
+                  {confirmCatalogPaper && (
+                    <div
+                      role="region"
+                      aria-label="确认拆解馆藏试卷"
+                      className="mb-4 rounded-2xl border border-amber-200 bg-amber-50/90 p-3.5 text-sm text-amber-950 shadow-sm"
+                    >
+                      <p className="font-semibold">
+                        准备按历年真题模式拆解馆藏试卷
+                        {confirmCatalogPaper.paperTitle ? `《${confirmCatalogPaper.paperTitle}》` : ""}
+                      </p>
+                      <p className="mt-1 text-xs text-amber-900/90">
+                        将提取整卷核心考点与拿分建议，并可一键出同考点类似变式题（消耗站内每日免费额度，确认后才开始）。
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          className="primary-button min-h-9 text-xs"
+                          disabled={importingCatalog}
+                          onClick={() => void handleImportCatalogPaper(confirmCatalogPaper)}
+                        >
+                          {importingCatalog ? "正在导入…" : "确认开始拆考点"}
+                        </button>
+                        <button
+                          type="button"
+                          className="quiet-button min-h-9 text-xs"
+                          onClick={() => setConfirmCatalogPaper(null)}
+                        >
+                          暂不需要
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {showWelcomeStarters && (
-                    <div className="flex h-full min-h-40 items-center justify-center px-4 text-center">
-                      <div className="empty-study">
-                        <p className="eyebrow">AI 复习</p>
+                    <div className="flex h-full min-h-40 items-center justify-center px-3 py-4 text-center">
+                      <div className="empty-study empty-study--wide">
+                        <p className="eyebrow">AI 期末速通工作台</p>
                         <h3>今天准备复习哪一门科目？</h3>
                         <p>
                           {currentId !== null
-                            ? "这是新会话。直接输入课程或粘贴题目，也可以上传试卷、课件 PDF 让 AI 帮你讲题、出练习。"
-                            : "直接输入课程或粘贴题目，也可以上传试卷、课件 PDF 让 AI 帮你讲题、出练习。"}
+                            ? "这是新会话。传一份老师发的历年卷自动拆考点出类似题，或随手拍一道不会的题 10 秒开讲。"
+                            : "传一份老师发的历年卷自动拆考点出类似题，或随手拍一道不会的题 10 秒开讲。"}
                         </p>
+
+                        <div className="welcome-action-grid" aria-label="快速开始方式">
+                          <button
+                            ref={starterPdfBtnRef}
+                            type="button"
+                            className="welcome-action-card welcome-action-card--primary starter-prompt-btn--upload"
+                            disabled={uploadingPdf || creating || importingCatalog}
+                            onClick={() => starterPdfInputRef.current?.click()}
+                          >
+                            <span className="welcome-action-badge">最推荐 · 期末速通</span>
+                            <strong>上传老师发的历年卷 / 复习题 PDF</strong>
+                            <span>自动拆核心考点 + 出同考点类似变式题（也支持课件/PPT 转 PDF）</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="welcome-action-card"
+                            disabled={!canSubmit}
+                            onClick={() => starterPhotoInputRef.current?.click()}
+                          >
+                            <span className="welcome-action-badge">10 秒见效</span>
+                            <strong>拍一道不会做的题</strong>
+                            <span>拍照或上传题目截图，分步讲透思路并配类似题巩固</span>
+                          </button>
+
+                          {onOpenPapers && (
+                            <button
+                              type="button"
+                              className="welcome-action-card"
+                              onClick={onOpenPapers}
+                            >
+                              <span className="welcome-action-badge">零上传门槛</span>
+                              <strong>直接拆河海 162 份馆藏历年卷</strong>
+                              <span>去试卷库点「AI 拆考点」，无需下载再上传，一键生成速通工作台</span>
+                            </button>
+                          )}
+                        </div>
+
+                        <input
+                          ref={starterPdfInputRef}
+                          type="file"
+                          accept=".pdf,application/pdf"
+                          aria-label="上传课件或讲义 PDF"
+                          hidden
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            event.target.value = "";
+                            if (file) {
+                              void handleUploadPdf(file);
+                            }
+                          }}
+                        />
+                        <input
+                          ref={starterPhotoInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          capture="environment"
+                          aria-label="拍照或选择题目图片"
+                          hidden
+                          onChange={(event) => {
+                            const picked = Array.from(event.target.files ?? []);
+                            event.target.value = "";
+                            if (picked.length > 0) {
+                              addFiles(picked, "statement");
+                              setNotice("题目图片已就绪，直接点击发送即可开始讲解（也可补充你的疑问）。");
+                            }
+                          }}
+                        />
+
                         <div className="starter-prompts" aria-label="快捷开场示例">
                           {STARTER_PROMPTS.map((item) => (
                             <button
@@ -3780,29 +3968,6 @@ export default function ConversationWorkspace({
                               {item.label}
                             </button>
                           ))}
-                          <button
-                            ref={starterPdfBtnRef}
-                            type="button"
-                            className="starter-prompt-btn starter-prompt-btn--upload"
-                            disabled={uploadingPdf || creating}
-                            onClick={() => starterPdfInputRef.current?.click()}
-                          >
-                            上传老师 PPT（转 PDF）生成笔记与测试题
-                          </button>
-                          <input
-                            ref={starterPdfInputRef}
-                            type="file"
-                            accept=".pdf,application/pdf"
-                            aria-label="上传课件或讲义 PDF"
-                            hidden
-                            onChange={(event) => {
-                              const file = event.target.files?.[0];
-                              event.target.value = "";
-                              if (file) {
-                                void handleUploadPdf(file);
-                              }
-                            }}
-                          />
                         </div>
                       </div>
                     </div>

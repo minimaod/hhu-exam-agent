@@ -186,7 +186,7 @@ describe("F017 Fix-005 前端定向回归", () => {
         onDetach={vi.fn()}
       />,
     );
-    const btn = screen.getAllByRole("button", { name: "生成章节测试" })[1];
+    const btn = screen.getAllByRole("button", { name: /生成章节测试|出类似变式题/ })[1];
     fireEvent.click(btn);
     expect(onGenerate).toHaveBeenCalledWith("mat-scan-2", ["quiz"], 1, 4, undefined, "recognize");
   });

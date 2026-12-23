@@ -11,6 +11,46 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, computed_field
 GuideCategory = Literal["concept", "formula", "method", "pitfall"]
 GuideStatus = Literal["generating", "ready", "failed"]
 ArtifactInputMode = Literal["full", "recognize", "partial"]
+MaterialDocKind = Literal["lecture", "exam_paper"]
+
+_EXAM_FILENAME_RE = re.compile(
+    r"试卷|考卷|真题|考试题|模拟卷|模拟题|统考|期中.{0,4}卷|期末.{0,4}卷|[（(]?[ABab]卷[）)]?",
+    re.IGNORECASE,
+)
+_EXAM_TEXT_SIGNALS = (
+    re.compile(r"[一二三四五六七八九十]\s*[、.．]\s*(?:选择|单选|多选|填空|判断|计算|解答|简答|综合|证明|阅读|听力|翻译|写作)"),
+    re.compile(r"(?:本试卷共|考试时间|满分\s*\d+|总分|评卷人|得分|学号|姓名)"),
+    re.compile(r"(?:每[小]?题\s*\d+\s*分|共\s*\d+\s*分|本题\s*\d+\s*分)"),
+    re.compile(r"(?:期末考试|期中考试|统考试|考试试卷|试题[（(]?[ABab]卷?[）)]?)"),
+)
+
+
+def base_rule_version_for_doc_kind(
+    doc_kind: MaterialDocKind = "lecture",
+    base: str = "exampass-v5",
+) -> str:
+    return f"{base}:exam" if doc_kind == "exam_paper" else base
+
+
+def doc_kind_from_rule_version(rule_version: str | None) -> MaterialDocKind:
+    raw = str(rule_version or "").strip()
+    if ":exam:" in raw or raw.endswith(":exam"):
+        return "exam_paper"
+    return "lecture"
+
+
+def detect_material_doc_kind(
+    display_name: str,
+    pages_text_sample: list[str] | None = None,
+) -> MaterialDocKind:
+    if _EXAM_FILENAME_RE.search(display_name or ""):
+        return "exam_paper"
+    if pages_text_sample:
+        sample = "\n".join((t or "")[:1800] for t in pages_text_sample[:2])
+        hits = sum(1 for pat in _EXAM_TEXT_SIGNALS if pat.search(sample))
+        if hits >= 2:
+            return "exam_paper"
+    return "lecture"
 
 
 class MaterialSummary(BaseModel):
@@ -27,7 +67,7 @@ class MaterialSummary(BaseModel):
     @computed_field
     @property
     def is_exam(self) -> bool:
-        return bool(re.search(r"试卷|考卷|真题|考试题|期中.{0,4}卷|期末.{0,4}卷", self.display_name))
+        return bool(_EXAM_FILENAME_RE.search(self.display_name))
 
 
 class MaterialListResponse(BaseModel):
@@ -290,6 +330,7 @@ class ArtifactSummary(BaseModel):
     start_page: int
     end_page: int
     rule_version: str
+    doc_kind: MaterialDocKind = "lecture"
     matches_current_input: bool = True
     course_hint: str = ""
     title: str
@@ -330,6 +371,7 @@ class KnowledgePointIndex(BaseModel):
     note_anchor: str | None = None
     graph_node_id: str | None = None
     question_ids: list[str] = Field(default_factory=list)
+    question_refs: list[str] = Field(default_factory=list)
     pages: list[int] = Field(default_factory=list)
     deps: list[str] = Field(default_factory=list)
     dependents: list[str] = Field(default_factory=list)
@@ -352,6 +394,7 @@ class ArtifactDetailView(BaseModel):
     start_page: int
     end_page: int
     rule_version: str
+    doc_kind: MaterialDocKind = "lecture"
     matches_current_input: bool = True
     course_hint: str = ""
     title: str
@@ -396,6 +439,7 @@ class CreateArtifactRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     coverage_mode: ArtifactInputMode = "recognize"
+    doc_kind: MaterialDocKind | None = None
     resume_artifact_id: str | None = Field(default=None, max_length=80)
 
     start_page: int = Field(ge=1)
@@ -466,6 +510,8 @@ class ConversationMaterialUploadResponse(BaseModel):
     turn_request_id: str | None = None
     reused_material: bool = False
     already_attached: bool = False
+    doc_kind: MaterialDocKind = "lecture"
+    paper_id: str | None = None
 
 
 class MaterialLibraryItem(BaseModel):
@@ -546,6 +592,7 @@ class MaterialProgressItem(BaseModel):
     material_name: str
     artifact_id: str | None = None
     kind: Literal["generate", "ocr"]
+    doc_kind: MaterialDocKind = "lecture"
     start_page: int
     end_page: int
     outputs: list[OutputKind] = Field(default_factory=list)

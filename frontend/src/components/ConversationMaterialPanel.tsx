@@ -1,6 +1,7 @@
 import { useState } from "react";
 import AssistantMarkdown from "./AssistantMarkdown.tsx";
 import {
+  artifactDocKind,
   compatibleArtifactRange,
   getMaterialPage,
   looksLikeExam,
@@ -8,6 +9,7 @@ import {
   type ArtifactInputMode,
   type ArtifactSummary,
   type ConversationMaterialItem,
+  type MaterialDocKind,
   type MaterialPageStatus,
   type OutputKind,
   type OutputStatus,
@@ -16,9 +18,15 @@ import { formatFileSize } from "../lib/display.ts";
 
 const MAX_RANGE_PAGES = 40;
 
-const OUTPUT_OPTIONS: ReadonlyArray<{ id: OutputKind; label: string }> = [
+const LECTURE_OUTPUT_OPTIONS: ReadonlyArray<{ id: OutputKind; label: string }> = [
   { id: "notes", label: "章节笔记" },
   { id: "quiz", label: "章节测试" },
+  { id: "graph", label: "知识图谱" },
+];
+
+const EXAM_OUTPUT_OPTIONS: ReadonlyArray<{ id: OutputKind; label: string }> = [
+  { id: "notes", label: "考点速通" },
+  { id: "quiz", label: "类似变式题" },
   { id: "graph", label: "知识图谱" },
 ];
 
@@ -45,6 +53,7 @@ type ConversationMaterialPanelProps = {
     courseHint?: string,
     coverageMode?: ArtifactInputMode,
     resumeArtifactId?: string,
+    docKind?: MaterialDocKind,
   ) => void;
   onOpenArtifact: (
     artifactId: string,
@@ -119,6 +128,7 @@ export default function ConversationMaterialPanel({
   onDetach,
 }: ConversationMaterialPanelProps) {
   const [ranges, setRanges] = useState<Record<string, { start: number; end: number }>>({});
+  const [docKindOverrides, setDocKindOverrides] = useState<Record<string, MaterialDocKind>>({});
 
   if (items.length === 0) {
     return null;
@@ -143,6 +153,9 @@ export default function ConversationMaterialPanel({
           const mat = entry.material;
           const ov = entry.readability;
           const isExam = mat.is_exam ?? looksLikeExam(mat.display_name);
+          const defaultDocKind: MaterialDocKind = isExam ? "exam_paper" : "lecture";
+          const activeDocKind: MaterialDocKind = docKindOverrides[mat.id] ?? defaultDocKind;
+          const outputOptions = activeDocKind === "exam_paper" ? EXAM_OUTPUT_OPTIONS : LECTURE_OUTPUT_OPTIONS;
           const range = ranges[mat.id] ?? {
             start: 1,
             end: Math.min(mat.page_count, MAX_RANGE_PAGES),
@@ -262,9 +275,23 @@ export default function ConversationMaterialPanel({
                   />
                 </label>
 
-                {OUTPUT_OPTIONS.map((opt) => {
+                <button
+                  type="button"
+                  className="quiet-button min-h-9 text-xs"
+                  title="切换按历年试卷速通模式或按讲义/PPT模式拆解"
+                  onClick={() =>
+                    setDocKindOverrides((prev) => ({
+                      ...prev,
+                      [mat.id]: activeDocKind === "exam_paper" ? "lecture" : "exam_paper",
+                    }))
+                  }
+                >
+                  {activeDocKind === "exam_paper" ? "真题速通模式 · 切讲义" : "讲义模式 · 切真题"}
+                </button>
+
+                {outputOptions.map((opt) => {
                   const isGenerating = generatingKey === `${mat.id}:${opt.id}`;
-                  const rangeArtifacts = compatibleArtifactRange(entry.artifacts, range.start, range.end);
+                  const rangeArtifacts = compatibleArtifactRange(entry.artifacts, range.start, range.end, activeDocKind);
                   const statusOf = (art: ArtifactSummary): OutputStatus => {
                     if (opt.id === "notes") return art.notes_status ?? (art.status === "ready" ? "ready" : "none");
                     if (opt.id === "quiz") return art.quiz_status ?? (art.status === "ready" ? "ready" : "none");
@@ -304,6 +331,7 @@ export default function ConversationMaterialPanel({
                                 partialQuizArtifact.course_hint,
                                 partialQuizArtifact.coverage?.partial ? "partial" : "recognize",
                                 partialQuizArtifact.id,
+                                activeDocKind,
                               )
                             }
                           >
@@ -339,7 +367,7 @@ export default function ConversationMaterialPanel({
                         }
                       >
                         {opt.id === "quiz" && readyArtifact.question_count > 0
-                          ? `打开章节测试（${readyArtifact.question_count} 题）`
+                          ? `打开${opt.label}（${readyArtifact.question_count} 题）`
                           : `打开${opt.label}`}
                       </button>
                     );
@@ -350,11 +378,15 @@ export default function ConversationMaterialPanel({
                       type="button"
                       className="quiet-button min-h-9 min-w-[7rem] text-xs"
                       disabled={!rangeValid || busyThisMaterial || quotaBlocked}
-                      onClick={() =>
-                        onGenerate(mat.id, [opt.id], range.start, range.end, undefined, "recognize")
-                      }
+                      onClick={() => {
+                        if (docKindOverrides[mat.id] !== undefined) {
+                          onGenerate(mat.id, [opt.id], range.start, range.end, undefined, "recognize", undefined, activeDocKind);
+                        } else {
+                          onGenerate(mat.id, [opt.id], range.start, range.end, undefined, "recognize");
+                        }
+                      }}
                     >
-                      {isGenerating ? "处理中…" : `生成${opt.label}`}
+                      {isGenerating ? "处理中…" : (activeDocKind === "exam_paper" ? (opt.id === "notes" ? "拆解主要考点" : opt.id === "quiz" ? "出类似变式题" : "生成知识图谱") : `生成${opt.label}`)}
                     </button>
                   );
                 })}
@@ -375,15 +407,18 @@ export default function ConversationMaterialPanel({
                       const notesSt = art.notes_status ?? (art.status === "ready" ? "ready" : "none");
                       const quizSt = art.quiz_status ?? (art.status === "ready" ? "ready" : "none");
                       const graphSt = art.graph_status ?? (art.status === "ready" ? "ready" : "none");
+                      const artIsExam = artifactDocKind(art) === "exam_paper";
                       const parts: ReadonlyArray<{ id: OutputKind; label: string; st: OutputStatus; partial?: boolean }> = [
-                        { id: "notes", label: "章节笔记", st: notesSt },
+                        { id: "notes", label: artIsExam ? "考点速通" : "章节笔记", st: notesSt },
                         {
                           id: "quiz",
-                          label: art.question_count > 0 ? `章节测试（${art.question_count} 题）` : "章节测试",
+                          label: art.question_count > 0
+                            ? `${artIsExam ? "类似变式题" : "章节测试"}（${art.question_count} 题）`
+                            : (artIsExam ? "类似变式题" : "章节测试"),
                           st: quizSt,
                           partial: art.quiz_partial_ready,
                         },
-                        { id: "graph", label: "知识图谱", st: graphSt },
+                        { id: "graph", label: artIsExam ? "拿分路径" : "知识图谱", st: graphSt },
                       ];
                       const visibleParts = parts.filter((p) => p.st !== "none");
                       if (visibleParts.length === 0) return null;

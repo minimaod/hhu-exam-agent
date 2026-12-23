@@ -223,6 +223,8 @@ export type SkeletonPreviewChapter = {
   points: string[];
 };
 
+export type MaterialDocKind = "lecture" | "exam_paper";
+
 export type ArtifactSummary = {
   coverage?: ArtifactCoverage | null;
   id: string;
@@ -231,6 +233,7 @@ export type ArtifactSummary = {
   start_page: number;
   end_page: number;
   rule_version: string;
+  doc_kind?: MaterialDocKind;
   matches_current_input?: boolean;
   course_hint: string;
   title: string;
@@ -257,9 +260,25 @@ export type ArtifactSummary = {
   updated_at: string;
 };
 
-export function compatibleArtifactRange(artifacts: ArtifactSummary[], start: number, end: number): ArtifactSummary[] {
+export function artifactDocKind(artifact: Pick<ArtifactSummary, "doc_kind" | "rule_version">): MaterialDocKind {
+  if (artifact.doc_kind === "exam_paper" || artifact.doc_kind === "lecture") {
+    return artifact.doc_kind;
+  }
+  const rv = artifact.rule_version ?? "";
+  return rv.includes(":exam:") || rv.endsWith(":exam") ? "exam_paper" : "lecture";
+}
+
+export function compatibleArtifactRange(
+  artifacts: ArtifactSummary[],
+  start: number,
+  end: number,
+  docKind?: MaterialDocKind,
+): ArtifactSummary[] {
   const matching = artifacts.filter((artifact) =>
-    artifact.start_page === start && artifact.end_page === end && artifact.matches_current_input !== false,
+    artifact.start_page === start &&
+    artifact.end_page === end &&
+    artifact.matches_current_input !== false &&
+    (docKind ? artifactDocKind(artifact) === docKind : true),
   );
   const courses = new Set(matching.flatMap((artifact) => artifact.course_hint ? [artifact.course_hint] : []));
   return courses.size > 1 ? matching.filter((artifact) => !artifact.course_hint) : matching;
@@ -282,6 +301,7 @@ export type ArtifactDetailView = {
   start_page: number;
   end_page: number;
   rule_version: string;
+  doc_kind?: MaterialDocKind;
   matches_current_input?: boolean;
   course_hint: string;
   title: string;
@@ -808,6 +828,21 @@ export async function uploadConversationMaterial(
   return expectJson<ConversationMaterialUploadResponse>(res, "上传学习资料失败。");
 }
 
+export async function importCatalogPaperToConversation(
+  conversationId: string,
+  paperId: string,
+): Promise<ConversationMaterialUploadResponse> {
+  const res = await apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/materials/from-catalog`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paper_id: paperId }),
+    },
+  );
+  return expectJson<ConversationMaterialUploadResponse>(res, "导入馆藏试卷失败。");
+}
+
 export async function attachConversationMaterial(
   conversationId: string,
   materialId: string,
@@ -839,7 +874,9 @@ export async function generateConversationMaterialArtifact(
     endPage?: number;
     courseHint?: string;
     coverageMode?: ArtifactInputMode;
+    docKind?: MaterialDocKind;
     resumeArtifactId?: string;
+    clientRequestId?: string;
   },
 ): Promise<ConversationMaterialGenerateResponse> {
   const res = await apiFetch(
@@ -850,7 +887,9 @@ export async function generateConversationMaterialArtifact(
       body: JSON.stringify({
         outputs: options.outputs,
         ...(options.coverageMode ? { coverage_mode: options.coverageMode } : {}),
+        ...(options.docKind ? { doc_kind: options.docKind } : {}),
         ...(options.resumeArtifactId ? { resume_artifact_id: options.resumeArtifactId } : {}),
+        ...(options.clientRequestId ? { client_request_id: options.clientRequestId } : {}),
         ...(options.startPage ? { start_page: options.startPage } : {}),
         ...(options.endPage ? { end_page: options.endPage } : {}),
         ...(options.courseHint?.trim() ? { course_hint: options.courseHint.trim() } : {}),
@@ -882,6 +921,7 @@ export type MaterialProgressItem = {
   material_name: string;
   artifact_id?: string | null;
   kind: "generate" | "ocr";
+  doc_kind?: MaterialDocKind;
   start_page: number;
   end_page: number;
   outputs: OutputKind[];

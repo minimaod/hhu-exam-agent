@@ -11,6 +11,7 @@ export const AUTH_ENTRY_SOURCES = [
   "papers_empty",
   "papers_empty_material",
   "paper_download",
+  "paper_analyze",
   "guest_prompt",
   "nav_auth",
 ] as const;
@@ -20,12 +21,43 @@ export type AuthRouteMode = "login" | "register" | "reset-password";
 
 const AUTH_SOURCE_SET: ReadonlySet<string> = new Set(AUTH_ENTRY_SOURCES);
 const PENDING_AI_INTENT_KEY = "hhu-exam-review.pending-ai-intent";
+const PENDING_CATALOG_PAPER_KEY = "hhu-exam-review.pending-catalog-paper";
 const MAX_PENDING_PROMPT_LENGTH = 500;
+const PENDING_CATALOG_TTL_MS = 30 * 60 * 1000;
+const PAPER_ID_RE = /^[A-Za-z0-9._-]{1,120}$/;
 
 export type PendingAiIntent = {
   text: string;
   source: AuthEntrySource | null;
 };
+
+export type PendingCatalogPaperIntent = {
+  paperId: string;
+  paperTitle: string;
+  paperCourse: string;
+  clientConversationId: string;
+  createdAt: number;
+  /** 仅站内真实点击为 true（自动挂接并拆考点）；外部裸链接为 false（仅预选待确认）。 */
+  autoStart: boolean;
+};
+
+export function sanitizePaperId(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return PAPER_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+export function readPaperIdFromLocation(
+  search: string = typeof window !== "undefined" ? window.location.search : "",
+): string | null {
+  if (!search) return null;
+  try {
+    const params = new URLSearchParams(search);
+    return sanitizePaperId(params.get("paper_id"));
+  } catch {
+    return null;
+  }
+}
 
 /** 仅接受白名单内的固定来源值，其余一律丢弃。 */
 export function sanitizeAuthSource(
@@ -55,13 +87,19 @@ export function readAuthSourceFromLocation(
   }
 }
 
-/** 构造严格受控的同源认证路径（仅固定路径 + 白名单 from 参数）。 */
+/** 构造严格受控的同源认证路径（仅固定路径 + 白名单 from 参数 + 可选合法 paper_id）。 */
 export function buildAuthPath(
   mode: AuthRouteMode,
   source?: AuthEntrySource | null,
+  paperId?: string | null,
 ): string {
   const safeSource = sanitizeAuthSource(source ?? null);
-  return safeSource ? `/${mode}?from=${safeSource}` : `/${mode}`;
+  const safePaperId = sanitizePaperId(paperId ?? null);
+  const params = new URLSearchParams();
+  if (safeSource) params.set("from", safeSource);
+  if (safePaperId) params.set("paper_id", safePaperId);
+  const qs = params.toString();
+  return qs ? `/${mode}?${qs}` : `/${mode}`;
 }
 
 /**
@@ -150,6 +188,87 @@ export function readPendingAiIntent(): PendingAiIntent | null {
 export function clearPendingAiIntent(): void {
   try {
     window.sessionStorage.removeItem(PENDING_AI_INTENT_KEY);
+  } catch {
+    // 忽略存储不可用错误。
+  }
+}
+
+export function makeClientConversationId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const hex = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0");
+  return `${hex()}${hex()}-${hex()}-4${hex().slice(1)}-8${hex().slice(1)}-${hex()}${hex()}${hex()}`;
+}
+
+/** 站内点击馆藏试卷「AI 拆考点」时写入短时一次性接力意图。 */
+export function savePendingCatalogPaperIntent(input: {
+  paperId: string;
+  paperTitle?: string;
+  paperCourse?: string;
+  autoStart?: boolean;
+}): PendingCatalogPaperIntent | null {
+  const safePaperId = sanitizePaperId(input.paperId);
+  if (!safePaperId) {
+    clearPendingCatalogPaperIntent();
+    return null;
+  }
+  const payload: PendingCatalogPaperIntent = {
+    paperId: safePaperId,
+    paperTitle: (input.paperTitle ?? "").trim().slice(0, 160),
+    paperCourse: (input.paperCourse ?? "").trim().slice(0, 80),
+    clientConversationId: makeClientConversationId(),
+    createdAt: Date.now(),
+    autoStart: Boolean(input.autoStart),
+  };
+  try {
+    window.sessionStorage.setItem(PENDING_CATALOG_PAPER_KEY, JSON.stringify(payload));
+  } catch {
+    // 隐私模式禁用 sessionStorage 时静默忽略。
+  }
+  return payload;
+}
+
+/** 读取未过期的站内馆藏拆解意图（不清除）。 */
+export function readPendingCatalogPaperIntent(): PendingCatalogPaperIntent | null {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_CATALOG_PAPER_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const rec = parsed as Record<string, unknown>;
+    const safePaperId = sanitizePaperId(typeof rec.paperId === "string" ? rec.paperId : null);
+    const createdAt = typeof rec.createdAt === "number" ? rec.createdAt : 0;
+    if (!safePaperId || Date.now() - createdAt > PENDING_CATALOG_TTL_MS) {
+      clearPendingCatalogPaperIntent();
+      return null;
+    }
+    return {
+      paperId: safePaperId,
+      paperTitle: typeof rec.paperTitle === "string" ? rec.paperTitle.slice(0, 160) : "",
+      paperCourse: typeof rec.paperCourse === "string" ? rec.paperCourse.slice(0, 80) : "",
+      clientConversationId:
+        typeof rec.clientConversationId === "string" && rec.clientConversationId
+          ? rec.clientConversationId
+          : makeClientConversationId(),
+      createdAt,
+      autoStart: Boolean(rec.autoStart),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 消费并立即删除馆藏拆解意图，防止刷新或重复打开触发二次扣额。 */
+export function consumePendingCatalogPaperIntent(): PendingCatalogPaperIntent | null {
+  const intent = readPendingCatalogPaperIntent();
+  clearPendingCatalogPaperIntent();
+  return intent;
+}
+
+export function clearPendingCatalogPaperIntent(): void {
+  try {
+    window.sessionStorage.removeItem(PENDING_CATALOG_PAPER_KEY);
   } catch {
     // 忽略存储不可用错误。
   }

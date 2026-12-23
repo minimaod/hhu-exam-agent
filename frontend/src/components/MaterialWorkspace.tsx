@@ -632,7 +632,8 @@ export default function MaterialWorkspace({ onStartStudy }: MaterialWorkspacePro
                     {checkingReadability ? "检查中…" : "检查文字识别"}
                   </button>
                   {(() => {
-                    const matchedArtifacts = compatibleArtifactRange(artifacts, startPage, endPage);
+                    const defaultKind = selectedMaterial.is_exam ? "exam_paper" : "lecture";
+                    const matchedArtifacts = compatibleArtifactRange(artifacts, startPage, endPage, defaultKind);
                     const runningMatch = matchedArtifacts.find((art) => art.status === "generating");
                     const isReady = (art: ArtifactSummary, output: ArtifactTab) =>
                       (art[`${output}_status`] ?? (art.status === "ready" ? "ready" : "none")) === "ready";

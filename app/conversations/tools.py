@@ -362,6 +362,7 @@ class GenerateMaterialArtifactArgs(_Strict):
     start_page: int | None = Field(default=None, ge=1)
     end_page: int | None = Field(default=None, ge=1)
     course_hint: str | None = Field(default=None, max_length=80)
+    doc_kind: Literal["lecture", "exam_paper"] | None = None
 
     @model_validator(mode="after")
     def _check_pages(self) -> "GenerateMaterialArtifactArgs":
@@ -1011,8 +1012,9 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         name="generate_material_artifact",
         action="generate_material_artifact",
         description=(
-            "基于当前会话关联的个人 PDF 资料，按学生实际选择生成章节笔记(notes)、章节测试(quiz)或知识图谱(graph)。"
-            "只填写明确要求的 outputs；解答上传原题使用 solve_uploaded_exam。"
+            "基于当前会话关联的个人 PDF 资料，按学生实际选择生成章节笔记/考点速通(notes)、章节测试/类似变式题(quiz)或知识图谱(graph)。"
+            "若资料是历年试卷/模拟卷，且学生要求拆解主要考点、速通试卷或出一张类似的卷子/类似变式题，应设置 doc_kind='exam_paper' 并选择对应 outputs。"
+            "只填写明确要求的 outputs；解答上传试卷原题本身使用 solve_uploaded_exam。"
             "当会话中有多份资料且学生未指明具体文件时，应先用 ask_user 请学生选择。"
         ),
         args_model=GenerateMaterialArtifactArgs,
@@ -1027,7 +1029,12 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                     "items": {"type": "string", "enum": ["notes", "quiz", "graph"]},
                     "minItems": 1,
                     "maxItems": 3,
-                    "description": "要生成的成果类型：notes=章节笔记，quiz=章节测试，graph=知识图谱。",
+                    "description": "要生成的成果类型：notes=章节笔记/考点速通，quiz=章节测试/类似变式题，graph=知识图谱/拿分路径。",
+                },
+                "doc_kind": {
+                    "type": ["string", "null"],
+                    "enum": ["lecture", "exam_paper", None],
+                    "description": "资料模式：历年试卷/真题速通填 'exam_paper'，讲义/PPT 填 'lecture'，不确定可省略由服务端自动判别",
                 },
                 "start_page": {
                     "type": ["integer", "null"],

@@ -673,34 +673,39 @@ export default function ConversationTurn({
                         >
                           预览原件（{String(det.page_count ?? "")} 页）
                         </a>
-                        {onGenerateMaterialOutput && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => onGenerateMaterialOutput(String(det.material_id), "notes")}
-                              className="quiet-button text-xs"
-                            >
-                              生成章节笔记
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => onGenerateMaterialOutput(String(det.material_id), "quiz")}
-                              className="quiet-button text-xs"
-                            >
-                              生成章节测试
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => onGenerateMaterialOutput(String(det.material_id), "graph")}
-                              className="quiet-button text-xs"
-                            >
-                              生成知识图谱
-                            </button>
-                          </>
-                        )}
+                        {onGenerateMaterialOutput && (() => {
+                          const matIsExam = /试卷|考卷|真题|考试题|模拟卷|模拟题|统考|期中.{0,4}卷|期末.{0,4}卷|[（(]?[ABab]卷[）)]?/i.test(
+                            String(det.material_title ?? det.display_name ?? ""),
+                          );
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => onGenerateMaterialOutput(String(det.material_id), "notes")}
+                                className="quiet-button min-h-9 text-xs"
+                              >
+                                {matIsExam ? "拆解主要考点" : "生成章节笔记"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => onGenerateMaterialOutput(String(det.material_id), "quiz")}
+                                className="quiet-button min-h-9 text-xs"
+                              >
+                                {matIsExam ? "出类似变式题" : "生成章节测试"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => onGenerateMaterialOutput(String(det.material_id), "graph")}
+                                className="quiet-button min-h-9 text-xs"
+                              >
+                                {matIsExam ? "看拿分路径" : "生成知识图谱"}
+                              </button>
+                            </>
+                          );
+                        })()}
                       </div>
                     )}
 

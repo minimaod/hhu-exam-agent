@@ -62,7 +62,10 @@ from app.materials.models import (
     DeleteImpactView,
     GraphNoteView,
     MaterialDetailResponse,
+    MaterialDocKind,
     MaterialLibraryItem,
+    base_rule_version_for_doc_kind,
+    detect_material_doc_kind,
     extract_skeleton_preview,
     MaterialListResponse,
     MaterialPageView,
@@ -111,6 +114,38 @@ from app.quota.transport import bind_actor
 
 
 _MAX_AUTO_OCR_PAGES_PER_TASK = 20
+_CATALOG_IMPORT_LOCKS_GUARD = threading.Lock()
+_CATALOG_IMPORT_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def _get_catalog_import_lock(owner_id: str, file_sha256: str) -> asyncio.Lock:
+    key = (owner_id, file_sha256)
+    with _CATALOG_IMPORT_LOCKS_GUARD:
+        lock = _CATALOG_IMPORT_LOCKS.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _CATALOG_IMPORT_LOCKS[key] = lock
+        return lock
+
+
+def _read_file_limited(path: Path, max_bytes: int) -> bytes:
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        mb = max_bytes // (1024 * 1024)
+        raise MaterialTooLargeError(f"单个 PDF 文件不能超过 {mb} MB。")
+    return data
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name
+        for p in sig.parameters.values()
+    )
 
 _STAGE_DISPLAY_NAMES: dict[str, str] = {
     "checking_text": "检查资料文字",
@@ -164,6 +199,7 @@ class MaterialService:
         ocr_failed_pages: list[int] | None = None,
         outputs: list[OutputKind] | None = None,
         skeleton_preview: list[Any] | None = None,
+        doc_kind: MaterialDocKind | None = None,
     ) -> None:
         with cls._progress_lock:
             entry = cls._progress_tasks.get(task_id)
@@ -185,6 +221,7 @@ class MaterialService:
                         **({"ocr_failed_pages": list(ocr_failed_pages)} if ocr_failed_pages is not None else {}),
                         **({"outputs": outputs} if outputs is not None else {}),
                         **({"skeleton_preview": list(skeleton_preview)} if skeleton_preview is not None else {}),
+                        **({"doc_kind": doc_kind} if doc_kind is not None else {}),
                         "updated_at": datetime.now(timezone.utc),
                     }
                 ),
@@ -1206,6 +1243,7 @@ class MaterialService:
         conversation_id: str | None = None,
         progress_callback: Callable[[str, str], None] | None = None,
         coverage_mode: ArtifactInputMode = "recognize",
+        doc_kind: MaterialDocKind | None = None,
         task_id: str | None = None,
         on_quiz_partial_ready: Callable[[ArtifactDetailView], None] | None = None,
         resume_artifact_id: str | None = None,
@@ -1224,6 +1262,15 @@ class MaterialService:
                 or resume_target.end_page != end_page
             ):
                 raise MaterialConflictError("目标成果与当前资料范围不匹配，请刷新后重试。")
+        initial_doc_kind: MaterialDocKind = (
+            doc_kind
+            if doc_kind is not None
+            else (
+                resume_target.doc_kind
+                if resume_target is not None
+                else detect_material_doc_kind(mat.display_name)
+            )
+        )
         task_id = task_id or f"gen:{uuid.uuid4()}"
 
         def _report(stage: str, stage_label: str) -> None:
@@ -1239,6 +1286,7 @@ class MaterialService:
                 material_id=mat.id,
                 material_name=mat.display_name,
                 kind="generate",
+                doc_kind=initial_doc_kind,
                 start_page=start_page,
                 end_page=end_page,
                 outputs=list(target_outputs),
@@ -1264,7 +1312,23 @@ class MaterialService:
             pages = await self._ensure_pages_parsed(
                 mat.id, mat.stored_name, start_page, end_page
             )
-            rule_version, coverage, pages = bind_inputs(EXAMPASS_RULE_VERSION, pages)
+            effective_doc_kind: MaterialDocKind = (
+                doc_kind
+                if doc_kind is not None
+                else (
+                    resume_target.doc_kind
+                    if resume_target is not None
+                    else detect_material_doc_kind(
+                        mat.display_name, [p.extracted_text for p in pages[:2]]
+                    )
+                )
+            )
+            if effective_doc_kind != initial_doc_kind:
+                self._update_progress(task_id, doc_kind=effective_doc_kind)
+            base_rule_version = base_rule_version_for_doc_kind(
+                effective_doc_kind, EXAMPASS_RULE_VERSION
+            )
+            rule_version, coverage, pages = bind_inputs(base_rule_version, pages)
             if coverage.missing_pages and coverage_mode == "recognize":
                 missing = coverage.missing_pages
                 if len(missing) > _MAX_AUTO_OCR_PAGES_PER_TASK:
@@ -1311,7 +1375,15 @@ class MaterialService:
                 refreshed = await self._ensure_pages_parsed(
                     mat.id, mat.stored_name, start_page, end_page
                 )
-                rule_version, coverage, pages = bind_inputs(EXAMPASS_RULE_VERSION, refreshed)
+                if doc_kind is None and resume_target is None and effective_doc_kind == "lecture":
+                    effective_doc_kind = detect_material_doc_kind(
+                        mat.display_name, [p.extracted_text for p in refreshed[:2]]
+                    )
+                    base_rule_version = base_rule_version_for_doc_kind(
+                        effective_doc_kind, EXAMPASS_RULE_VERSION
+                    )
+                    self._update_progress(task_id, doc_kind=effective_doc_kind)
+                rule_version, coverage, pages = bind_inputs(base_rule_version, refreshed)
             readability = build_readability_report(mat.id, start_page, end_page, pages)
             if resume_target is not None and resume_target.rule_version != rule_version:
                 raise MaterialConflictError(
@@ -1439,18 +1511,27 @@ class MaterialService:
                     if skeleton is None:
                         assert generator is not None
                         current_step = "skeleton"
-                        _report("skeleton", "生成知识骨架")
+                        _report(
+                            "skeleton",
+                            "提取核心考点" if effective_doc_kind == "exam_paper" else "生成知识骨架",
+                        )
                         if self._usage_gate is not None:
                             self._usage_gate.ensure_available(
                                 self._repo.owner_id, billing_source=billing_source
                             )
+                        skel_kwargs: dict[str, object] = {}
+                        if _accepts_kwarg(generator.generate_skeleton, "doc_kind"):
+                            skel_kwargs["doc_kind"] = effective_doc_kind
                         skeleton = await generator.generate_skeleton(
                             display_name=mat.display_name,
                             start_page=start_page,
                             end_page=end_page,
                             pages=pages,
                             course_hint=course_hint,
+                            **skel_kwargs,  # type: ignore[arg-type]
                         )
+                        if isinstance(skeleton, dict) and not skeleton.get("doc_kind"):
+                            skeleton = {**skeleton, "doc_kind": effective_doc_kind}
                         graph_tree = skeleton_to_graph_tree(skeleton)
                         title = str(skeleton.get("title") or mat.display_name)
                         next_step = "notes" if need_notes else ("quiz" if need_quiz else "completed")
@@ -1488,7 +1569,10 @@ class MaterialService:
                     if need_notes and not notes_html:
                         assert generator is not None
                         current_step = "notes"
-                        _report("notes", "生成章节笔记")
+                        _report(
+                            "notes",
+                            "生成考点速通" if effective_doc_kind == "exam_paper" else "生成章节笔记",
+                        )
                         if self._usage_gate is not None:
                             self._usage_gate.ensure_available(
                                 self._repo.owner_id, billing_source=billing_source
@@ -1585,6 +1669,8 @@ class MaterialService:
                             notes_kwargs["on_subpart_complete"] = _on_notes_subpart_complete
                         if has_varkw or "on_progress" in notes_sig.parameters:
                             notes_kwargs["on_progress"] = _on_notes_progress
+                        if has_varkw or "doc_kind" in notes_sig.parameters:
+                            notes_kwargs["doc_kind"] = effective_doc_kind
 
                         notes_html = await generator.generate_notes(
                             display_name=mat.display_name,
@@ -1683,9 +1769,13 @@ class MaterialService:
                                 quiz_active_batch = batch_no
                                 current_step = "quiz"
                                 stage_label = (
-                                    f"生成第 {batch_no}/{quiz_total_batches} 批测试题"
+                                    (
+                                        f"生成第 {batch_no}/{quiz_total_batches} 批类似变式题"
+                                        if effective_doc_kind == "exam_paper"
+                                        else f"生成第 {batch_no}/{quiz_total_batches} 批测试题"
+                                    )
                                     if quiz_total_batches > 1
-                                    else "生成章节测试"
+                                    else ("生成类似变式题" if effective_doc_kind == "exam_paper" else "生成章节测试")
                                 )
                                 self._update_progress(
                                     task_id,
@@ -1701,6 +1791,9 @@ class MaterialService:
                                     self._usage_gate.ensure_available(
                                         self._repo.owner_id, billing_source=billing_source
                                     )
+                                batch_quiz_kwargs: dict[str, object] = {}
+                                if _accepts_kwarg(generator.generate_quiz_batch_items, "doc_kind"):
+                                    batch_quiz_kwargs["doc_kind"] = effective_doc_kind
                                 batch_items, supplied_pages = await generator.generate_quiz_batch_items(
                                     display_name=mat.display_name,
                                     start_page=start_page,
@@ -1712,6 +1805,7 @@ class MaterialService:
                                     pages=pages,
                                     course_hint=course_hint,
                                     prior_stems=prior_stems,
+                                    **batch_quiz_kwargs,  # type: ignore[arg-type]
                                 )
                                 current_step = "review"
                                 review_label = (
@@ -1736,6 +1830,8 @@ class MaterialService:
                                 review_kwargs: dict[str, object] = {}
                                 if accepts_skip_warn:
                                     review_kwargs["skip_uncovered_warning"] = True
+                                if _accepts_kwarg(generator.review_and_refine, "doc_kind"):
+                                    review_kwargs["doc_kind"] = effective_doc_kind
                                 batch_warnings, reviewed_batch = await generator.review_and_refine(
                                     display_name=mat.display_name,
                                     start_page=start_page,
@@ -1958,15 +2054,17 @@ class MaterialService:
             raise
         overview = item.readability
         title = summary.display_name.rsplit(".", 1)[0]
-        if summary.is_exam:
-            notice = f"收到《{title}》了。我可以按原题给出解答和步骤。{_SCOPE_QUESTION}"
+        doc_kind = detect_material_doc_kind(summary.display_name)
+        if doc_kind == "exam_paper":
+            notice = (
+                f"收到历年试卷《{title}》（共 {summary.page_count} 页）！我可以帮你一键拆解本卷核心考点、出同考点类似变式题速通，也可以按原题给出解答和步骤。{_SCOPE_QUESTION}"
+            )
             if overview is not None and (overview.scanned_pages or overview.ocr_pages or overview.formula_warning_pages):
-                notice += "\n\n这是扫描件或有公式需要核对。你选好题目后，我会将必要的原页图片交给 DeepSeek 核对。"
+                notice += "（含扫描页，拆考点、出题或核对原题时会自动智能识图。）"
         elif overview is not None and not overview.sufficient:
             notice = (
                 f"已收到《{title}》，共 {summary.page_count} 页。"
-                "这份资料的可用文字不足。你可以预览原件，或在资料卡选择「识别扫描页」，"
-                "识别后再按需生成复习成果。"
+                "这份资料部分页面为扫描页，直接点击下方按钮会自动智能识图并生成复习成果。"
             )
         elif overview is not None and overview.scanned_pages:
             scanned_str = "、".join(str(p) for p in overview.scanned_pages[:6])
@@ -1986,6 +2084,105 @@ class MaterialService:
             assistant_notice=notice,
             reused_material=not created,
             already_attached=not newly_attached,
+            doc_kind=doc_kind,
+        )
+
+    async def import_catalog_paper_for_conversation(
+        self,
+        *,
+        conversation_id: str,
+        paper_id: str,
+        paper_title: str,
+        paper_course: str,
+        pdf_path: Path,
+    ) -> ConversationMaterialUploadResponse:
+        """从馆藏白名单只读导入历年试卷到当前用户私有资料并原子挂接到会话。"""
+        # 在读文件与解析前就按 (账号, paper_id) 合并并发，避免双击重复把大 PDF 读入内存。
+        pre_lock = _get_catalog_import_lock(self._repo.owner_id, f"paper:{paper_id}")
+        async with pre_lock:
+            data = await anyio.to_thread.run_sync(
+                lambda: _read_file_limited(pdf_path, self._config.max_bytes)
+            )
+            if not data:
+                raise MaterialInvalidError("馆藏试卷文件为空，暂时无法导入。")
+            validate_pdf_header(data)
+            sha256 = hashlib.sha256(data).hexdigest()
+            display_base = (
+                f"{paper_title}.pdf"
+                if not paper_title.lower().endswith(".pdf")
+                else paper_title
+            )
+            display_name = sanitize_display_name(display_base)
+
+            sha_lock = _get_catalog_import_lock(self._repo.owner_id, f"sha:{sha256}")
+            async with sha_lock:
+                existing = self._repo.find_active_material_by_sha256(sha256)
+                if existing is not None:
+                    target_mid = existing.id
+                    _, newly_attached = self._repo.attach_material_to_conversation_status(
+                        conversation_id=conversation_id, material_id=existing.id
+                    )
+                    created = False
+                else:
+                    material_id = str(uuid.uuid4())
+                    stored_name, saved_sha256 = await anyio.to_thread.run_sync(
+                        lambda: save_material_pdf(
+                            self._materials_root,
+                            self._repo.owner_id,
+                            material_id,
+                            data,
+                        )
+                    )
+                    private_path = self._materials_root / stored_name
+                    committed_new = False
+                    try:
+                        parsed = await anyio.to_thread.run_sync(
+                            lambda: run_isolated_pdf_parse(
+                                private_path,
+                                max_pages=self._config.max_pages,
+                                timeout_seconds=self._config.parse_timeout_seconds,
+                            )
+                        )
+                        target_mid, created, newly_attached = (
+                            self._repo.create_or_reuse_material_and_attach_ids(
+                                conversation_id=conversation_id,
+                                material_id=material_id,
+                                display_name=display_name,
+                                stored_name=stored_name,
+                                file_sha256=saved_sha256,
+                                size_bytes=len(data),
+                                page_count=parsed.page_count,
+                                max_per_user=self._config.max_per_user,
+                                pages=parsed.pages,
+                            )
+                        )
+                        committed_new = created
+                        if not created:
+                            delete_material_pdf(self._materials_root, stored_name)
+                    except Exception:
+                        if not committed_new:
+                            delete_material_pdf(self._materials_root, stored_name)
+                        raise
+
+        # 事务提交后再重读会话资料视图，即使重读失败也绝不删除已提交的私有 PDF。
+        items = self._repo.list_conversation_materials(conversation_id)
+        item = next((it for it in items if it.material.id == target_mid), None)
+        if item is None:
+            raise MaterialStorageError("馆藏试卷已导入，但读取会话资料失败，请刷新页面查看。")
+
+        title = item.material.display_name.rsplit(".", 1)[0]
+        notice = (
+            f"已为你导入馆藏试卷《{title}》（{paper_course}，共 {item.material.page_count} 页）。"
+            "正在按历年真题模式为你拆解核心考点，拆完可一键出同考点类似变式题速通。"
+        )
+        return ConversationMaterialUploadResponse(
+            conversation_id=conversation_id,
+            item=item,
+            assistant_notice=notice,
+            reused_material=not created,
+            already_attached=not newly_attached,
+            doc_kind="exam_paper",
+            paper_id=paper_id,
         )
 
     def attach_to_conversation_with_status(

@@ -97,10 +97,17 @@ def build_kc_index(
         if kc_id in index:
             warnings.append(f"知识点索引：骨架重复使用 {kc_id}")
             continue
+        raw_qrefs = point.get("question_refs")
+        qrefs = (
+            [str(q).strip() for q in raw_qrefs if str(q).strip()]
+            if isinstance(raw_qrefs, list)
+            else []
+        )
         index[kc_id] = KnowledgePointIndex(
             label=str(point.get("label") or kc_id),
             importance=str(point.get("importance") or ""),
             module=str(chapter.get("label") or ""),
+            question_refs=qrefs,
             pages=[page for page in parse_source_pages(point.get("source_refs"), end) if page >= start],
             deps=list(dict.fromkeys(str(dep) for dep in (point.get("deps") or []) if str(dep) != kc_id)),
         )

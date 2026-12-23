@@ -16,11 +16,18 @@ import { fetchHealth, HealthCheckError } from "./lib/healthApi";
 import {
   buildAuthPath,
   clearPendingAiIntent,
+  clearPendingCatalogPaperIntent,
+  consumePendingCatalogPaperIntent,
+  makeClientConversationId,
   readAuthSourceFromLocation,
+  readPaperIdFromLocation,
   readPendingAiIntent,
+  readPendingCatalogPaperIntent,
   recordAuthEntryVisit,
   savePendingAiIntent,
+  savePendingCatalogPaperIntent,
   type AuthEntrySource,
+  type PendingCatalogPaperIntent,
 } from "./lib/conversion";
 import {
   copyTextToClipboard,
@@ -170,6 +177,11 @@ function AppShell() {
     return null;
   });
   const materialUploadSeqRef = useRef(materialUploadHint ? 1 : 0);
+  const [pendingCatalogPaper, setPendingCatalogPaper] = useState<
+    (PendingCatalogPaperIntent & { seq: number }) | null
+  >(null);
+  const catalogPaperSeqRef = useRef(0);
+  const consumedCatalogOnAuthRef = useRef(false);
   const [inAppNoticeDismissed, setInAppNoticeDismissed] = useState(false);
   const [siteCopyState, setSiteCopyState] = useState<"idle" | "copied" | "fallback">("idle");
   const [guestEntry, setGuestEntry] = useState(() => {
@@ -230,8 +242,13 @@ function AppShell() {
       nextView: PrivateView | null = null,
       source: AuthEntrySource | null = null,
       promptText?: string,
+      paperId?: string | null,
     ) => {
       const effectiveSource = source ?? authSource;
+      const effectivePaperId =
+        paperId !== undefined
+          ? paperId
+          : (readPaperIdFromLocation() ?? readPendingCatalogPaperIntent()?.paperId ?? null);
       if (promptText !== undefined) {
         if (promptText.trim()) {
           savePendingAiIntent(promptText, effectiveSource);
@@ -241,14 +258,19 @@ function AppShell() {
           setPendingPromptText(null);
         }
       } else if (source === "nav_auth" || source === "guest_prompt") {
-        // 普通菜单或非带题入口进入登录/注册，不继承旧流程残留的待问草稿。
+        // 普通菜单或非带题入口进入登录/注册，不继承旧流程残留的待问草稿与馆藏拆解意图。
         clearPendingAiIntent();
+        clearPendingCatalogPaperIntent();
         setPendingPromptText(null);
       }
       setAuthSource(effectiveSource);
       setAuthMode(mode);
       setDrawerOpen(false);
-      const nextUrl = buildAuthPath(mode, effectiveSource);
+      const nextUrl = buildAuthPath(
+        mode,
+        effectiveSource,
+        effectivePaperId,
+      );
       const effectiveTarget = nextView ?? readAuthTarget();
       window.history.pushState(
         effectiveTarget ? { hhuAuthTarget: effectiveTarget } : null,
@@ -323,8 +345,37 @@ function AppShell() {
     [emailAuth, openAuth, user],
   );
 
+  const handleAnalyzePaper = useCallback(
+    (paper: PaperItem) => {
+      setGuestTarget(null);
+      const intent = savePendingCatalogPaperIntent({
+        paperId: paper.id,
+        paperTitle: paper.title,
+        paperCourse: paper.course,
+        autoStart: true,
+      });
+      if (!intent) return;
+      if (user) {
+        consumePendingCatalogPaperIntent();
+        catalogPaperSeqRef.current += 1;
+        setPendingCatalogPaper({ ...intent, seq: catalogPaperSeqRef.current });
+        setView("conversations");
+        return;
+      }
+      openAuth(
+        emailAuth ? "register" : "login",
+        "conversations",
+        "paper_analyze",
+        "",
+        paper.id,
+      );
+    },
+    [emailAuth, openAuth, user],
+  );
+
   const continueAsGuest = () => {
     clearPendingPrompt();
+    clearPendingCatalogPaperIntent();
     try {
       sessionStorage.setItem(GUEST_ENTRY_KEY, "yes");
     } catch {
@@ -345,13 +396,45 @@ function AppShell() {
       setAuthMode(nextMode);
       setAuthSource(readAuthSourceFromLocation());
       if (nextMode === null) {
-        // 浏览器返回离开登录/注册流程时清理待问草稿，避免下次从普通入口登录时残留旧问题。
+        // 浏览器返回离开登录/注册流程时清理待问草稿与馆藏拆解意图，避免下次从普通入口登录时残留旧任务。
         clearPendingPrompt();
+        clearPendingCatalogPaperIntent();
       }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, [clearPendingPrompt]);
+
+  useEffect(() => {
+    if (phase !== "authenticated" || !user) {
+      consumedCatalogOnAuthRef.current = false;
+      return;
+    }
+    if (consumedCatalogOnAuthRef.current) return;
+    consumedCatalogOnAuthRef.current = true;
+    const storedIntent = consumePendingCatalogPaperIntent();
+    if (storedIntent) {
+      catalogPaperSeqRef.current += 1;
+      setPendingCatalogPaper({ ...storedIntent, seq: catalogPaperSeqRef.current });
+      setView("conversations");
+      return;
+    }
+    const urlPaperId = readPaperIdFromLocation();
+    if (urlPaperId) {
+      catalogPaperSeqRef.current += 1;
+      setPendingCatalogPaper({
+        paperId: urlPaperId,
+        paperTitle: "",
+        paperCourse: "",
+        clientConversationId: makeClientConversationId(),
+        createdAt: Date.now(),
+        autoStart: false,
+        seq: catalogPaperSeqRef.current,
+      });
+      setView("conversations");
+      window.history.replaceState(null, "", "/");
+    }
+  }, [phase, user]);
 
   useEffect(() => {
     if (phase === "authenticated" && authMode) {
@@ -750,12 +833,19 @@ function AppShell() {
               authSource === "guest_prompt")
           ? "conversations"
           : null;
+    const pendingCatalog = readPendingCatalogPaperIntent();
+    const paperAnalyzeReason =
+      authSource === "paper_analyze"
+        ? pendingCatalog?.paperTitle
+          ? `登录/注册后将自动为你导入《${pendingCatalog.paperTitle}》并拆解核心考点（免费体验）。`
+          : "登录/注册后将自动为你导入并拆解刚才选中的历年试卷核心考点（免费体验）。"
+        : undefined;
     return (
       <main className="entry-screen" data-theme={theme}>
         <AuthPage
           mode={authMode ?? "login"}
           startWithCover={firstVisit}
-          reason={target ? PRIVATE_VIEW_PROMPTS[target] : undefined}
+          reason={paperAnalyzeReason ?? (target ? PRIVATE_VIEW_PROMPTS[target] : undefined)}
           targetHint={targetHint}
           pendingPrompt={pendingPromptText}
           onClearPendingPrompt={clearPendingPrompt}
@@ -764,10 +854,12 @@ function AppShell() {
           footer={<SiteFooterLinks />}
           onSwitch={(mode) => {
             setAuthMode(mode);
+            const keepPaperId =
+              readPaperIdFromLocation() ?? readPendingCatalogPaperIntent()?.paperId ?? null;
             window.history.replaceState(
               window.history.state,
               "",
-              buildAuthPath(mode, authSource),
+              buildAuthPath(mode, authSource, keepPaperId),
             );
           }}
         />
@@ -921,6 +1013,9 @@ function AppShell() {
               onPendingPromptConsumed={clearPendingPrompt}
               materialUploadHint={materialUploadHint}
               onMaterialUploadHintConsumed={() => setMaterialUploadHint(null)}
+              pendingCatalogPaper={pendingCatalogPaper}
+              onPendingCatalogPaperConsumed={() => setPendingCatalogPaper(null)}
+              onOpenPapers={() => handleNav("papers")}
               usageRefreshKey={usageRefreshKey}
               onOpenModelSettings={() => {
                 closeDrawer();
@@ -1279,6 +1374,7 @@ function AppShell() {
                                   inAppBrowser={inAppBrowser}
                                   onDownload={handleDownload}
                                   onCheckDownload={handleCheckDownload}
+                                  onAnalyzePaper={handleAnalyzePaper}
                                   onAskAi={(item) =>
                                     startAiReview(
                                       hasPaperBank
