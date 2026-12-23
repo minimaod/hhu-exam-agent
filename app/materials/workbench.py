@@ -6,12 +6,11 @@ from html import unescape
 import re
 import unicodedata
 
-from app.materials.exampass_adapter import parse_source_pages
+from app.materials.exampass_adapter import extract_h3_slide_pages, parse_source_pages
 from app.materials.models import KnowledgePointIndex, QuizQuestionPublicView
 
 _HEADING = re.compile(r"<h3\b(?P<attrs>[^>]*)>(?P<title>.*?)</h3>", re.S)
 _KC_ATTR = re.compile(r'\sdata-kc="([^"]+)"')
-_PAGE_ATTR = re.compile(r'\bdata-slides="([^"]+)"')
 _MARKUP = re.compile(r"<[^>]+>")
 _TITLE_BADGES = re.compile(r'<span class="[^"]*\btag\b[^"]*"[^>]*>.*?</span>', re.S)
 NOTE_WARNING = "笔记锚点："
@@ -57,7 +56,7 @@ def ensure_note_anchors(notes: str, skeleton: dict | None) -> tuple[str, list[st
         plain = unescape(_MARKUP.sub("", _TITLE_BADGES.sub("", title))).strip()
         matches = names.get(_label(plain)) or names.get(_label(plain, strip_number=True), [])
         if len(matches) > 1:
-            pages = set(parse_source_pages(_PAGE_ATTR.findall(heading[0]), 10000))
+            pages = extract_h3_slide_pages(heading[0])
             matches = [
                 kc_id for kc_id in matches
                 if pages.intersection(parse_source_pages(points[kc_id].get("source_refs"), 10000))
@@ -149,7 +148,7 @@ def build_kc_index(
         anchor = _KC_ATTR.search(heading["attrs"])
         if anchor and (point := index.get(anchor[1])) and point.note_anchor is None:
             point.note_anchor = anchor[1]
-            pages = [page for page in parse_source_pages(_PAGE_ATTR.findall(heading[0]), end) if page >= start]
+            pages = sorted(p for p in extract_h3_slide_pages(heading[0]) if start <= p <= end)
             point.pages = list(dict.fromkeys([*pages, *point.pages]))
     for question in questions:
         if point := index.get(question.kc_id):

@@ -3470,7 +3470,10 @@ export default function ConversationWorkspace({
     latestTurn?.kind === "query" || (latestFocus !== undefined && CATALOG_FOCUS_ACTIONS.has(latestFocus.action));
   const tutoringActive = Boolean(activeProblem && !isNonTutoringLatest);
   const handleImportCatalogPaper = useCallback(
-    async (intent: PendingCatalogPaperIntent) => {
+    async (
+      intent: PendingCatalogPaperIntent,
+      options?: { reuseCurrentConversation?: boolean },
+    ) => {
       if (importingCatalog) return;
       setImportingCatalog(true);
       setConfirmCatalogPaper(null);
@@ -3481,13 +3484,18 @@ export default function ConversationWorkspace({
           : "正在导入馆藏试卷并准备拆解核心考点…",
       );
       try {
-        const created = await createConversation({
-          clientConversationId: intent.clientConversationId,
-        });
-        const targetConvId = created.id;
-        writeStoredId(activeStorageKey, targetConvId);
-        setCurrentId(targetConvId);
-        currentIdRef.current = targetConvId;
+        let targetConvId: string;
+        if (options?.reuseCurrentConversation && currentIdRef.current) {
+          targetConvId = currentIdRef.current;
+        } else {
+          const created = await createConversation({
+            clientConversationId: intent.clientConversationId,
+          });
+          targetConvId = created.id;
+          writeStoredId(activeStorageKey, targetConvId);
+          setCurrentId(targetConvId);
+          currentIdRef.current = targetConvId;
+        }
         const imported = await importCatalogPaperToConversation(targetConvId, intent.paperId);
         await Promise.all([
           loadDetail(targetConvId, { preserveOnError: true }),
@@ -3511,7 +3519,7 @@ export default function ConversationWorkspace({
           "recognize",
           undefined,
           "exam_paper",
-          intent.clientConversationId,
+          options?.reuseCurrentConversation ? undefined : intent.clientConversationId,
         );
       } catch (error) {
         setNotice(null);
@@ -3521,6 +3529,27 @@ export default function ConversationWorkspace({
       }
     },
     [activeStorageKey, handleGenerateMaterial, importingCatalog, loadDetail, refreshList, setNotice],
+  );
+
+  const handleAnalyzePaperInConversation = useCallback(
+    (paper: PaperItem) => {
+      if (currentIdRef.current) {
+        void handleImportCatalogPaper(
+          {
+            paperId: paper.id,
+            paperTitle: paper.title,
+            paperCourse: paper.course,
+            autoStart: true,
+            clientConversationId: currentIdRef.current,
+            createdAt: Date.now(),
+          },
+          { reuseCurrentConversation: true },
+        );
+        return;
+      }
+      onAnalyzePaper?.(paper);
+    },
+    [handleImportCatalogPaper, onAnalyzePaper],
   );
 
   useEffect(() => {
@@ -4051,7 +4080,7 @@ export default function ConversationWorkspace({
                             inAppBrowser={inAppBrowser}
                             onDownload={onDownload}
                             onCheckDownload={onCheckDownload}
-                            onAnalyzePaper={onAnalyzePaper}
+                            onAnalyzePaper={handleAnalyzePaperInConversation}
                             onRetry={handleRetry}
                             onRegenerateReply={(item) => void handleRegenerateReply(item)}
                             regeneratingReply={regeneratingReplyId === turn.request_id}

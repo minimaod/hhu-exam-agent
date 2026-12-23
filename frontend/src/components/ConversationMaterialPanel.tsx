@@ -399,15 +399,23 @@ export default function ConversationMaterialPanel({
                   </p>
                 )}
               </div>
-              {entry.artifacts.some((art) => art.start_page !== range.start || art.end_page !== range.end) && (
+              {(() => {
+                const currentCompatible = compatibleArtifactRange(entry.artifacts, range.start, range.end, activeDocKind);
+                const historyArtifacts = entry.artifacts.filter(
+                  (art) => !currentCompatible.some((r) => r.id === art.id),
+                );
+                if (historyArtifacts.length === 0) return null;
+                return (
                 <div className="mt-2.5 space-y-2 border-t border-slate-200/80 pt-2">
-                  {entry.artifacts
-                    .filter((art) => art.start_page !== range.start || art.end_page !== range.end)
-                    .map((art: ArtifactSummary) => {
+                  {historyArtifacts.map((art: ArtifactSummary) => {
                       const notesSt = art.notes_status ?? (art.status === "ready" ? "ready" : "none");
                       const quizSt = art.quiz_status ?? (art.status === "ready" ? "ready" : "none");
                       const graphSt = art.graph_status ?? (art.status === "ready" ? "ready" : "none");
                       const artIsExam = artifactDocKind(art) === "exam_paper";
+                      const isLegacySameRange =
+                        art.start_page === range.start &&
+                        art.end_page === range.end &&
+                        art.matches_current_input === false;
                       const parts: ReadonlyArray<{ id: OutputKind; label: string; st: OutputStatus; partial?: boolean }> = [
                         { id: "notes", label: artIsExam ? "考点速通" : "章节笔记", st: notesSt },
                         {
@@ -431,6 +439,11 @@ export default function ConversationMaterialPanel({
                         >
                           <span className="font-medium text-slate-700">
                             第 {art.start_page}–{art.end_page} 页成果
+                            {isLegacySameRange && (
+                              <span className="ml-1.5 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-normal text-amber-800">
+                                旧版
+                              </span>
+                            )}
                           </span>
                           <div className="flex flex-wrap items-center gap-1.5">
                             {visibleParts.map((part) => {
@@ -520,7 +533,8 @@ export default function ConversationMaterialPanel({
                       );
                     })}
                 </div>
-              )}
+                );
+              })()}
             </>
           );
 

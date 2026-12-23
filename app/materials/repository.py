@@ -41,6 +41,7 @@ from app.materials.models import (
     VerifiedCitation,
     base_rule_version_for_doc_kind,
     doc_kind_from_rule_version,
+    extract_base_rule_version,
     extract_skeleton_preview,
 )
 from app.materials.coverage import describe_outputs
@@ -1413,6 +1414,8 @@ class MaterialRepository:
                     else:
                         matches_current = False
                 else:
+                    # 旧版真题（如 exampass-v5:exam）在列表中保留可查看与显式 resume_artifact_id 续跑入口，
+                    # 但 matches_current_input 设为 False，避免挡住新版 v6:exam 生成入口。
                     matches_current = False
             summaries.append(
                 self._row_to_artifact_summary(

@@ -7,6 +7,7 @@ export type ReviewKnowledgePoint = {
   note_anchor: string | null;
   graph_node_id: string | null;
   question_ids: string[];
+  question_refs?: string[];
   pages: number[];
   deps: string[];
   dependents: string[];
@@ -105,7 +106,7 @@ export function reviewKcIndex(artifact: ArtifactDetailView): Record<string, Revi
   };
   visit(artifact.graph_tree?.nodes ?? []);
   const entries = new Map<string, ReviewKnowledgePoint>();
-  type LegacyPoint = { id: string; label: string; importance?: string; source_refs?: string[]; deps?: string[] };
+  type LegacyPoint = { id: string; label: string; importance?: string; source_refs?: string[]; question_refs?: string[]; deps?: string[] };
   const chapters = artifact.skeleton?.chapters as Array<{ label?: string; kcs?: LegacyPoint[] }> | undefined;
   for (const chapter of Array.isArray(chapters) ? chapters : []) {
     for (const point of chapter.kcs ?? []) {
@@ -113,7 +114,9 @@ export function reviewKcIndex(artifact: ArtifactDetailView): Record<string, Revi
       entries.set(point.id, {
         label: point.label, importance: point.importance ?? "", module: chapter.label ?? "",
         note_anchor: anchors.has(point.id) ? point.id : null,
-        graph_node_id: graph.get(point.id)?.id ?? null, question_ids: [], pages: [],
+        graph_node_id: graph.get(point.id)?.id ?? null, question_ids: [],
+        question_refs: Array.isArray(point.question_refs) ? point.question_refs : [],
+        pages: [],
         deps: point.deps ?? [], dependents: [],
       });
     }

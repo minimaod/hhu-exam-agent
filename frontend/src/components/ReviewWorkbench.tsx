@@ -48,6 +48,8 @@ function OriginalPage({ materialId, page, total, onPage, close }: {
   const [failed, setFailed] = useState(false);
   const [showText, setShowText] = useState(false);
   const [text, setText] = useState<MaterialPageView | null>();
+  const [zoom, setZoom] = useState(100);
+  const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     if (!showText) return;
     let active = true;
@@ -56,11 +58,24 @@ function OriginalPage({ materialId, page, total, onPage, close }: {
     }).catch(() => { if (active) setText(null); });
     return () => { active = false; };
   }, [materialId, page, showText]);
+  const zoomOut = () => setZoom((z) => Math.max(100, z - 25));
+  const zoomIn = () => setZoom((z) => Math.min(250, z + 25));
+  const toggleZoom = () => setZoom((z) => (z > 100 ? 100 : 150));
   return (
-    <aside className="review-side-pane" aria-label="原页对照" data-show-text={showText}>
+    <aside className="review-side-pane" aria-label="原页对照" data-show-text={showText} data-expanded={expanded}>
       <div className="review-result-heading">
         <strong>原页 · 第 {page} / {total} 页</strong>
-        <button type="button" className="review-button" onClick={close}>关闭</button>
+        <div className="review-side-pane-header-actions">
+          <button
+            type="button"
+            className="review-button review-side-pane-expand"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? "半屏" : "展开全屏"}
+          </button>
+          <button type="button" className="review-button" onClick={close}>关闭</button>
+        </div>
       </div>
       <div className="review-result-links">
         <button type="button" className="review-button" disabled={page <= 1} onClick={() => onPage(page - 1)}>上一页</button>
@@ -69,9 +84,27 @@ function OriginalPage({ materialId, page, total, onPage, close }: {
         <button type="button" className="review-button" aria-expanded={showText} onClick={() => setShowText(!showText)}>
           {showText ? "收起提取文本" : "查看提取文本"}
         </button>
+        {!failed && (
+          <div className="review-zoom-controls" aria-label="原页缩放">
+            <button type="button" className="review-button" aria-label="缩小原页" disabled={zoom <= 100} onClick={zoomOut}>−</button>
+            <button type="button" className="review-button" aria-label="重置原页缩放" onClick={() => setZoom(100)}>
+              {zoom === 100 ? "适应" : `${zoom}%`}
+            </button>
+            <button type="button" className="review-button" aria-label="放大原页" disabled={zoom >= 250} onClick={zoomIn}>+</button>
+          </div>
+        )}
       </div>
       {failed ? <p>原页图片加载失败，可打开原 PDF。</p> : (
-        <img src={materialPageImageUrl(materialId, page)} alt={`资料第 ${page} 页原件`} onError={() => setFailed(true)} />
+        <div className="review-side-img-scroll">
+          <img
+            src={materialPageImageUrl(materialId, page)}
+            alt={`资料第 ${page} 页原件`}
+            className={zoom > 100 ? "is-zoomed" : undefined}
+            style={{ width: `${zoom}%` }}
+            onClick={toggleZoom}
+            onError={() => setFailed(true)}
+          />
+        </div>
       )}
       {showText && (text === undefined ? <p role="status">正在读取提取文本…</p>
         : text === null ? <p role="alert">无法读取该页提取文本。</p>
@@ -349,8 +382,7 @@ export default function ReviewWorkbench({
           const question = questions.find((item) => item.id === qid);
           if (question) ask(id, question);
         } : undefined}
-        studyLabel="问 AI"
-        onReviewNote={id && index[id]?.note_anchor ? () => go(id, "notes") : undefined} />
+        studyLabel="问 AI" />
     </section>
   );
   useEffect(() => {
@@ -394,8 +426,10 @@ export default function ReviewWorkbench({
         <div className="review-toolbar">
           <button type="button" className="review-button review-mobile-directory"
             aria-expanded={!collapsed} aria-label={collapsed ? "展开目录" : "收起目录"} onClick={toggleDirectory}>目录</button>
-          <button type="button" className="review-button" aria-pressed={quick} disabled={position.view !== "notes" || !available}
-            onClick={() => setQuick(!quick)}>速览</button>
+          {position.view === "notes" && (
+            <button type="button" className="review-button" aria-pressed={quick} disabled={!available}
+              onClick={() => setQuick(!quick)}>{quick ? "退出速览" : "速览"}</button>
+          )}
           <button type="button" className="review-button" aria-pressed={original && !askTarget} onClick={() => {
             if (askTarget) { setAskTarget(undefined); setOriginal(true); }
             else if (original) closeOriginal();

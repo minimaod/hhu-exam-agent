@@ -10,7 +10,7 @@ export type ArtifactInputMode = "full" | "recognize" | "partial";
 export type OutputStatus = "none" | "generating" | "ready" | "failed";
 
 export function looksLikeExam(displayName: string): boolean {
-  return /试卷|考卷|真题|考试题|期中.{0,4}卷|期末.{0,4}卷/.test(displayName);
+  return /试卷|考卷|真题|考试题|试题|模拟卷|模拟题|统考|期中.{0,4}卷|期末.{0,4}卷/i.test(displayName);
 }
 
 export type MaterialSummary = {

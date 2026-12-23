@@ -791,7 +791,7 @@ test("生成记录共用一张成果卡，工作台按知识点跳转、对照�
   fireEvent.click(workbench.getByRole("button", { name: "速览" }));
   expect(workbench.queryByText("完整推导的内容。")).toBeNull();
   expect(workbench.getByText("闭合曲面积分。")).toBeTruthy();
-  fireEvent.click(workbench.getByRole("button", { name: "速览" }));
+  fireEvent.click(workbench.getByRole("button", { name: "退出速览" }));
 
   fireEvent.click(workbench.getByRole("button", { name: "在图谱中定位" }));
   expect(workbench.getByRole("button", { name: "高斯定理" }).getAttribute("aria-pressed")).toBe("true");
@@ -1080,4 +1080,105 @@ test("R014.1：XHR 上传必带 X-HHU-CSRF 与访客头，且 401 派发登录�
     globalThis.fetch = origFetch;
     globalThis.XMLHttpRequest = origXhr;
   }
+});
+
+test("对话内点击查卷卡「AI 拆考点」复用当前会话，不调用 createConversation", async () => {
+  const detail = makeDetail([]);
+  detail.turns = [
+    {
+      request_id: "req-paper-query",
+      seq: 1,
+      kind: "query",
+      query: "找高数期末卷",
+      status: "completed",
+      result: {
+        type: "result",
+        kind: "found",
+        message: "找到 1 份试卷",
+        filters: { course: "高等数学", exam_type: "final" },
+        items: [
+          {
+            id: "paper-gaoshu-2025",
+            title: "2024-2025学年第二学期《高等数学AⅡ》期末考试试题",
+            course: "高等数学AⅡ",
+            academic_year: "2024-2025",
+            exam_type: "final",
+            exam_date: "2025-06-20",
+            download_url: "/api/papers/paper-gaoshu-2025/download",
+          },
+        ],
+        total: 1,
+      },
+      tutoring: null,
+      error: null,
+      started_at: date,
+      finished_at: date,
+    } as unknown as ConversationDetail["turns"][number],
+  ];
+
+  let createCalls = 0;
+  let importCalls = 0;
+  let generateBody: Record<string, unknown> | null = null;
+  const importedItem = makeMaterialItem();
+  importedItem.material.display_name = "2024-2025学年第二学期《高等数学AⅡ》期末考试试题.pdf";
+  importedItem.material.page_count = 4;
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (url.endsWith("/api/conversations") && method === "GET") {
+      return Response.json({ items: [detail.conversation], total: 1 });
+    }
+    if (url.endsWith("/api/conversations") && method === "POST") {
+      createCalls += 1;
+      return Response.json({ ...detail.conversation, id: "should-not-be-created" }, { status: 201 });
+    }
+    if (url.endsWith(`/api/conversations/${cid}`) && method === "GET") {
+      return Response.json(detail);
+    }
+    if (url.endsWith(`/api/conversations/${cid}/materials/from-catalog`) && method === "POST") {
+      importCalls += 1;
+      return Response.json(
+        {
+          item: importedItem,
+          already_attached: false,
+          reused_material: false,
+          doc_kind: "exam_paper",
+          paper_id: "paper-gaoshu-2025",
+        },
+        { status: 201 },
+      );
+    }
+    if (url.endsWith(`/api/conversations/${cid}/materials/${mid}/generate`) && method === "POST") {
+      generateBody = JSON.parse(String(init?.body ?? "{}"));
+      return Response.json({
+        artifact: makeArtifactDetail({ notesStatus: "ready", quizStatus: "none", graphStatus: "none" }),
+      });
+    }
+    if (url.includes("/api/usage")) return Response.json(makeUsage());
+    if (url.includes("/materials/progress")) return Response.json({ items: [], chat_turn_request_id: null });
+    return Response.json({ items: [] });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(
+    <ConversationWorkspace
+      downloads={{}}
+      onDownload={vi.fn()}
+      onOpenRecord={vi.fn()}
+      onAnalyzePaper={vi.fn()}
+    />,
+  );
+
+  fireEvent.click(await screen.findByRole("button", { name: /高数与物理复习/ }));
+  const analyzeBtn = await screen.findByRole("button", { name: /AI 拆考点/ });
+  fireEvent.click(analyzeBtn);
+
+  await waitFor(() => {
+    expect(importCalls).toBe(1);
+    expect(generateBody).not.toBeNull();
+  });
+  expect(createCalls).toBe(0);
+  expect(generateBody?.["doc_kind"]).toBe("exam_paper");
+  expect(generateBody?.["outputs"]).toEqual(["notes"]);
 });

@@ -14,7 +14,7 @@ ArtifactInputMode = Literal["full", "recognize", "partial"]
 MaterialDocKind = Literal["lecture", "exam_paper"]
 
 _EXAM_FILENAME_RE = re.compile(
-    r"试卷|考卷|真题|考试题|模拟卷|模拟题|统考|期中.{0,4}卷|期末.{0,4}卷|[（(]?[ABab]卷[）)]?",
+    r"试卷|考卷|真题|考试题|试题|模拟卷|模拟题|统考|期中.{0,4}卷|期末.{0,4}卷|[（(]?[ABab]卷[）)]?",
     re.IGNORECASE,
 )
 _EXAM_TEXT_SIGNALS = (
@@ -25,11 +25,31 @@ _EXAM_TEXT_SIGNALS = (
 )
 
 
+EXAMPASS_LECTURE_RULE_VERSION = "exampass-v5"
+EXAMPASS_EXAM_RULE_VERSION = "exampass-v6:exam"
+
+
+def extract_base_rule_version(rule_version: str | None) -> str:
+    """从完整 rule_version 中提取基础版本前缀（去掉 :input:... 后缀）。"""
+    raw = str(rule_version or "").strip()
+    if not raw:
+        return ""
+    if ":input:" in raw:
+        return raw.split(":input:", 1)[0]
+    return raw
+
+
 def base_rule_version_for_doc_kind(
     doc_kind: MaterialDocKind = "lecture",
-    base: str = "exampass-v5",
+    base: str = EXAMPASS_LECTURE_RULE_VERSION,
 ) -> str:
-    return f"{base}:exam" if doc_kind == "exam_paper" else base
+    if doc_kind == "exam_paper":
+        if base == EXAMPASS_LECTURE_RULE_VERSION:
+            return EXAMPASS_EXAM_RULE_VERSION
+        if base.endswith(":exam"):
+            return base
+        return f"{base}:exam"
+    return base
 
 
 def doc_kind_from_rule_version(rule_version: str | None) -> MaterialDocKind:

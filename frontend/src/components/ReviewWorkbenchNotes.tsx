@@ -98,7 +98,9 @@ export function ReviewNotes({
     <div className="review-notes epa-notes-article">
       {blocks.map(({ key, heading, level, kcId, pages, html, quickHtml }) => {
         const point = kcId ? index[kcId] : null;
-        const page = pages[0] ?? point?.pages[0];
+        const allPages = Array.from(new Set([...pages, ...(point?.pages ?? [])])).sort((a, b) => a - b);
+        const firstPage = allPages[0];
+        const qrefs = (point?.question_refs ?? []).filter((r) => typeof r === "string" && r.trim().length > 0);
         const prerequisites = links(point?.deps ?? []);
         const following = links(point?.dependents ?? []);
         return (
@@ -107,9 +109,27 @@ export function ReviewNotes({
             {level === "h3" && (
               <div className="review-section-heading">
                 <h3 dangerouslySetInnerHTML={{ __html: heading }} />
-                {page && <span className="review-muted">P{page}</span>}
+                {qrefs.length > 0 && (
+                  <span className="review-qref-badge">原卷 {qrefs.join("、")}</span>
+                )}
+                {allPages.length > 0 && (
+                  <span className="review-page-pills" aria-label="关联原页">
+                    {allPages.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        className="review-page-pill"
+                        onClick={() => onPage(p, kcId)}
+                      >
+                        P{p}
+                      </button>
+                    ))}
+                  </span>
+                )}
                 <div className="review-section-tools">
-                  {page && <button type="button" className="review-button" onClick={() => onPage(page, kcId)}>原页</button>}
+                  {firstPage !== undefined && (
+                    <button type="button" className="review-button" onClick={() => onPage(firstPage, kcId)}>原页</button>
+                  )}
                   {kcId && point?.graph_node_id && (
                     <button type="button" className="review-button" onClick={() => go(kcId, "graph")}>在图谱中定位</button>
                   )}

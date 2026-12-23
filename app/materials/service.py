@@ -66,6 +66,7 @@ from app.materials.models import (
     MaterialLibraryItem,
     base_rule_version_for_doc_kind,
     detect_material_doc_kind,
+    extract_base_rule_version,
     extract_skeleton_preview,
     MaterialListResponse,
     MaterialPageView,
@@ -1262,6 +1263,8 @@ class MaterialService:
                 or resume_target.end_page != end_page
             ):
                 raise MaterialConflictError("目标成果与当前资料范围不匹配，请刷新后重试。")
+            if doc_kind is not None and doc_kind != resume_target.doc_kind:
+                raise MaterialConflictError("续跑成果模式与请求 doc_kind 不一致，请取消续跑后重新生成。")
         initial_doc_kind: MaterialDocKind = (
             doc_kind
             if doc_kind is not None
@@ -1325,8 +1328,12 @@ class MaterialService:
             )
             if effective_doc_kind != initial_doc_kind:
                 self._update_progress(task_id, doc_kind=effective_doc_kind)
-            base_rule_version = base_rule_version_for_doc_kind(
-                effective_doc_kind, EXAMPASS_RULE_VERSION
+            base_rule_version = (
+                extract_base_rule_version(resume_target.rule_version)
+                if resume_target is not None
+                else base_rule_version_for_doc_kind(
+                    effective_doc_kind, EXAMPASS_RULE_VERSION
+                )
             )
             rule_version, coverage, pages = bind_inputs(base_rule_version, pages)
             if coverage.missing_pages and coverage_mode == "recognize":
@@ -1522,6 +1529,12 @@ class MaterialService:
                         skel_kwargs: dict[str, object] = {}
                         if _accepts_kwarg(generator.generate_skeleton, "doc_kind"):
                             skel_kwargs["doc_kind"] = effective_doc_kind
+                        if _accepts_kwarg(generator.generate_skeleton, "is_v6"):
+                            skel_kwargs["is_v6"] = (
+                                base_rule_version == "exampass-v6:exam"
+                                if effective_doc_kind == "exam_paper"
+                                else False
+                            )
                         skeleton = await generator.generate_skeleton(
                             display_name=mat.display_name,
                             start_page=start_page,
@@ -1577,7 +1590,10 @@ class MaterialService:
                             self._usage_gate.ensure_available(
                                 self._repo.owner_id, billing_source=billing_source
                             )
-                        notes_batches = build_notes_batches(skeleton)
+                        is_v6_exam = base_rule_version == "exampass-v6:exam"
+                        notes_batches = build_notes_batches(
+                            skeleton, pages=pages, is_v6=is_v6_exam
+                        )
                         notes_total_batches = len(notes_batches)
                         skeleton_hash = notes_batches_fingerprint(notes_batches)
                         completed_batches: dict[int, str] = {}
@@ -1671,6 +1687,8 @@ class MaterialService:
                             notes_kwargs["on_progress"] = _on_notes_progress
                         if has_varkw or "doc_kind" in notes_sig.parameters:
                             notes_kwargs["doc_kind"] = effective_doc_kind
+                        if has_varkw or "is_v6" in notes_sig.parameters:
+                            notes_kwargs["is_v6"] = is_v6_exam
 
                         notes_html = await generator.generate_notes(
                             display_name=mat.display_name,
