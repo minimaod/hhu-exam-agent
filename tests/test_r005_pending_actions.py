@@ -416,7 +416,25 @@ def test_real_memory_question_and_pdf_pending_action_flows(tmp_path: Path) -> No
 
         async def generate_or_get_artifact(self, material_id: str, **kwargs):
             mat_calls.append({"material_id": material_id, **kwargs})
-            raise AssertionError("未确认前不得调用 generate_or_get_artifact")
+            return SimpleNamespace(
+                id="art-direct-1",
+                material_id=material_id,
+                title="线代第二章讲义",
+                start_page=int(kwargs.get("start_page") or 1),
+                end_page=int(kwargs.get("end_page") or 1),
+                status="ready",
+                notes_status="none",
+                quiz_status="ready",
+                quiz_partial_ready=False,
+                graph_status="none",
+                questions=[{"id": "q1"}],
+                output_sources={},
+                reused=False,
+                coverage=None,
+                output_coverage={},
+                coverage_warnings=[],
+                error_message=None,
+            )
 
     class _Harness(ReviewLoopMixin):
         def __init__(self) -> None:
@@ -550,7 +568,7 @@ def test_real_memory_question_and_pdf_pending_action_flows(tmp_path: Path) -> No
     assert [opt.id for opt in pdf_card.options] == ["mat-1", "mat-2"]
     assert "material_id" in pdf_card.editable_fields
 
-    # 单份指定资料时同样先挂起确认卡、不提前调用生成器
+    # 明确指定资料与合法页码范围时直接执行生成，不再弹确认卡阻断
     pdf_single = asyncio.run(
         harness._generate_material_artifact_outcome(
             prepared,
@@ -562,6 +580,5 @@ def test_real_memory_question_and_pdf_pending_action_flows(tmp_path: Path) -> No
             lambda _s, _m: None,
         )
     )
-    assert pdf_single.status == "clarification"
-    assert pdf_single.details.get("pending_confirmation") is True
-    assert mat_calls == []
+    assert pdf_single.status == "success"
+    assert len(mat_calls) == 1

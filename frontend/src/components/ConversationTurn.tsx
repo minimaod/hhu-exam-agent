@@ -356,6 +356,10 @@ export default function ConversationTurn({
           (item.details.tool === "generate_material_artifact" || item.details.tool === "solve_uploaded_exam")) {
         return false;
       }
+      // 挂起确认卡时已由 PendingActionCard 承载操作与说明，不再在底部重复挂一条空的黄色「待补充」卡。
+      if (item.details?.pending_confirmation === true && (pendingActions?.length ?? 0) > 0) {
+        return false;
+      }
       // 已有自然语言正文时，不再把底层技术解析失败（如 MODEL_RESPONSE_INVALID）原样挂成开发报错条。
       if (
         assistantText &&

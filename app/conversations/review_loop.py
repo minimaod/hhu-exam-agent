@@ -3046,39 +3046,208 @@ class ReviewLoopMixin:
             outputs = ["notes", "quiz", "graph"]
 
         max_range = getattr(getattr(mat_svc, "_config", None), "max_range_pages", 40)
-        start_page = action.parameters.get("start_page")
-        end_page = action.parameters.get("end_page")
-        if start_page is None and end_page is None:
+        raw_start = action.parameters.get("start_page")
+        raw_end = action.parameters.get("end_page")
+        explicit_range = raw_start is not None or raw_end is not None
+        if raw_start is None and raw_end is None:
             start_page = 1
             end_page = min(target_item.material.page_count, max_range)
-        elif start_page is not None and end_page is None:
-            end_page = int(start_page)
-        elif start_page is None and end_page is not None:
+        elif raw_start is not None and raw_end is None:
+            start_page = int(raw_start)
+            end_page = int(raw_start)
+        elif raw_start is None and raw_end is not None:
             start_page = 1
+            end_page = int(raw_end)
+        else:
+            start_page = int(raw_start)
+            end_page = int(raw_end)
 
         course_hint = action.parameters.get("course_hint") or ctx.confirmed_course
         output_labels = {"notes": "章节笔记", "quiz": "章节测试", "graph": "知识图谱"}
         selected_str = "、".join(output_labels.get(o, o) for o in outputs)
-
-        # R005 交付 C：对话触发 PDF 复习产物生成前必须先挂起确认卡，确认后再进入生成或复用流程。
         page_text = (
-            f"第 {int(start_page)}–{int(end_page)} 页"
-            if int(start_page) != int(end_page)
-            else f"第 {int(start_page)} 页"
+            f"第 {start_page}–{end_page} 页"
+            if start_page != end_page
+            else f"第 {start_page} 页"
         )
+
+        # 仅当用户未指定页码且整本超过单次页数上限时，才挂起确认卡让用户选择页码范围；
+        # 其余目标明确且页码合法的请求直接开始自动识图与生成，不再阻断用户。
+        if not explicit_range and target_item.material.page_count > max_range:
+            return ActionOutcome(
+                "generate_material_artifact",
+                "clarification",
+                f"《{target_item.material.display_name}》共 {target_item.material.page_count} 页，超过单次 {max_range} 页上限。请先在下方确认卡选择起止页码（默认 {page_text}）与产物（{selected_str}）再开始生成。",
+                details={
+                    "pending_confirmation": True,
+                    "material_id": target_item.material.id,
+                    "material_title": target_item.material.display_name,
+                    "start_page": start_page,
+                    "end_page": end_page,
+                    "outputs": outputs,
+                    "course_hint": str(course_hint) if course_hint else None,
+                    "remedies": ["ask_user"],
+                },
+                needs_user=True,
+            )
+
+        from app.materials.errors import (
+            GuideInsufficientError,
+            MaterialConflictError,
+            MaterialCoverageRequiredError,
+            MaterialPageLimitError,
+        )
+        from app.materials.models import describe_artifact_input
+
+        def _on_progress(_stage: str, stage_label: str) -> None:
+            emit("generating_material", f"《{target_item.material.display_name}》{stage_label}")
+
+        try:
+            artifact = await mat_svc.generate_or_get_artifact(
+                target_item.material.id,
+                start_page=start_page,
+                end_page=end_page,
+                course_hint=str(course_hint) if course_hint else None,
+                outputs=outputs,
+                conversation_id=prepared.conversation_id,
+                coverage_mode="recognize",
+                progress_callback=_on_progress,
+            )
+        except MaterialCoverageRequiredError as exc:
+            detail = exc.detail()
+            return ActionOutcome(
+                "generate_material_artifact",
+                "clarification",
+                str(detail.get("message") or exc),
+                details={
+                    "coverage_required": True,
+                    "material_id": target_item.material.id,
+                    "material_title": target_item.material.display_name,
+                    "start_page": start_page,
+                    "end_page": end_page,
+                    "outputs": outputs,
+                    "course_hint": str(course_hint) if course_hint else None,
+                    "missing_pages": detail.get("missing_pages", []),
+                    "can_generate_partial": bool(detail.get("can_generate_partial", False)),
+                    "over_budget": bool(detail.get("over_budget", False)),
+                    "remedies": ["ask_user"],
+                },
+                needs_user=True,
+            )
+        except (MaterialPageLimitError, GuideInsufficientError, MaterialConflictError) as exc:
+            return ActionOutcome(
+                "generate_material_artifact",
+                "failed",
+                str(exc),
+                error_code="BUSINESS_REJECTED",
+                needs_user=True,
+            )
+
+        quiz_partial_ready = bool(getattr(artifact, "quiz_partial_ready", False))
+        generating_in_background = bool(
+            artifact.quiz_status == "generating" and quiz_partial_ready
+        )
+        if artifact.status == "generating" and not generating_in_background:
+            return ActionOutcome(
+                "generate_material_artifact",
+                "success",
+                f"《{artifact.title}》（{page_text}）正在后台生成中，请稍候查看进度。",
+                details={
+                    "artifact_id": artifact.id,
+                    "material_id": artifact.material_id,
+                    "material_title": artifact.title,
+                    "start_page": artifact.start_page,
+                    "end_page": artifact.end_page,
+                    "outputs": outputs,
+                    "notes_status": artifact.notes_status,
+                    "quiz_status": artifact.quiz_status,
+                    "quiz_partial_ready": quiz_partial_ready,
+                    "generating_in_background": True,
+                    "graph_status": artifact.graph_status,
+                    "question_count": len(artifact.questions),
+                    "reused": bool(artifact.reused),
+                },
+            )
+
+        ready_parts: list[str] = []
+        failed_parts: list[str] = []
+        if "notes" in outputs:
+            (ready_parts if artifact.notes_status == "ready" else failed_parts).append("章节笔记")
+        if "quiz" in outputs:
+            if artifact.quiz_status == "ready" or generating_in_background:
+                ready_parts.append("章节测试")
+            else:
+                failed_parts.append("章节测试")
+        if "graph" in outputs:
+            (ready_parts if artifact.graph_status == "ready" else failed_parts).append("知识图谱")
+
+        output_sources = getattr(artifact, "output_sources", {})
+        quiz_source = output_sources.get("quiz")
+        quiz_question_count = quiz_source.question_count if quiz_source else len(artifact.questions)
+
+        if generating_in_background and not failed_parts:
+            status = "success"
+            msg = (
+                f"已先为你准备好《{artifact.title}》（{page_text}）第 1 批共 {quiz_question_count} 道测试题，"
+                "现在就能打开工作台开做，其余题目正在后台继续补齐。"
+            )
+        elif failed_parts and not ready_parts:
+            status = "failed"
+            partial_hint = (
+                f"已保存 {quiz_question_count} 道测试题，可先打开作答或点击重试继续。"
+                if quiz_partial_ready and quiz_question_count > 0
+                else ""
+            )
+            msg = (
+                f"《{artifact.title}》（{page_text}）生成{'、'.join(failed_parts)}未完成："
+                f"{artifact.error_message or '请重试未完成部分。'}{partial_hint}"
+            )
+        elif failed_parts:
+            status = "failed"
+            msg = (
+                f"《{artifact.title}》（{page_text}）已完成{'、'.join(ready_parts)}；"
+                f"{'、'.join(failed_parts)}暂未成功，可点击成果卡片重试未完成部分。"
+            )
+        else:
+            status = "success"
+            reuse_hint = "（已直接复用既有成果）" if artifact.reused else ""
+            msg = f"已为你准备好《{artifact.title}》（{page_text}）的{'、'.join(ready_parts)}{reuse_hint}。"
+
+        input_coverage = getattr(artifact, "coverage", None)
+        output_coverage = getattr(artifact, "output_coverage", {})
+        partial = bool(input_coverage and input_coverage.partial) or any(
+            output_coverage[key].partial for key in outputs if key in output_coverage
+        )
+        if ready_parts and not generating_in_background:
+            msg += describe_artifact_input(
+                input_coverage,
+                quiz_question_count=quiz_question_count if "章节测试" in ready_parts else None,
+            )
+            msg += "可在复习工作台查看。"
+
         return ActionOutcome(
             "generate_material_artifact",
-            "clarification",
-            f"请先在下方确认卡核对《{target_item.material.display_name}》的页码范围（{page_text}）与产物（{selected_str}），确认后再开始生成或复用。",
+            status,
+            msg,
             details={
-                "pending_confirmation": True,
-                "material_id": target_item.material.id,
-                "material_title": target_item.material.display_name,
-                "start_page": int(start_page),
-                "end_page": int(end_page),
-                "outputs": outputs,
-                "course_hint": str(course_hint) if course_hint else None,
-                "remedies": ["ask_user"],
+                "artifact_id": artifact.id,
+                "material_id": artifact.material_id,
+                "material_title": artifact.title,
+                "start_page": artifact.start_page,
+                "end_page": artifact.end_page,
+                "outputs": list(outputs),
+                "notes_status": artifact.notes_status,
+                "quiz_status": artifact.quiz_status,
+                "quiz_partial_ready": quiz_partial_ready,
+                "generating_in_background": generating_in_background,
+                "graph_status": artifact.graph_status,
+                "question_count": quiz_question_count,
+                "output_sources": {
+                    key: src.model_dump(mode="json") for key, src in output_sources.items()
+                },
+                "reused": bool(artifact.reused),
+                "coverage_warnings": list(artifact.coverage_warnings),
+                "partial_coverage": partial,
+                "retryable": bool(failed_parts),
             },
-            needs_user=True,
         )

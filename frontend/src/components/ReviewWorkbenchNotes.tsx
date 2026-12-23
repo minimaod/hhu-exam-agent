@@ -40,7 +40,8 @@ export function readWorkbenchNotes(html: string, index: Record<string, ReviewKno
     while (walker.nextNode()) {
       const node = walker.currentNode;
       if (node.parentElement?.closest(".tldr,.formula,.key-formula,.math-display,.checkpoint,details,pre,code")) continue;
-      for (const match of (node.nodeValue ?? "").matchAll(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|(?<!\$)\$[^\s$][^$\n]*\$(?!\$)|\\\([^\n]+?\\\)/g)) {
+      // 仅提取独立展示型公式块（$$...$$ / \[...\]），避免把正文中零散的行内变量符号脱离语境逐行堆叠。
+      for (const match of (node.nodeValue ?? "").matchAll(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]/g)) {
         if (formulas.has(match[0])) continue;
         formulas.add(match[0]);
         const equation = doc.createElement("p");

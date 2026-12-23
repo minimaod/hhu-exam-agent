@@ -173,22 +173,32 @@ export default function ReviewWorkbench({
     }
     return () => { if (dialog?.open) dialog.close?.(); };
   }, []);
+  const measureMobileHeader = () => {
+    const hdr = headerRef.current;
+    if (!hdr) return;
+    const bottom = Math.ceil(hdr.getBoundingClientRect().bottom);
+    if (bottom > 0) setMobileHeaderBottom(bottom);
+  };
+  useEffect(() => {
+    const hdr = headerRef.current;
+    if (!hdr) return;
+    measureMobileHeader();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measureMobileHeader);
+    observer.observe(hdr);
+    return () => observer.disconnect();
+  }, []);
   useEffect(() => {
     const pane = scroller.current;
     const directory = directoryRef.current;
     if (!pane || !directory || typeof ResizeObserver === "undefined") return;
     const update = () => {
       setDirectoryTop(Math.min(0, pane.clientHeight - directory.offsetHeight));
-      const hdr = headerRef.current;
-      if (hdr) {
-        const bottom = Math.ceil(hdr.getBoundingClientRect().bottom);
-        if (bottom > 0) setMobileHeaderBottom(bottom);
-      }
+      measureMobileHeader();
     };
     const observer = new ResizeObserver(update);
     observer.observe(directory);
     observer.observe(pane);
-    if (headerRef.current) observer.observe(headerRef.current);
     update();
     return () => observer.disconnect();
   }, []);
@@ -346,7 +356,9 @@ export default function ReviewWorkbench({
   const linkWarnings = (artifact.coverage_warnings ?? []).filter((warning) =>
     warning.startsWith("知识点索引：") || warning.startsWith(position.view === "graph" ? "图谱覆盖：" : "笔记锚点："));
   const toggleDirectory = () => {
-    if (!isCompact()) {
+    if (isCompact()) {
+      measureMobileHeader();
+    } else {
       saveReviewPreference(accountKey + ".review-directory", collapsed ? "expanded" : "collapsed");
     }
     setCollapsed(!collapsed);
