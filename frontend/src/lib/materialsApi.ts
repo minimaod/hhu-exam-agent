@@ -13,6 +13,12 @@ export function looksLikeExam(displayName: string): boolean {
   return /试卷|考卷|真题|考试题|试题|模拟卷|模拟题|统考|期中.{0,4}卷|期末.{0,4}卷/i.test(displayName);
 }
 
+export function wrapBookTitle(title: string): string {
+  const text = (title ?? "").trim();
+  if (!text) return "《未命名资料》";
+  return text.includes("《") && text.includes("》") ? text : `《${text}》`;
+}
+
 export type MaterialSummary = {
   is_exam?: boolean;
   id: string;

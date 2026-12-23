@@ -31,6 +31,7 @@ import {
   getConversationMaterialProgress,
   importCatalogPaperToConversation,
   looksLikeExam,
+  wrapBookTitle,
   MaterialsApiError,
   MAX_OCR_PAGES_PER_REQUEST,
   recognizeMaterialPages,
@@ -2390,7 +2391,7 @@ export default function ConversationWorkspace({
             phase: "uploading",
             fileName: file.name,
             file,
-            message: `正在上传并检查《${file.name}》…`,
+            message: `正在上传并检查${wrapBookTitle(file.name)}…`,
           },
         }));
         let uploaded: Awaited<ReturnType<typeof uploadConversationMaterial>>;
@@ -2405,8 +2406,8 @@ export default function ConversationWorkspace({
                   ...cur,
                   message:
                     percent >= 100
-                      ? `已传完《${file.name}》，正在快速解析页数…`
-                      : `正在上传《${file.name}》（${percent}%）…`,
+                      ? `已传完${wrapBookTitle(file.name)}，正在快速解析页数…`
+                      : `正在上传${wrapBookTitle(file.name)}（${percent}%）…`,
                 },
               };
             });
@@ -2419,7 +2420,7 @@ export default function ConversationWorkspace({
               fileName: file.name,
               file,
               canRetry: true,
-              message: `上传《${file.name}》失败：${toMessage(error)}`,
+              message: `上传${wrapBookTitle(file.name)}失败：${toMessage(error)}`,
             },
           }));
           return;
@@ -2432,10 +2433,10 @@ export default function ConversationWorkspace({
         const pageCount = uploaded.item.material.page_count;
 
         const successMessage = isExam
-          ? `已添加《${displayName}》，可以问我某道题`
+          ? `已添加${wrapBookTitle(displayName)}，可以问我某道题`
           : uploaded.item.readability && !uploaded.item.readability.sufficient
-            ? uploaded.item.readability.summary || uploaded.assistant_notice || `已添加《${displayName}》（文字不足，可预览原件或识别扫描页）`
-            : `已添加《${displayName}》（${pageCount} 页），可按页检查文字或生成笔记、测试与图谱`;
+            ? uploaded.item.readability.summary || uploaded.assistant_notice || `已添加${wrapBookTitle(displayName)}（文字不足，可预览原件或识别扫描页）`
+            : `已添加${wrapBookTitle(displayName)}（${pageCount} 页），可按页检查文字或生成笔记、测试与图谱`;
 
         // 用户在上传期间已切到其他会话：绝不调用 loadDetail(targetConvId) 推进全局请求序号，
         // 避免新会话 B 的详情请求被误判为过期而卡在加载中。
@@ -2503,7 +2504,7 @@ export default function ConversationWorkspace({
               pageCount,
               displayName,
               canRetry: true,
-              message: `《${displayName}》已上传，刷新列表失败，请点击重试刷新。`,
+              message: `${wrapBookTitle(displayName)}已上传，刷新列表失败，请点击重试刷新。`,
             },
           }));
           return;
@@ -2538,7 +2539,7 @@ export default function ConversationWorkspace({
     if (entry.phase === "refresh_failed") {
       setPdfUploadsByConv((prev) => ({
         ...prev,
-        [targetConvId]: { ...entry, phase: "uploading", canRetry: false, message: `正在刷新《${entry.fileName}》…` },
+        [targetConvId]: { ...entry, phase: "uploading", canRetry: false, message: `正在刷新${wrapBookTitle(entry.fileName)}…` },
       }));
       const [detailRes, listOk] = await Promise.all([
         loadDetail(targetConvId, { preserveOnError: true }),
@@ -2551,14 +2552,14 @@ export default function ConversationWorkspace({
             ...entry,
             phase: "refresh_failed",
             canRetry: true,
-            message: `《${entry.fileName}》已上传，刷新列表失败，请点击重试刷新。`,
+            message: `${wrapBookTitle(entry.fileName)}已上传，刷新列表失败，请点击重试刷新。`,
           },
         }));
         return;
       }
       const msg = entry.isExam
-        ? `已添加《${entry.fileName}》，可以问我某道题`
-        : `已添加《${entry.fileName}》（${entry.pageCount ?? ""} 页）`;
+        ? `已添加${wrapBookTitle(entry.fileName)}，可以问我某道题`
+        : `已添加${wrapBookTitle(entry.fileName)}（${entry.pageCount ?? ""} 页）`;
       setPdfUploadsByConv((prev) => ({
         ...prev,
         [targetConvId]: { phase: "succeeded", fileName: entry.fileName, message: msg },
@@ -2972,13 +2973,14 @@ export default function ConversationWorkspace({
           );
           return;
         }
+        const isExamResult = (docKind ?? res.artifact.doc_kind) === "exam_paper";
         const failedPart =
           res.artifact.notes_status === "failed"
-            ? "章节笔记"
+            ? (isExamResult ? "考点速通" : "章节笔记")
             : res.artifact.quiz_status === "failed"
-              ? "章节测试"
+              ? (isExamResult ? "类似变式题" : "章节测试")
               : res.artifact.graph_status === "failed"
-                ? "知识图谱"
+                ? (isExamResult ? "拿分路径" : "知识图谱")
                 : null;
         if (failedPart) {
           setNotice(`${failedPart}生成未成功，已完成部分仍可打开，可随时只重试失败项。`);
@@ -3480,7 +3482,7 @@ export default function ConversationWorkspace({
       setErrorNotice(null);
       setNotice(
         intent.paperTitle
-          ? `正在导入馆藏试卷《${intent.paperTitle}》并准备拆解核心考点…`
+          ? `正在导入馆藏试卷${wrapBookTitle(intent.paperTitle)}并准备拆解核心考点…`
           : "正在导入馆藏试卷并准备拆解核心考点…",
       );
       try {
@@ -3911,7 +3913,7 @@ export default function ConversationWorkspace({
                     >
                       <p className="font-semibold">
                         准备按历年真题模式拆解馆藏试卷
-                        {confirmCatalogPaper.paperTitle ? `《${confirmCatalogPaper.paperTitle}》` : ""}
+                        {confirmCatalogPaper.paperTitle ? wrapBookTitle(confirmCatalogPaper.paperTitle) : ""}
                       </p>
                       <p className="mt-1 text-xs text-amber-900/90">
                         将提取整卷核心考点与拿分建议，并可一键出同考点类似变式题（消耗站内每日免费额度，确认后才开始）。
@@ -4189,8 +4191,13 @@ export default function ConversationWorkspace({
                     <>
                       <UsageNotice usage={usage} error={usageError} placement={rail ? "warnings" : "all"} onOpenModelSettings={onOpenModelSettings} onUsageChanged={() => void refreshUsage()} />
                       {activeMaterialProgress.map((item) => {
+                        const isExamProgress = item.doc_kind === "exam_paper";
                         const outputNames = (item.outputs ?? []).map((out) =>
-                          out === "notes" ? "章节笔记" : out === "quiz" ? "章节测试" : "知识图谱",
+                          out === "notes"
+                            ? (isExamProgress ? "考点速通" : "章节笔记")
+                            : out === "quiz"
+                              ? (isExamProgress ? "类似变式题" : "章节测试")
+                              : (isExamProgress ? "拿分路径" : "知识图谱"),
                         );
                         const pageLabel =
                           item.start_page === item.end_page

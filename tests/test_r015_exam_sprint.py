@@ -400,6 +400,67 @@ def test_sanitize_notes_html_preserves_angle_brackets_and_blocks_xss():
     assert "<p>正文</p>" in unclosed_before_h3
 
 
+    # 6. 验证 _count_mathtype_garbled_chars 对 MathType 乱码页的高置信度识别及对代码/英语的零误伤
+    from app.materials.pdf_parser import _analyze_page_text
+
+    mathtype_p1 = (
+        "2024-2025学年第二学期《高等数学AⅡ》期末考试试题\n"
+        "一、选择题\n"
+        '!"#$% & !!= !!!" +!<<!"=#!\n'
+        '!"# $$!"#"! !"# $$ !"#!!\n'
+        '!"#$ %% !"#$ ++= !"#$#"%!\n'
+        '!!""##$$%% && !!"#$$!!\n'
+    )
+    parsed_mt = _analyze_page_text(1, mathtype_p1)
+    assert parsed_mt.garbled_ratio > 0.15
+    assert parsed_mt.formula_warning is True
+
+    c_code = (
+        "#include <stdio.h>\n"
+        "int main() {\n"
+        "    int a = 1, b = 2;\n"
+        '    if (a != b && a <= b) printf("%d\\n", a + b);\n'
+        "    return 0;\n"
+        "}\n"
+    )
+    parsed_c = _analyze_page_text(1, c_code)
+    assert parsed_c.garbled_ratio <= 0.03
+    assert parsed_c.formula_warning is False
+
+    english_reading = (
+        "Reading Comprehension: In modern engineering education, students are expected to "
+        "combine mathematical modeling with practical problem solving. When $a+b=c$, "
+        "the result holds across all standard assumptions (see Section 2.1)."
+    )
+    parsed_en = _analyze_page_text(1, english_reading)
+    assert parsed_en.garbled_ratio <= 0.03
+    assert parsed_en.formula_warning is False
+
+
+def test_dedupe_consecutive_h2_and_wrap_book_title():
+    from app.materials.exampass_llm import _dedupe_consecutive_h2
+    from app.materials.service import _wrap_book_title
+
+    raw_html = (
+        '<h2>多元函数微分学</h2>'
+        '<h3 data-kc="k1">偏导数</h3><p>内容1</p>'
+        '<h2>多元函数微分学</h2>'
+        '<h3 data-kc="k2">全微分</h3><p>内容2</p>'
+        '<h2>重积分</h2>'
+        '<h3 data-kc="k3">二重积分</h3><p>内容3</p>'
+        '<h2>多元函数微分学</h2>'
+        '<h3 data-kc="k4">复习回顾</h3><p>内容4</p>'
+    )
+    deduped = _dedupe_consecutive_h2(raw_html)
+    assert deduped.count("<h2>多元函数微分学</h2>") == 2
+    assert '<h2>重积分</h2>' in deduped
+    assert 'data-kc="k2"' in deduped
+    assert 'data-kc="k4"' in deduped
+
+    assert _wrap_book_title("2024-2025学年第二学期《高等数学AⅡ》期末考试试题") == "2024-2025学年第二学期《高等数学AⅡ》期末考试试题"
+    assert _wrap_book_title("高等数学讲义") == "《高等数学讲义》"
+
+
 def test_merge_notes_kc_revisions_protects_exam_origin_block():
     orig = (
         '<h2>模块一</h2>'

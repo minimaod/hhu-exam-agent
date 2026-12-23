@@ -553,6 +553,28 @@ def _clamp_notes_slide_refs(
     return _SlideRefsClamper(start_page, end_page, allowed_pages).clamp(html_str)
 
 
+_CONSECUTIVE_H2_RE = re.compile(r"<h2\b[^>]*>([\s\S]*?)</h2\s*>", re.IGNORECASE)
+
+
+def _dedupe_consecutive_h2(html_text: str) -> str:
+    """删除跨批拼接后连续出现的同名 `<h2>` 章节标题，保留其后的所有 `<h3>` 考点内容。"""
+    last_norm: str | None = None
+
+    def _replace(m: re.Match[str]) -> str:
+        nonlocal last_norm
+        inner_text = re.sub(r"<[^>]+>", "", m.group(1))
+        norm = re.sub(r"\s+", "", inner_text).lower()
+        if not norm:
+            return m.group(0)
+        if last_norm is not None and norm == last_norm:
+            return ""
+        last_norm = norm
+        return m.group(0)
+
+    deduped = _CONSECUTIVE_H2_RE.sub(_replace, html_text)
+    return re.sub(r"\n{3,}", "\n\n", deduped).strip()
+
+
 def _normalize_label_key(label: str) -> str:
     """规范化章节/考点名称用于安全去重合并（去空白、常见标点并转小写）。"""
     return re.sub(r"[\s·•\-_—–/\\:：;；,，.。()（）【】\[\]《》<>、]+", "", str(label or "")).lower()
@@ -1289,7 +1311,7 @@ class DeepSeekExamPassGenerator:
             if on_batch_complete is not None:
                 on_batch_complete(batch_index, batch_html, total_batches)
 
-        cleaned = "\n".join(html_parts).strip()
+        cleaned = _dedupe_consecutive_h2("\n".join(html_parts).strip())
         if not cleaned:
             raise QueryError("MODEL_INVALID", INVALID_MESSAGE)
         return cleaned

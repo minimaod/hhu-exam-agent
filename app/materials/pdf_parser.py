@@ -29,7 +29,7 @@ from app.materials.models import PageReadability, ReadabilityReport
 
 # 保留正文来源标识。缓存版本单独升级，重读后正文未变的成果仍可复用。
 PARSER_VERSION = "pypdf-v1"
-PDF_TEXT_CACHE_VERSION = "pypdf-v2"
+PDF_TEXT_CACHE_VERSION = "pypdf-v3"
 MAX_PAGE_TEXT_CHARS = 50_000
 MAX_WORKER_STDOUT_BYTES = 12 * 1024 * 1024
 # Linux 备用解析器还会加载本地库，计入同一进程的地址空间上限。
@@ -43,6 +43,48 @@ _MIN_SUFFICIENT_CHARS = 120
 _FORMULA_FRAGMENT_RE = re.compile(r"(?:\b[a-zA-Z]\s+){5,}")
 _REPLACEMENT_RUN_RE = re.compile(r"[\ufffd□■]{2,}")
 _HAN_RE = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]")
+_ALNUM_OR_HAN_RE = re.compile(r"[a-zA-Z0-9\u3400-\u9fff\U00020000-\U000323af]")
+_MATHTYPE_PUNCT_CLUSTER_RE = re.compile(r"[!\"#$%&'()*+,\-./:;<=>?@\\^_`~]{3,}")
+_MATHTYPE_STRONG_BIGRAM_RE = re.compile(r'(?:!"|!#|!\$|"#|#\$|!!"|!"#|\$%|%%|<<|>>|\+=|\+\+|==|#!)')
+_MATHTYPE_SIGIL_CHARS = frozenset('!"#$%')
+
+
+def _count_mathtype_garbled_chars(text: str) -> tuple[int, bool]:
+    """检测 MathType/数学公式字体编码丢失产生的 ASCII 标点乱码团块与纯乱码行。
+
+    严防误伤正常代码（如 `!=`, `&&`, `#include <stdio.h>`, `printf("%d\\n", x)`）与 LaTeX 文本：
+    仅当整页出现高置信度的连续 `[!"#$%]` 乱码团块或无字母数字的纯标点乱码行时才计入 bad_chars。
+    """
+    line_bad_chars = 0
+    line_hits = 0
+    cluster_chars = 0
+    cluster_hits = 0
+
+    for line in text.splitlines():
+        line_compact = "".join(line.split())
+        if not line_compact:
+            continue
+        has_alnum = bool(_ALNUM_OR_HAN_RE.search(line_compact))
+        has_strong_bigram = bool(_MATHTYPE_STRONG_BIGRAM_RE.search(line_compact))
+        clusters = list(_MATHTYPE_PUNCT_CLUSTER_RE.finditer(line_compact))
+        if not has_alnum and len(line_compact) >= 6 and clusters and has_strong_bigram:
+            sigil_count = sum(1 for ch in line_compact if ch in _MATHTYPE_SIGIL_CHARS)
+            if sigil_count >= 3:
+                line_bad_chars += len(line_compact)
+                line_hits += 1
+                continue
+        for m in clusters:
+            seg = m.group(0)
+            distinct_sigils = {ch for ch in seg if ch in _MATHTYPE_SIGIL_CHARS}
+            if len(distinct_sigils) >= 2 and (len(seg) >= 3):
+                cluster_chars += len(seg)
+                cluster_hits += 1
+
+    if line_hits >= 1 and line_bad_chars >= 12:
+        return line_bad_chars + cluster_chars, True
+    if cluster_hits >= 3 or cluster_chars >= 20:
+        return cluster_chars, True
+    return 0, False
 
 
 @dataclass(frozen=True)
@@ -87,6 +129,7 @@ def _analyze_page_text(page_no: int, raw_text: str) -> ParsedPage:
     char_count = len(compact)
     scanned_suspect = char_count < _SCANNED_CHAR_THRESHOLD
 
+    mathtype_garbled = False
     if char_count == 0:
         garbled_ratio = 0.0
     else:
@@ -97,10 +140,14 @@ def _analyze_page_text(page_no: int, raw_text: str) -> ParsedPage:
             or (ord(ch) < 32 and ch not in "\t\n\r")
             or (0xE000 <= ord(ch) <= 0xF8FF)
         )
+        mt_bad, mathtype_garbled = _count_mathtype_garbled_chars(text)
+        if mathtype_garbled:
+            bad_chars = min(char_count, bad_chars + mt_bad)
         garbled_ratio = round(bad_chars / char_count, 4)
 
     formula_warning = bool(
         had_surrogates
+        or mathtype_garbled
         or garbled_ratio > 0.03
         or _FORMULA_FRAGMENT_RE.search(text)
         or _REPLACEMENT_RUN_RE.search(text)

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { InAppBrowserKind, PaperItem } from "../lib/papersApi";
-import { looksLikeExam, materialPreviewUrl, type ArtifactInputMode, type ArtifactOutputSource, type ArtifactSummary, type OutputKind } from "../lib/materialsApi";
+import { artifactDocKind, looksLikeExam, materialPreviewUrl, wrapBookTitle, type ArtifactInputMode, type ArtifactOutputSource, type ArtifactSummary, type OutputKind } from "../lib/materialsApi";
 import type {
   AttachmentInput,
   ConversationTurn as StoredTurn,
@@ -636,10 +636,14 @@ export default function ConversationTurn({
                   Boolean(det.generating_in_background) &&
                   liveArtifact !== undefined &&
                   liveArtifact.quiz_status !== "generating";
+                const genIsExam = liveArtifact
+                  ? artifactDocKind(liveArtifact) === "exam_paper"
+                  : det.doc_kind === "exam_paper" ||
+                    looksLikeExam(String(det.material_title ?? ""));
                 const resolvedMessage = staleBackgroundCard
                   ? liveArtifact.quiz_status === "ready"
-                    ? `《${liveArtifact.title}》章节测试已全部生成完成（共 ${liveArtifact.question_count} 题），可在复习工作台查看。`
-                    : `《${liveArtifact.title}》后台补题已停止${liveArtifact.question_count > 0 ? `，已保存 ${liveArtifact.question_count} 题可继续作答` : ""}。`
+                    ? `${wrapBookTitle(liveArtifact.title)}${genIsExam ? "类似变式题" : "章节测试"}已全部生成完成（共 ${liveArtifact.question_count} 题），可在复习工作台查看。`
+                    : `${wrapBookTitle(liveArtifact.title)}后台补题已停止${liveArtifact.question_count > 0 ? `，已保存 ${liveArtifact.question_count} 题可继续作答` : ""}。`
                   : message;
                 const effectiveStatus = failedOutput ? "failed" : item.status;
                 if (isGenMat && effectiveStatus === "success" && !previousPartial &&
@@ -741,10 +745,10 @@ export default function ConversationTurn({
                           const st = getMaterialStatus(outKind);
                           const label =
                             outKind === "notes"
-                              ? "章节笔记"
+                              ? (genIsExam ? "考点速通" : "章节笔记")
                               : outKind === "quiz"
-                                ? "章节测试"
-                                : "知识图谱";
+                                ? (genIsExam ? "类似变式题" : "章节测试")
+                                : (genIsExam ? "拿分路径" : "知识图谱");
                           const source = sources?.[outKind];
                           if (source && st === "ready" && onOpenMaterialArtifact) {
                             return (

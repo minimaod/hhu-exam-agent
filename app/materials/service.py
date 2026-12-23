@@ -164,6 +164,16 @@ def _friendly_stage_prefix(step: str) -> str:
     return f"{label}时：" if label else ""
 
 
+def _wrap_book_title(title: str) -> str:
+    """避免对已含书名号的资料标题重复包裹，防止出现《《高等数学AⅡ》...》。"""
+    text = str(title or "").strip()
+    if not text:
+        return "《未命名资料》"
+    if "《" in text and "》" in text:
+        return text
+    return f"《{text}》"
+
+
 class MaterialService:
     # 进程内正在执行模型生成的 guide_id 集合，用于删除冲突保护
     _active_generations: set[str] = set()
@@ -1564,7 +1574,10 @@ class MaterialService:
                             skeleton_preview=extract_skeleton_preview(skeleton),
                         )
                     elif need_graph and graph_tree is None:
-                        _report("graph", "生成知识图谱")
+                        _report(
+                            "graph",
+                            "生成拿分路径" if effective_doc_kind == "exam_paper" else "生成知识图谱",
+                        )
                         graph_tree = skeleton_to_graph_tree(skeleton)
                         title = str(skeleton.get("title") or mat.display_name)
                         next_step = "notes" if need_notes else ("quiz" if need_quiz else "completed")
@@ -1908,14 +1921,18 @@ class MaterialService:
                             }
                             uncovered = all_ids - covered_kc_ids
                             if uncovered:
+                                quiz_name = "类似变式题" if effective_doc_kind == "exam_paper" else "章节测试"
                                 review_warnings.append(
-                                    f"章节测试尚未覆盖 {len(uncovered)} 个知识点，可结合资料原页复习。"
+                                    f"{quiz_name}尚未覆盖 {len(uncovered)} 个知识点，可结合资料原页复习。"
                                 )
                             patched_questions = None
                         else:
                             if not questions:
                                 current_step = "quiz"
-                                _report("quiz", "生成章节测试")
+                                _report(
+                                    "quiz",
+                                    "生成类似变式题" if effective_doc_kind == "exam_paper" else "生成章节测试",
+                                )
                                 if self._usage_gate is not None:
                                     self._usage_gate.ensure_available(
                                         self._repo.owner_id, billing_source=billing_source
@@ -2075,7 +2092,7 @@ class MaterialService:
         doc_kind = detect_material_doc_kind(summary.display_name)
         if doc_kind == "exam_paper":
             notice = (
-                f"收到历年试卷《{title}》（共 {summary.page_count} 页）！我可以帮你一键拆解本卷核心考点、出同考点类似变式题速通，也可以按原题给出解答和步骤。{_SCOPE_QUESTION}"
+                f"收到历年试卷{_wrap_book_title(title)}（共 {summary.page_count} 页）！我可以帮你一键拆解本卷核心考点、出同考点类似变式题速通，也可以按原题给出解答和步骤。{_SCOPE_QUESTION}"
             )
             if overview is not None and (overview.scanned_pages or overview.ocr_pages or overview.formula_warning_pages):
                 notice += "（含扫描页，拆考点、出题或核对原题时会自动智能识图。）"
@@ -2189,7 +2206,7 @@ class MaterialService:
             raise MaterialStorageError("馆藏试卷已导入，但读取会话资料失败，请刷新页面查看。")
 
         title = item.material.display_name.rsplit(".", 1)[0]
-        quoted_title = title if ("《" in title and "》" in title) else f"《{title}》"
+        quoted_title = _wrap_book_title(title)
         notice = (
             f"已为你导入馆藏试卷 {quoted_title}（{paper_course}，共 {item.material.page_count} 页）。"
             "正在按历年真题模式为你拆解核心考点，拆完可一键出同考点类似变式题速通。"
